@@ -134,6 +134,38 @@ fn think_one(world: &mut SimWorld, me: Entity, events: &mut Vec<Event>, out: &mu
             });
         }
     } else if skill.is_some() && def.move_speed > 0.0 {
+        // 지능형 — 플레이어가 놓은 블록이 앞을 막으면 부수고 간다 (자연 지형은 권한자가 거절한다).
+        if def.breaks_built
+            && let Some((block, before)) = blocking_built(world, pos, target_pos)
+        {
+            let tiles = world.tiles();
+            let reach = world.reach() + tiles.tile_size() * 0.5;
+            if world.hand_of(pos).distance(tiles.tile_center(block)) <= reach {
+                if moving {
+                    out.push(Intent::Stop { unit: me });
+                }
+                ai.chase_goal = None;
+                if world.unit(me).is_some_and(|u| now >= u.work_ready) {
+                    out.push(Intent::Dig {
+                        unit: me,
+                        at: block,
+                    });
+                }
+                set_ai(world, me, ai);
+                return;
+            }
+            if world.platformer().is_none() && !moving {
+                // 쿼터뷰 — 막힌 칸 바로 앞까지 간다 (둘러 가는 길이 없을 수 있다).
+                let goal = tiles.tile_center(before);
+                ai.chase_goal = Some(goal);
+                out.push(Intent::MoveTo {
+                    unit: me,
+                    target: goal,
+                });
+                set_ai(world, me, ai);
+                return;
+            }
+        }
         let stale = ai
             .chase_goal
             .is_none_or(|g| g.distance(target_pos) > REPATH_DISTANCE);
@@ -173,6 +205,32 @@ fn nearest_hostile(world: &SimWorld, me: Entity) -> Option<Entity> {
         }
     }
     best.map(|(_, e)| e)
+}
+
+/// 내 손에서 대상까지 곧게 그은 선에서 처음 막히는 칸이 **플레이어가 놓은** 블록이면
+/// `(그 칸, 바로 앞 칸)`. 자연 지형이 먼저 막거나 막힌 데가 없으면 `None`.
+fn blocking_built(
+    world: &SimWorld,
+    from: nexus_core::Vec2,
+    to: nexus_core::Vec2,
+) -> Option<(crate::TileCoord, crate::TileCoord)> {
+    let tiles = world.tiles();
+    let (a, b) = (world.hand_of(from), world.hand_of(to));
+    let step = tiles.tile_size() * 0.25;
+    let n = ((a.distance(b) / step).ceil() as usize).min(4096);
+    let mut prev = tiles.world_to_tile(a);
+    for i in 1..=n {
+        let c = tiles.world_to_tile(a.lerp(b, i as f32 / n as f32));
+        if c == prev {
+            continue;
+        }
+        let t = tiles.get(c)?;
+        if !t.walkable {
+            return t.built.then_some((c, prev));
+        }
+        prev = c;
+    }
+    None
 }
 
 fn set_ai(world: &mut SimWorld, me: Entity, ai: AiState) {
@@ -350,6 +408,7 @@ mod tests {
             walkable: true,
             level: 1,
             ramp: false,
+            ..Tile::default()
         };
         for y in 0..30 {
             for x in 20..40 {
@@ -731,5 +790,81 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    // ── 지능형: 건축물 파괴 ──────────────────────────────────────────────────
+
+    /// 쿼터뷰 — 플레이어가 자기 둘레에 블록을 쌓아 갇혔다. 지능형은 부수고 들어오고, 보통 슬라임은 포기한다.
+    fn walled_in(smart: bool, built: bool) -> (LocalAuthority, Entity, Entity) {
+        let mut w = world_with(flat());
+        w.define_block(
+            crate::BlockId(1),
+            crate::BlockDef {
+                hits: 2,
+                ..crate::BlockDef::default()
+            },
+        );
+        w.set_natural_block(Some(crate::BlockId(1)));
+        w.set_reach(1.5, 200);
+        let wall = crate::Collision::Solid.tile(crate::BlockId(1), built);
+        for (x, y) in [
+            (19, 9),
+            (20, 9),
+            (21, 9),
+            (19, 10),
+            (21, 10),
+            (19, 11),
+            (20, 11),
+            (21, 11),
+        ] {
+            w.restore_tile(TileCoord::new(x, y), wall);
+        }
+        let s = w.spawn_unit(
+            Vec2::new(16.5, 10.5),
+            0.0,
+            UnitDef {
+                breaks_built: smart,
+                ..slime()
+            },
+        );
+        let p = w.spawn_unit(Vec2::new(20.5, 10.5), 0.0, player());
+        (LocalAuthority::new(w), s, p)
+    }
+
+    #[test]
+    fn a_smart_monster_digs_through_what_the_player_built() {
+        let (mut auth, s, p) = walled_in(true, true);
+        let events = run(&mut auth, 200);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::BlockBroken { unit, .. } if *unit == s)),
+            "벽을 부순다"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Damaged { attacker, target, .. } if *attacker == s && *target == p)),
+            "부수고 들어와 문다"
+        );
+    }
+
+    #[test]
+    fn plain_monsters_and_natural_walls_stop_the_digging() {
+        let (mut auth, s, _) = walled_in(false, true);
+        let events = run(&mut auth, 200);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::BlockBroken { unit, .. } if *unit == s))
+        );
+        let (mut auth, s, _) = walled_in(true, false);
+        let events = run(&mut auth, 200);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::BlockBroken { unit, .. } if *unit == s)),
+            "자연 지형은 부수지 않는다"
+        );
     }
 }

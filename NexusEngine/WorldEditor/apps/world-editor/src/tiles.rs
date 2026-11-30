@@ -157,10 +157,14 @@ pub(crate) fn build_side_sky(
 
 /// 횡스크롤 존의 타일 — 지형 그림 없이도 단면이 읽히게 블록·발판·사다리를 도형으로 그린다
 /// (규칙은 `nexus_sim` 의 `platformer` 모듈 doc). 걸을 수 있는 기본 칸(빈 공간)은 그리지 않는다.
+///
+/// `art` 는 WorldCanvas 맵 조각의 칸 그림 — 그림이 덮는 칸(처음 그대로인 칸)은 도형을 그리지 않는다.
+/// 부수거나 놓아 바뀐 칸만 도형으로 돌아온다.
 pub(crate) fn build_side(
     map: &TileMap,
     camera: &Camera2d,
     depth_bias: f32,
+    art: Option<&crate::map_piece::MapArt>,
     out: &mut Vec<RenderCommand>,
 ) {
     let (view_min, view_max) = camera.visible_bounds();
@@ -207,6 +211,9 @@ pub(crate) fn build_side(
     for (at, tile) in cells {
         if drawn >= MAX_TILES_PER_FRAME {
             return;
+        }
+        if art.is_some_and(|a| a.covers(map, at)) {
+            continue;
         }
         let c = map.tile_center(at);
         if !tile.walkable {
@@ -289,7 +296,7 @@ mod tests {
             yaw: 0.0,
         };
         let mut out = Vec::new();
-        build_side(&map, &cam, 0.0, &mut out);
+        build_side(&map, &cam, 0.0, None, &mut out);
         assert!(out.is_empty(), "빈 공간은 그리지 않는다");
 
         let block = Tile {
@@ -298,7 +305,7 @@ mod tests {
         };
         map.set(TileCoord::new(2, 2), block);
         map.set(TileCoord::new(2, 3), block);
-        build_side(&map, &cam, 0.0, &mut out);
+        build_side(&map, &cam, 0.0, None, &mut out);
         // 아래 블록은 흙만, 위 블록은 흙 + 풀 두 줄.
         assert_eq!(out.len(), 4);
 
@@ -317,7 +324,7 @@ mod tests {
                 ..Tile::default()
             },
         );
-        build_side(&map, &cam, 0.0, &mut out);
+        build_side(&map, &cam, 0.0, None, &mut out);
         // 블록 4 + 발판 2 + 사다리(기둥 2 + 가로대 3 + 맨 윗칸 판 1).
         assert_eq!(out.len(), 4 + 2 + 6);
     }
@@ -391,6 +398,7 @@ mod tests {
             walkable: false,
             ramp: true,
             level: 3,
+            ..Tile::default()
         })
         .unwrap();
         assert_eq!(c, BLOCKED);

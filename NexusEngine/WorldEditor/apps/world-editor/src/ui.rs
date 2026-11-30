@@ -182,6 +182,12 @@ pub(crate) struct UiActions {
     pub(crate) side_walk: i8,
     pub(crate) side_climb: i8,
     pub(crate) side_jump: bool,
+    /// 커서 칸의 블록을 친다 (Q) · 블록을 놓는다 (E) · 놓을 통과 속성을 바꾼다 (R).
+    pub(crate) dig: bool,
+    pub(crate) place: bool,
+    pub(crate) cycle_collision: bool,
+    /// 플레이 패널에서 스킬 조합.
+    pub(crate) fuse: Option<nexus_sim::FusionId>,
     /// 에디터 패널 숨기기 (F9) — HUD 만으로 플레이되는지 보는 용도.
     pub(crate) toggle_panels: bool,
     /// 위젯 편집기 창 열고 닫기 (P7).
@@ -1187,6 +1193,10 @@ fn shortcuts(ui: &mut egui::Ui, model: &UiModel<'_>, actions: &mut UiActions) {
                 actions.side_climb = axis([Key::ArrowDown, Key::S], [Key::ArrowUp, Key::W]);
                 actions.side_jump =
                     i.key_pressed(Key::Space) || (i.modifiers.alt && !i.modifiers.ctrl);
+                // 블록 — 누르고 있는 동안 계속 친다 (작업 간격은 권한자가 잰다).
+                actions.dig = i.key_down(Key::Q);
+                actions.place = i.key_pressed(Key::E);
+                actions.cycle_collision = i.key_pressed(Key::R);
             }
         }
         actions.toggle_panels |= i.key_pressed(Key::F9);
@@ -1553,6 +1563,99 @@ fn play_units(ui: &mut egui::Ui, play: &PlaySession) {
     }
 }
 
+/// 샌드박스 — 월드 상태(모드·날씨·생존), 블록 조작, 특성, 스킬 조합, 스킬 도감, 업적, 보스 도감.
+fn play_sandbox(ui: &mut egui::Ui, play: &PlaySession, actions: &mut UiActions) {
+    let mut world = vec![format!("모드 {}", play.mode_label())];
+    for s in [play.biome_text(), play.weather_text(), play.survival_text()] {
+        if !s.is_empty() {
+            world.push(s);
+        }
+    }
+    ui.monospace(world.join("  ·  "));
+    ui.weak(format!(
+        "Q 부수기 · E 놓기 ({}) · R 통과 속성 바꾸기",
+        crate::play::collision_name(play.collision())
+    ));
+
+    let traits = play.trait_lines();
+    if !traits.is_empty() {
+        ui.add_space(6.0);
+        ui.strong("특성");
+        for t in traits {
+            let text = if t.level >= t.max_level {
+                format!("{} Lv{} (최대)", t.name, t.level)
+            } else {
+                format!(
+                    "{} Lv{}/{} · {}/{}",
+                    t.name, t.level, t.max_level, t.exp, t.needed
+                )
+            };
+            ui.label(text).on_hover_text(t.description);
+        }
+    }
+
+    let fusions = play.fusion_lines();
+    if !fusions.is_empty() {
+        ui.add_space(6.0);
+        ui.strong("스킬 조합");
+        for (id, text, ok) in fusions {
+            ui.horizontal(|ui| {
+                ui.label(text);
+                if ui.add_enabled(ok, egui::Button::new("조합")).clicked() {
+                    actions.fuse = Some(id);
+                }
+            });
+        }
+    }
+
+    ui.add_space(6.0);
+    egui::CollapsingHeader::new("스킬 도감")
+        .id_salt("skill-codex")
+        .show(ui, |ui| {
+            let codex = play.codex_lines();
+            let owned = codex.iter().filter(|(_, _, k)| *k).count();
+            ui.weak(format!("{owned}/{} 보유", codex.len()));
+            for (_, name, known) in codex {
+                if known {
+                    ui.label(format!("● {name}"));
+                } else {
+                    ui.weak(format!("○ {name}"));
+                }
+            }
+        });
+    let achievements = play.achievement_lines();
+    if !achievements.is_empty() {
+        let done = achievements.iter().filter(|(_, _, d)| *d).count();
+        egui::CollapsingHeader::new(format!("업적 {done}/{}", achievements.len()))
+            .id_salt("achievements")
+            .show(ui, |ui| {
+                for (name, desc, achieved) in achievements {
+                    let line = if achieved {
+                        ui.label(format!("● {name}"))
+                    } else {
+                        ui.weak(format!("○ {name}"))
+                    };
+                    if !desc.is_empty() {
+                        line.on_hover_text(desc);
+                    }
+                }
+            });
+    }
+    let bosses = play.boss_codex();
+    if !bosses.is_empty() {
+        egui::CollapsingHeader::new("보스 도감")
+            .id_salt("boss-codex")
+            .show(ui, |ui| {
+                for (name, trace, texts) in bosses {
+                    ui.label(egui::RichText::new(format!("{name} — 흔적 {trace}")).strong());
+                    for t in texts {
+                        ui.label(format!("  {t}"));
+                    }
+                }
+            });
+    }
+}
+
 /// 플레이 중 오른쪽 패널 — 플레이어 상태·인벤토리·기록.
 fn play_inspector(ui: &mut egui::Ui, play: &PlaySession, actions: &mut UiActions) {
     ui.heading("플레이어");
@@ -1620,6 +1723,8 @@ fn play_inspector(ui: &mut egui::Ui, play: &PlaySession, actions: &mut UiActions
                 .on_hover_text("단축키 칸 — 그 칸에 있던 스킬은 밀려난다");
         });
     }
+
+    play_sandbox(ui, play, actions);
 
     // 던전 클리어 (R6-2) — 이 존의 목표.
     if let Some((cleared, goals)) = play.clear_lines() {

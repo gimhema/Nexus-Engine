@@ -29,6 +29,7 @@ mod game_data;
 mod grid;
 mod level;
 mod level_editor;
+mod map_piece;
 mod palette;
 mod play;
 mod quest_designer;
@@ -36,6 +37,7 @@ mod quest_file;
 mod ramp_tint;
 mod ron_patch;
 mod rules_editor;
+mod sandbox_file;
 mod save_file;
 mod scene;
 mod screen;
@@ -215,6 +217,8 @@ struct Editor {
     texture_carry: TextureCarry,
 
     scene: Scene,
+    /// 씬이 WorldCanvas 맵 조각을 가리키면 그 칸 그림 (`map_piece`). 프레임마다 씬과 맞춘다.
+    map_art: map_piece::MapArtSlot,
     editing: Editing,
     camera: Camera2d,
     /// 포인터 아래의 대상 — 직전 프레임 기준.
@@ -320,6 +324,7 @@ impl Default for Editor {
             target: None,
             texture_carry: TextureCarry::default(),
             scene: Scene::server_default(),
+            map_art: map_piece::MapArtSlot::default(),
             editing: Editing::default(),
             camera: Camera2d::default(),
             hover: None,
@@ -612,9 +617,12 @@ impl Editor {
         if self.play.is_some() {
             self.toggle_play();
         }
+        let from_map = scene.map.as_ref().map_or_else(String::new, |m| {
+            format!(" · 칸은 맵 조각 {} 에서 (칸 칠하기 꺼짐)", m.path)
+        });
         self.notify(
             format!(
-                "존 열기 — {} (마커 {}개)",
+                "존 열기 — {} (마커 {}개){from_map}",
                 path.display(),
                 scene.items.len()
             ),
@@ -849,6 +857,8 @@ impl Editor {
         });
         let view = self.levels.view_of(&here);
         let day_night = self.levels.day_night_of(&here);
+        let biome = self.levels.biome_of(&here);
+        let mode = self.levels.mode_of(&here);
         let options = PlayOptions {
             look,
             spawn: self.selected_player_spawn(),
@@ -858,6 +868,7 @@ impl Editor {
                 clear: self.levels.clear_of(&here),
                 here,
                 requires: self.levels.entry_conditions(),
+                zone: self.zone_name(),
             },
         };
         match PlaySession::start(&self.scene, self.camera, data, options) {
@@ -869,6 +880,7 @@ impl Editor {
                 view.apply(&mut self.camera);
                 session.set_view(view);
                 session.set_day_night(day_night);
+                session.set_level_rules(biome, &mode);
                 self.play = Some(session);
                 self.shell = Some(self.shell_for_zone());
             }
@@ -1626,6 +1638,23 @@ impl Editor {
             self.script_keys.1
         };
         session.side_input(walk, climb, jump);
+        if actions.cycle_collision {
+            session.cycle_collision();
+        }
+        if let Some(fusion) = actions.fuse {
+            session.fuse(fusion);
+        }
+        if let Some(at) = pointer
+            .filter(|p| p.over_viewport && !grabbed)
+            .and_then(|p| p.world)
+        {
+            if actions.dig {
+                session.dig_at(at);
+            }
+            if actions.place {
+                session.place_at(at);
+            }
+        }
         if !grabbed
             && let Some(p) = pointer
             && p.pressed
@@ -2098,6 +2127,27 @@ impl Editor {
                     play.set_hour(hour);
                 }
             }
+            Step::Dig(at) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.dig_at(at);
+                }
+            }
+            Step::Place(at, collision) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.set_collision(collision);
+                    play.place_at(at);
+                }
+            }
+            Step::Fuse(fusion) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.fuse(fusion);
+                }
+            }
+            Step::Weather(w) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.set_weather(w);
+                }
+            }
             Step::Trade(action) => {
                 if let Some(play) = self.play.as_mut() {
                     play.trade(action);
@@ -2303,12 +2353,22 @@ impl Editor {
             BIAS_ART,
             &mut self.commands,
         );
+        // WorldCanvas 맵 조각의 칸 그림 — 규칙 도형보다 먼저(도형은 그림이 덮지 않는 칸만 그린다).
+        if let Some(art) = self.map_art.get() {
+            art.build(
+                &self.scene.tiles,
+                &self.camera,
+                BIAS_TILE,
+                &mut self.commands,
+            );
+        }
         if self.scene_view().platformer() {
             // 횡스크롤 존은 블록·발판·사다리 모양이 곧 규칙 표시다 — 게임과 같은 그림으로.
             tiles::build_side(
                 &self.scene.tiles,
                 &self.camera,
                 BIAS_TILE,
+                self.map_art.get(),
                 &mut self.commands,
             );
         } else {
@@ -2461,16 +2521,29 @@ impl Editor {
             &mut self.commands,
         );
         if side {
+            // 플레이 중에는 **시뮬레이션의 맵**을 그린다 — 부수고 놓은 칸이 바로 보인다.
+            // 같은 월드 미터 좌표라 씬 맵보다 커도(존 전체) 그대로 그리면 된다.
+            // 맵 조각 그림은 칸이 처음 그대로일 때만 — 부순 칸은 그림이 사라지고 도형(빈 칸)으로.
+            if let Some(art) = self.map_art.get() {
+                art.build(
+                    play.world().tiles(),
+                    &self.camera,
+                    BIAS_TILE,
+                    &mut self.commands,
+                );
+            }
             tiles::build_side(
-                &self.scene.tiles,
+                play.world().tiles(),
                 &self.camera,
                 BIAS_TILE,
+                self.map_art.get(),
                 &mut self.commands,
             );
         } else {
             // 그림이 있는 칸은 규칙 색을 덮지 않는다 — 플레이 중에는 게임 화면이어야 한다.
+            // 그림 층은 씬 맵 좌표라, 시뮬레이션 맵이 같은 좌표일 때만 그쪽을 그린다.
             tiles::build(
-                &self.scene.tiles,
+                play.render_tiles().unwrap_or(&self.scene.tiles),
                 &self.camera,
                 BIAS_TILE,
                 Some(&self.scene.art),
@@ -2487,6 +2560,7 @@ impl Editor {
                 &mut self.commands,
             );
         }
+        play.build_blocks(&self.camera, px, &mut self.commands);
         play.build_ground(&self.camera, alpha, px, &mut self.commands);
 
         self.commands
@@ -2943,6 +3017,15 @@ impl App for Editor {
         }
         for e in image_warnings {
             self.notify(e, true);
+        }
+        // 맵 조각 칸 그림 — 다른 존을 열었으면 갈아 끼운다. 텍스처라 프레임 바깥에서.
+        if let Some(renderer) = self.renderer.as_mut()
+            && let Err(e) = self.map_art.sync(renderer, self.scene.map.as_ref())
+        {
+            self.notify(
+                format!("맵 조각 그림을 읽지 못함 — 도형으로 그린다: {e}"),
+                true,
+            );
         }
 
         self.build_commands(viewport, alpha);

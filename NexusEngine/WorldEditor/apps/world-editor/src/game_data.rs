@@ -154,6 +154,38 @@ struct RulesFile {
     /// 버프·상태이상 (R2b). 이름·아이콘 색은 `display.ron` 의 `buffs`.
     #[serde(default)]
     buffs: BTreeMap<u32, BuffFile>,
+    // ── 샌드박스 (형식은 `sandbox_file` 모듈 doc) ──
+    /// 블록 — 부수고 놓는 지형.
+    #[serde(default)]
+    blocks: BTreeMap<u16, crate::sandbox_file::BlockFile>,
+    /// 번호 없는 막힌 칸을 이 블록으로 본다. 0 이면 저작한 지형은 부술 수 없다.
+    #[serde(default)]
+    natural_block: u16,
+    /// 손 닿는 거리 (m) — 0 이면 기본값.
+    #[serde(default)]
+    reach: f32,
+    /// 부수기·놓기 사이 간격 (ms) — 0 이면 기본값.
+    #[serde(default)]
+    work_ms: u32,
+    #[serde(default)]
+    weather: BTreeMap<u16, crate::sandbox_file::WeatherFile>,
+    #[serde(default)]
+    biomes: BTreeMap<u16, crate::sandbox_file::BiomeFile>,
+    #[serde(default)]
+    spawn_rules: BTreeMap<u32, crate::sandbox_file::SpawnRuleFile>,
+    /// 필드보스 — 키는 보스 액터 번호.
+    #[serde(default)]
+    field_bosses: BTreeMap<u32, crate::sandbox_file::FieldBossFile>,
+    #[serde(default)]
+    traits: BTreeMap<u16, crate::sandbox_file::TraitFile>,
+    #[serde(default)]
+    skill_fusions: BTreeMap<u32, crate::sandbox_file::FusionFile>,
+    /// 업적 — 트리거와 같은 `on`·`when` + `rewards`. 한 번만·달성 표시(캐릭터 플래그 20000+N)는 앱이 붙인다.
+    #[serde(default)]
+    achievements: BTreeMap<u32, trigger_file::AchievementFile>,
+    /// 장비는 제작으로만 — 드롭 표·상점·시작 소지품에 장비가 있으면 오류.
+    #[serde(default)]
+    equipment_craft_only: bool,
 }
 
 /// 스크립트 호출 한 줄 (T5) — `data/` 기준 경로와 `fn 함수(me)`.
@@ -698,9 +730,36 @@ enum ItemFile {
         #[serde(default)]
         value: u32,
     },
+    /// 제작 재료 — 쓸 수 없다. 소모품 가방에 겹쳐 든다.
+    Material {
+        max_stack: u32,
+        #[serde(default)]
+        value: u32,
+    },
+    /// 놓을 수 있는 블록 (`blocks` 의 번호). 소모품 가방에 겹쳐 든다.
+    Block {
+        block: u16,
+        max_stack: u32,
+        #[serde(default)]
+        value: u32,
+    },
 }
 
 impl RulesFile {
+    /// 샌드박스 표 묶음 (`sandbox_file`).
+    fn sandbox(&self) -> crate::sandbox_file::Tables<'_> {
+        crate::sandbox_file::Tables {
+            blocks: &self.blocks,
+            natural_block: self.natural_block,
+            weather: &self.weather,
+            biomes: &self.biomes,
+            spawn_rules: &self.spawn_rules,
+            field_bosses: &self.field_bosses,
+            traits: &self.traits,
+            fusions: &self.skill_fusions,
+        }
+    }
+
     /// 스탯 체계 — 블록을 적지 않았으면 `None`.
     fn stats_block(&self) -> Option<&StatsFile> {
         (!self.stats.is_absent()).then_some(&self.stats)
@@ -713,7 +772,9 @@ impl ItemFile {
         match self {
             Self::Consumable { value, .. }
             | Self::Equipment { value, .. }
-            | Self::SkillBook { value, .. } => *value,
+            | Self::SkillBook { value, .. }
+            | Self::Material { value, .. }
+            | Self::Block { value, .. } => *value,
         }
     }
 
@@ -724,7 +785,10 @@ impl ItemFile {
                 stats,
                 classes,
             }),
-            Self::Consumable { .. } | Self::SkillBook { .. } => None,
+            Self::Consumable { .. }
+            | Self::SkillBook { .. }
+            | Self::Material { .. }
+            | Self::Block { .. } => None,
         }
     }
 }
@@ -816,6 +880,9 @@ struct UnitFile {
     /// NPC 기능 (R4) — `[Shop(1), Heal(price: 20)]`. 이것이 붙으면 상호작용할 수 있다.
     #[serde(default)]
     services: Vec<ServiceFile>,
+    /// 지능형 — 쫓는 길을 막은, 플레이어가 놓은 블록을 부순다.
+    #[serde(default)]
+    breaks_built: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -890,6 +957,23 @@ struct DisplayFile {
     /// 퀘스트 제목·설명 (R5).
     #[serde(default)]
     quests: BTreeMap<u32, QuestLookFile>,
+    /// 블록 이름·색 (`sandbox_file`).
+    #[serde(default)]
+    blocks: BTreeMap<u16, crate::sandbox_file::BlockLookFile>,
+    /// 날씨 이름·하늘 색.
+    #[serde(default)]
+    weather: BTreeMap<u16, crate::sandbox_file::WeatherLookFile>,
+    #[serde(default)]
+    biomes: BTreeMap<u16, crate::sandbox_file::NameFile>,
+    /// 특성 이름·설명.
+    #[serde(default)]
+    traits: BTreeMap<u16, crate::sandbox_file::TraitLookFile>,
+    /// 필드보스 도감 — 단계마다 드러나는 글.
+    #[serde(default)]
+    field_bosses: BTreeMap<u32, crate::sandbox_file::FieldBossLookFile>,
+    /// 업적 이름·설명. 번호는 `rules.ron` 의 `achievements`.
+    #[serde(default)]
+    achievements: BTreeMap<u32, crate::sandbox_file::TraitLookFile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1093,6 +1177,18 @@ pub(crate) struct GameData {
     quests: Vec<(nexus_sim::QuestId, nexus_sim::QuestDef)>,
     /// 퀘스트 제목·설명 (`display.ron`).
     quest_looks: BTreeMap<u32, QuestLookFile>,
+    /// 샌드박스 표 — 블록·날씨·바이옴·스폰 규칙·특성·조합·필드보스 (`sandbox_file`).
+    sandbox: crate::sandbox_file::Built,
+    /// 손 닿는 거리 (m)·작업 간격 (ms) — 0 이면 기본값.
+    reach: (f32, u32),
+    /// 블록 이름·색, 날씨 이름·하늘 색, 바이옴 이름, 특성 이름·설명, 필드보스 도감 글 (`display.ron`).
+    block_looks: BTreeMap<u16, (String, [f32; 4])>,
+    weather_looks: BTreeMap<u16, (String, [f32; 3])>,
+    biome_names: BTreeMap<u16, String>,
+    trait_looks: BTreeMap<u16, (String, String)>,
+    boss_texts: BTreeMap<u32, Vec<String>>,
+    /// 업적 `(번호, 이름, 설명)` — 번호 순. 판정은 `triggers` 뒤쪽에 컴파일돼 들어 있다.
+    achievements: Vec<(u32, String, String)>,
 }
 
 impl GameData {
@@ -1530,6 +1626,25 @@ impl GameData {
             script: &script_exists,
         };
         errors.extend(trigger_file::validate(&r.triggers, &known));
+        errors.extend(trigger_file::validate_achievements(&r.achievements, &known));
+        if let Some(id) = r
+            .triggers
+            .keys()
+            .find(|id| **id >= trigger_file::ACHIEVEMENT_TRIGGER_BASE)
+        {
+            errors.push(format!(
+                "트리거 {id}: 번호는 {} 미만 (그 위는 업적 자리)",
+                trigger_file::ACHIEVEMENT_TRIGGER_BASE
+            ));
+        }
+        for (id, look) in &d.achievements {
+            if !r.achievements.contains_key(id) {
+                errors.push(format!("표시 업적 {id}: rules.ron 에 없는 업적"));
+            }
+            if look.name.trim().is_empty() {
+                errors.push(format!("표시 업적 {id}: 이름이 비어 있음"));
+            }
+        }
         errors.extend(quest_file::validate(&r.quests, &known));
         // 스킬의 R3 칸 — 레벨 수식·부착 규칙.
         let stat_names: Vec<String> = r
@@ -1590,10 +1705,63 @@ impl GameData {
         for id in d.currencies.keys().filter(|c| !r.currencies.contains(c)) {
             errors.push(format!("표시 재화 {id}: rules.ron 의 currencies 에 없음"));
         }
+        // 샌드박스 표 — 블록·날씨·바이옴·스폰 규칙·필드보스·특성·스킬 조합.
+        let block_items: Vec<(u32, u16)> = r
+            .items
+            .iter()
+            .filter_map(|(id, i)| match i {
+                ItemFile::Block { block, .. } => Some((*id, *block)),
+                _ => None,
+            })
+            .collect();
+        let looks = crate::sandbox_file::Looks {
+            blocks: &d.blocks,
+            weather: &d.weather,
+            biomes: &d.biomes,
+            traits: &d.traits,
+            field_bosses: &d.field_bosses,
+        };
+        errors.extend(crate::sandbox_file::validate(
+            &r.sandbox(),
+            &looks,
+            &known,
+            &block_items,
+        ));
+        if !(r.reach == 0.0 || (r.reach.is_finite() && r.reach > 0.0)) {
+            errors.push(String::from("reach 는 0(기본값) 또는 0 보다 큰 수"));
+        }
+        // 장비는 제작으로만 — 다른 경로로 장비가 들어오면 데이터 실수다.
+        if r.equipment_craft_only {
+            let equip = |i: &u32| matches!(r.items.get(i), Some(ItemFile::Equipment { .. }));
+            for (table, entries) in &r.loot {
+                for e in entries.iter().filter(|e| equip(&e.item)) {
+                    errors.push(format!(
+                        "장비는 제작으로만: 드롭 표 {table} 에 장비 {}",
+                        e.item
+                    ));
+                }
+            }
+            for (shop, s) in &r.shops {
+                for g in s.goods.iter().filter(|g| equip(&g.item)) {
+                    errors.push(format!("장비는 제작으로만: 상점 {shop} 에 장비 {}", g.item));
+                }
+            }
+            for s in r.starting_kit.iter().filter(|s| equip(&s.item)) {
+                errors.push(format!("장비는 제작으로만: 시작 소지품에 장비 {}", s.item));
+            }
+        }
         if !errors.is_empty() {
             return Err(format!("게임 데이터 오류 — {}", errors.join(" / ")));
         }
         let built = class_file::build(r.stats_block(), &r.classes);
+        let actor_def = |a: u32| {
+            r.actors.get(&a).map(|u| UnitDef {
+                actor: ActorType(a),
+                bounty: (u.bounty > 0).then(|| trade_file::price(default_currency, u.bounty)),
+                ..u.into()
+            })
+        };
+        let sandbox = crate::sandbox_file::build(&r.sandbox(), &actor_def);
         // 다른 레벨로 가는 목적지의 레벨 이름 — 처음 나온 순서대로 1, 2, 3 … (R4-2).
         let mut travel_levels: Vec<String> = Vec::new();
         for t in r.teleports.values() {
@@ -1768,7 +1936,19 @@ impl GameData {
                 protect_ms: r.revive.protect_ms,
             },
             script_sources: BTreeMap::new(),
-            triggers: trigger_file::to_sim(&r.triggers),
+            triggers: {
+                let player = r
+                    .default_actors
+                    .get(&MarkerKindFile::Player)
+                    .copied()
+                    .unwrap_or(1);
+                let mut t = trigger_file::to_sim(&r.triggers);
+                t.extend(trigger_file::achievements_to_sim(
+                    &r.achievements,
+                    ActorType(player),
+                ));
+                t
+            },
             stat_rules: built.as_ref().map(|(rules, _)| rules.clone()),
             classes: built.map(|(_, c)| c).unwrap_or_default(),
             class_skills: r
@@ -1862,6 +2042,47 @@ impl GameData {
             destination_names: d.teleports.clone(),
             quests: quest_file::to_sim(&r.quests),
             quest_looks: d.quests.clone(),
+            sandbox,
+            reach: (r.reach, r.work_ms),
+            block_looks: d
+                .blocks
+                .iter()
+                .map(|(id, l)| {
+                    let (r_, g, b) = l.color;
+                    (*id, (l.name.clone(), [r_, g, b, 1.0]))
+                })
+                .collect(),
+            weather_looks: d
+                .weather
+                .iter()
+                .map(|(id, l)| (*id, (l.name.clone(), [l.tint.0, l.tint.1, l.tint.2])))
+                .collect(),
+            biome_names: d
+                .biomes
+                .iter()
+                .map(|(id, l)| (*id, l.name.clone()))
+                .collect(),
+            trait_looks: d
+                .traits
+                .iter()
+                .map(|(id, l)| (*id, (l.name.clone(), l.description.clone())))
+                .collect(),
+            boss_texts: d
+                .field_bosses
+                .iter()
+                .map(|(id, l)| (*id, l.stages.clone()))
+                .collect(),
+            achievements: r
+                .achievements
+                .keys()
+                .map(|id| {
+                    let (name, desc) = d.achievements.get(id).map_or_else(
+                        || (format!("업적 #{id}"), String::new()),
+                        |l| (l.name.clone(), l.description.clone()),
+                    );
+                    (*id, name, desc)
+                })
+                .collect(),
             equip_rules: equipment
                 .iter()
                 .filter(|e| !e.stats.is_empty() || !e.classes.is_empty())
@@ -1983,6 +2204,106 @@ impl GameData {
         for (id, def) in &self.quests {
             world.define_quest(*id, def.clone());
         }
+        // 샌드박스 — 블록·날씨·바이옴·스폰 규칙·특성·스킬 조합. 바이옴은 레벨이 고른다(`set_biome`).
+        let s = &self.sandbox;
+        for &(id, def) in &s.blocks {
+            world.define_block(id, def);
+        }
+        world.set_natural_block(s.natural_block);
+        let (reach, work) = self.reach;
+        world.set_reach(
+            if reach > 0.0 {
+                reach
+            } else {
+                nexus_sim::DEFAULT_REACH
+            },
+            if work > 0 {
+                work
+            } else {
+                nexus_sim::DEFAULT_WORK_MS
+            },
+        );
+        for (id, def) in &s.weathers {
+            world.define_weather(*id, def.clone());
+        }
+        for (id, def) in &s.biomes {
+            world.define_biome(*id, def.clone());
+        }
+        for (id, def) in &s.traits {
+            world.define_trait(*id, def.clone());
+        }
+        for (id, def) in &s.fusions {
+            world.define_fusion(*id, def.clone());
+        }
+    }
+
+    /// 스폰 규칙을 등록한다 — 플레이어를 세운 **뒤에** (첫 판정 시각이 등록 시각 기준이다).
+    pub(crate) fn install_spawn_rules(&self, world: &mut SimWorld) {
+        for (id, def) in &self.sandbox.spawn_rules {
+            world.define_spawn_rule(*id, def.clone());
+        }
+    }
+
+    // ── 샌드박스 표시 (sandbox_file) ──────────────────────────────────────────
+
+    pub(crate) fn block_name(&self, id: nexus_sim::BlockId) -> String {
+        self.block_looks
+            .get(&id.0)
+            .map_or_else(|| format!("블록 #{}", id.0), |l| l.0.clone())
+    }
+
+    /// 블록 색 — 표시 데이터에 없으면 회색.
+    pub(crate) fn block_color(&self, id: nexus_sim::BlockId) -> Option<[f32; 4]> {
+        self.block_looks.get(&id.0).map(|l| l.1)
+    }
+
+    pub(crate) fn weather_name(&self, id: nexus_sim::WeatherId) -> String {
+        self.weather_looks
+            .get(&id.0)
+            .map_or_else(|| format!("날씨 #{}", id.0), |l| l.0.clone())
+    }
+
+    /// 날씨가 하늘에 곱하는 색 — 없으면 흰색.
+    pub(crate) fn weather_tint(&self, id: nexus_sim::WeatherId) -> [f32; 3] {
+        self.weather_looks.get(&id.0).map_or([1.0; 3], |l| l.1)
+    }
+
+    pub(crate) fn biome_name(&self, id: nexus_sim::BiomeId) -> String {
+        self.biome_names
+            .get(&id.0)
+            .cloned()
+            .unwrap_or_else(|| format!("바이옴 #{}", id.0))
+    }
+
+    /// 특성 `(이름, 설명)`.
+    pub(crate) fn trait_look(&self, id: nexus_sim::TraitId) -> (String, String) {
+        self.trait_looks
+            .get(&id.0)
+            .cloned()
+            .unwrap_or_else(|| (format!("특성 #{}", id.0), String::new()))
+    }
+
+    /// 필드보스 `(보스 액터, 흔적 플래그, 임계값)`.
+    pub(crate) fn field_bosses(&self) -> &[(ActorType, nexus_sim::FlagId, Vec<i32>)] {
+        &self.sandbox.field_bosses
+    }
+
+    /// 업적 `(번호, 이름, 설명)` — 번호 순. 달성 여부는 캐릭터 플래그 [`trigger_file::achievement_flag`].
+    pub(crate) fn achievements(&self) -> &[(u32, String, String)] {
+        &self.achievements
+    }
+
+    /// 도감 단계마다 드러나는 글.
+    pub(crate) fn boss_texts(&self, actor: ActorType) -> &[String] {
+        self.boss_texts.get(&actor.0).map_or(&[], Vec::as_slice)
+    }
+
+    /// 블록 아이템이 놓는 블록 — 블록 아이템이 아니면 `None`.
+    pub(crate) fn block_of_item(&self, item: ItemId) -> Option<nexus_sim::BlockId> {
+        self.items.iter().find_map(|(id, d)| match d.kind {
+            SimItemKind::Block { block } if *id == item => Some(block),
+            _ => None,
+        })
     }
 
     // ── 재화 매니저용 읽기 (R7) — 표를 고치지 않고 보기만 한다 ────────────────
@@ -2284,6 +2605,11 @@ impl GameData {
             .map_or_else(default_buff_color, |l| l.1)
     }
 
+    /// 모든 스킬 번호 — 번호 순 (스킬 도감).
+    pub(crate) fn skill_ids(&self) -> impl Iterator<Item = SkillId> + '_ {
+        self.skills.iter().map(|(id, _)| *id)
+    }
+
     pub(crate) fn skill_name(&self, id: SkillId) -> String {
         self.skill_names
             .get(&id)
@@ -2437,6 +2763,18 @@ impl From<ItemFile> for ItemDef {
                 },
                 max_stack,
             },
+            ItemFile::Material { max_stack, .. } => Self {
+                kind: SimItemKind::Material,
+                max_stack,
+            },
+            ItemFile::Block {
+                block, max_stack, ..
+            } => Self {
+                kind: SimItemKind::Block {
+                    block: nexus_sim::BlockId(block),
+                },
+                max_stack,
+            },
         }
     }
 }
@@ -2474,6 +2812,7 @@ impl From<&UnitFile> for UnitDef {
                 defense: u.growth.defense,
             },
             respawn_ms: u.respawn_ms,
+            breaks_built: u.breaks_built,
         }
     }
 }
@@ -2801,6 +3140,10 @@ pub(crate) enum ItemKindForm {
     },
     /// 스킬북 (R3) — 쓰면 그 스킬을 배운다 / 한 레벨 올린다.
     SkillBook { skill: u32, max_stack: u32 },
+    /// 제작 재료 — 쓸 수 없다.
+    Material { max_stack: u32 },
+    /// 놓을 수 있는 블록.
+    Block { block: u16, max_stack: u32 },
 }
 
 /// 장비의 스탯 보너스·직업 제한 (R2).
@@ -2963,6 +3306,12 @@ impl ItemForm {
             ),
             ItemKindForm::SkillBook { skill, max_stack } => {
                 format!("{id}: SkillBook(skill: {skill}, max_stack: {max_stack}),")
+            }
+            ItemKindForm::Material { max_stack } => {
+                format!("{id}: Material(max_stack: {max_stack}),")
+            }
+            ItemKindForm::Block { block, max_stack } => {
+                format!("{id}: Block(block: {block}, max_stack: {max_stack}),")
             }
         }
     }
@@ -3347,6 +3696,12 @@ impl BuffForm {
 }
 
 /// 두 파일에서 아이템·스킬·드롭 표를 읽는다. 표시 반쪽이 없는 번호는 빈 이름으로 만든다.
+/// 필드보스 표의 보스 액터 번호 — 액터 번호 바꾸기가 따라 옮긴다.
+pub(crate) fn field_boss_ids(rules: &str) -> Result<Vec<u32>, String> {
+    let r: RulesFile = ron::from_str(rules).map_err(|e| format!("{RULES_PATH}: {e}"))?;
+    Ok(r.field_bosses.keys().copied().collect())
+}
+
 pub(crate) fn table_forms(rules: &str, display: &str) -> Result<TableForms, String> {
     let r: RulesFile = ron::from_str(rules).map_err(|e| format!("{RULES_PATH}: {e}"))?;
     let d: DisplayFile = ron::from_str(display).map_err(|e| format!("{DISPLAY_PATH}: {e}"))?;
@@ -3386,6 +3741,10 @@ pub(crate) fn table_forms(rules: &str, display: &str) -> Result<TableForms, Stri
                 ItemFile::SkillBook {
                     skill, max_stack, ..
                 } => ItemKindForm::SkillBook { skill, max_stack },
+                ItemFile::Material { max_stack, .. } => ItemKindForm::Material { max_stack },
+                ItemFile::Block {
+                    block, max_stack, ..
+                } => ItemKindForm::Block { block, max_stack },
             };
             let look = d.items.get(id);
             (

@@ -47,6 +47,91 @@ pub(crate) struct ClearState {
     pub(crate) done: bool,
 }
 
+/// 생존 모드 — `duration_ms` 동안 플레이어가 한 번도 쓰러지지 않으면 클리어 (게임 모드 `Survival`).
+///
+/// 클리어하면 [`Event::SurvivalCleared`](crate::Event::SurvivalCleared) + 보상(플레이어마다), 그리고
+/// 던전 클리어처럼 `Condition::Cleared` 가 참이 된다 — 같은 나가는 문을 쓴다. 쓰러지면
+/// [`Event::SurvivalFailed`](crate::Event::SurvivalFailed) 이고 그 존에서는 다시 시작하지 않는다(레벨을 다시 연다).
+/// 밤의 습격 같은 몰려오는 적은 스폰 규칙(`crate::spawn`)이 맡는다 — 이 모듈은 시계와 판정뿐이다.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SurvivalDef {
+    pub duration_ms: u32,
+    pub rewards: Vec<Effect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SurvivalState {
+    Running { until: std::time::Duration },
+    Failed,
+    Cleared,
+}
+
+impl crate::world::SimWorld {
+    /// 생존 모드를 켠다 (설정 작업 — 레벨을 열 때). 시계는 지금부터 잰다.
+    pub fn set_survival(&mut self, def: Option<SurvivalDef>) {
+        let until = |d: &SurvivalDef| {
+            self.now() + std::time::Duration::from_millis(u64::from(d.duration_ms.max(1)))
+        };
+        self.survival = def.map(|d| {
+            let state = SurvivalState::Running { until: until(&d) };
+            (d, state)
+        });
+    }
+
+    /// 버텨야 할 남은 시간 — 생존 모드가 진행 중일 때만.
+    #[must_use]
+    pub fn survival_left(&self) -> Option<std::time::Duration> {
+        match self.survival.as_ref()?.1 {
+            SurvivalState::Running { until } => Some(until.saturating_sub(self.now())),
+            _ => None,
+        }
+    }
+
+    /// 생존 모드가 실패했는가.
+    #[must_use]
+    pub fn survival_failed(&self) -> bool {
+        matches!(self.survival, Some((_, SurvivalState::Failed)))
+    }
+
+    pub(crate) fn survival_cleared(&self) -> bool {
+        matches!(self.survival, Some((_, SurvivalState::Cleared)))
+    }
+
+    /// tick 끝 — 클리어 뒤, 포털 앞.
+    pub(crate) fn run_survival(&mut self, events: &mut Vec<crate::Event>) {
+        let Some((def, SurvivalState::Running { until })) = self.survival.clone() else {
+            return;
+        };
+        let players: Vec<nexus_core::Entity> = self
+            .units()
+            .filter(|(_, u)| u.def.class.is_some())
+            .map(|(e, _)| e)
+            .collect();
+        let fell = events
+            .iter()
+            .any(|e| matches!(e, crate::Event::Died { unit, .. } if players.contains(unit)));
+        if fell {
+            if let Some((_, s)) = self.survival.as_mut() {
+                *s = SurvivalState::Failed;
+            }
+            events.push(crate::Event::SurvivalFailed);
+            return;
+        }
+        if self.now() < until {
+            return;
+        }
+        if let Some((_, s)) = self.survival.as_mut() {
+            *s = SurvivalState::Cleared;
+        }
+        events.push(crate::Event::SurvivalCleared);
+        for p in players {
+            for effect in &def.rewards {
+                self.apply_effect(*effect, p, events);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -262,5 +347,69 @@ mod tests {
         let mut auth = LocalAuthority::new(w);
         assert_eq!(cleared(&auth.tick(DT)), 0);
         assert!(!auth.world().is_cleared());
+    }
+
+    // ── 생존 모드 ────────────────────────────────────────────────────────────
+
+    fn survivor() -> (LocalAuthority, Entity) {
+        let mut w = SimWorld::new(TileMap::new(8, 8, 1.0, Vec2::ZERO, Tile::default()));
+        let p = w.spawn_unit(
+            Vec2::splat(2.5),
+            0.0,
+            UnitDef {
+                class: Some(ClassId(1)),
+                max_hp: 50,
+                ..UnitDef::default()
+            },
+        );
+        w.set_survival(Some(SurvivalDef {
+            duration_ms: 1000,
+            rewards: vec![Effect::GiveExp(30)],
+        }));
+        (LocalAuthority::new(w), p)
+    }
+
+    #[test]
+    fn surviving_the_clock_clears_the_zone_and_pays_out() {
+        let (mut auth, p) = survivor();
+        let mut all = Vec::new();
+        for _ in 0..25 {
+            all.extend(auth.tick(DT));
+        }
+        assert_eq!(
+            all.iter().filter(|e| **e == Event::SurvivalCleared).count(),
+            1
+        );
+        assert!(auth.world().is_cleared(), "나가는 문이 열린다");
+        assert!(auth.world().check(&Condition::Cleared, p));
+        assert_eq!(auth.world().unit(p).unwrap().progress().exp(), 30);
+        assert_eq!(auth.world().survival_left(), None);
+    }
+
+    #[test]
+    fn falling_before_the_end_fails_for_good() {
+        let (mut auth, p) = survivor();
+        auth.tick(DT);
+        assert!(auth.world().survival_left().is_some());
+        // 독으로 쓰러뜨린다.
+        auth.world_mut().define_buff(
+            crate::BuffId(1),
+            crate::BuffDef {
+                duration_ms: 500,
+                tick_ms: 50,
+                tick_hp: -100,
+                ..crate::BuffDef::default()
+            },
+        );
+        let mut events = Vec::new();
+        auth.world_mut()
+            .apply_buff(p, crate::BuffId(1), None, &mut events);
+        let mut all = Vec::new();
+        for _ in 0..30 {
+            all.extend(auth.tick(DT));
+        }
+        assert!(all.contains(&Event::SurvivalFailed));
+        assert!(!all.contains(&Event::SurvivalCleared));
+        assert!(auth.world().survival_failed() && !auth.world().is_cleared());
     }
 }

@@ -62,6 +62,10 @@ pub struct Tile {
     pub level: u8,
     /// 경사로인가. 자기 레벨과 **한 단계** 차이나는 이웃을 이어 준다.
     pub ramp: bool,
+    /// 이 칸을 이루는 블록 (`crate::block`). 0 = 정하지 않음 — 저작한 지형은 대개 0 이다.
+    pub block: crate::block::BlockId,
+    /// 플레이어가 놓은 칸 — 지능형 몬스터가 부술 수 있는 것은 이것뿐이다.
+    pub built: bool,
 }
 
 impl Default for Tile {
@@ -70,7 +74,17 @@ impl Default for Tile {
             walkable: true,
             level: 0,
             ramp: false,
+            block: crate::block::BlockId::NONE,
+            built: false,
         }
+    }
+}
+
+impl Tile {
+    /// 아무것도 없는 칸 — 블록을 놓을 수 있다.
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
     }
 }
 
@@ -659,6 +673,7 @@ mod tests {
                 walkable: true,
                 level,
                 ramp,
+                ..Tile::default()
             },
         );
     }
@@ -993,6 +1008,7 @@ mod tests {
                     walkable: !rng.next_u64().is_multiple_of(3),
                     level: (rng.next_u64() % 3) as u8,
                     ramp: rng.next_u64().is_multiple_of(5),
+                    ..Tile::default()
                 };
                 assert!(map.set(c, tile));
                 truth.insert(world_key(&map, c), tile);

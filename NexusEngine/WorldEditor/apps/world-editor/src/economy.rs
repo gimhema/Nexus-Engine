@@ -298,6 +298,7 @@ pub(crate) fn simulate_level(
                 here: id.to_owned(),
                 requires: levels.entry_conditions(),
                 clear: levels.clear_of(id),
+                zone: String::new(),
             },
             ..PlayOptions::default()
         },
@@ -723,6 +724,7 @@ mod tests {
                         here: id.to_owned(),
                         requires: levels.entry_conditions(),
                         clear: levels.clear_of(id),
+                        zone: String::new(),
                     },
                     ..PlayOptions::default()
                 },

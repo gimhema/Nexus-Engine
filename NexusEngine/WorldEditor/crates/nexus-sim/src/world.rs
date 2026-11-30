@@ -66,9 +66,25 @@ pub struct SimWorld {
     /// 스킬 정적 데이터. 존을 읽을 때 채운다.
     skills: HashMap<SkillId, SkillDef>,
     items: HashMap<ItemId, ItemDef>,
-    loot_tables: HashMap<LootTableId, Vec<LootEntry>>,
+    pub(crate) loot_tables: HashMap<LootTableId, Vec<LootEntry>>,
     factions: FactionTable,
-    rng: Rng,
+    pub(crate) rng: Rng,
+    /// 블록 규칙과 바뀐 칸 (`crate::block`).
+    pub(crate) blocks: crate::block::Blocks,
+    /// 날씨·바이옴 (`crate::weather`).
+    pub(crate) weathers: HashMap<crate::weather::WeatherId, crate::weather::WeatherDef>,
+    pub(crate) biomes: HashMap<crate::weather::BiomeId, crate::weather::BiomeDef>,
+    pub(crate) biome: Option<crate::weather::BiomeId>,
+    pub(crate) weather: Option<crate::weather::WeatherState>,
+    /// 스폰 규칙 — 번호 순으로 본다 (`crate::spawn`).
+    pub(crate) spawn_rules:
+        BTreeMap<crate::spawn::SpawnRuleId, (crate::spawn::SpawnRuleDef, crate::spawn::SpawnState)>,
+    /// 특성 (`crate::traits`).
+    pub(crate) traits: BTreeMap<crate::traits::TraitId, crate::traits::TraitDef>,
+    /// 스킬 조합 (`crate::fusion`).
+    pub(crate) fusions: BTreeMap<crate::fusion::FusionId, crate::fusion::FusionDef>,
+    /// 생존 모드 (`crate::dungeon`).
+    pub(crate) survival: Option<(crate::dungeon::SurvivalDef, crate::dungeon::SurvivalState)>,
     pickup_range: f32,
     /// 땅의 아이템이 사라지기까지. `None` 이면 사라지지 않는다.
     ground_item_lifetime: Option<Duration>,
@@ -133,6 +149,15 @@ impl SimWorld {
             loot_tables: HashMap::new(),
             factions: FactionTable::default(),
             rng: Rng::new(0),
+            blocks: crate::block::Blocks::default(),
+            weathers: HashMap::new(),
+            biomes: HashMap::new(),
+            biome: None,
+            weather: None,
+            spawn_rules: BTreeMap::new(),
+            traits: BTreeMap::new(),
+            fusions: BTreeMap::new(),
+            survival: None,
             pickup_range: DEFAULT_PICKUP_RANGE,
             ground_item_lifetime: None,
             now: Duration::ZERO,
@@ -210,7 +235,7 @@ impl SimWorld {
     /// 지금 존을 클리어했는가 (R6-2).
     #[must_use]
     pub fn is_cleared(&self) -> bool {
-        self.clear.as_ref().is_some_and(|(_, s)| s.done)
+        self.clear.as_ref().is_some_and(|(_, s)| s.done) || self.survival_cleared()
     }
 
     /// 인스턴스 범위 플래그 전부 (R6-2).
@@ -1669,6 +1694,12 @@ impl SimWorld {
             Condition::HasSkill(skill) => unit.is_some_and(|u| u.knows(*skill)),
             Condition::Cleared => self.is_cleared(),
             Condition::HasBuff(buff) => unit.is_some_and(|u| u.has_buff(*buff)),
+            Condition::Night => self.is_night(),
+            Condition::Weather(w) => self.weather() == Some(*w),
+            Condition::Biome(b) => self.biome() == Some(*b),
+            Condition::BuiltNear { radius, count } => {
+                unit.is_some_and(|u| self.built_near(u.pos, *radius) >= *count)
+            }
         }
     }
 
@@ -2374,6 +2405,9 @@ impl SimWorld {
         t.died_at = Some(now);
         t.buffs.clear();
         let (corpse, table, reward, bounty) = (t.pos, t.def.loot, t.def.exp_reward, t.def.bounty);
+        if let Some(rule) = t.spawned_by {
+            self.note_spawned_death(rule);
+        }
         events.push(Event::Died {
             unit: target,
             killer,
@@ -2547,7 +2581,9 @@ impl SimWorld {
                 }
                 return Ok(());
             }
-            ItemKind::Equipment { .. } => return Err(Rejection::NotUsable),
+            ItemKind::Equipment { .. } | ItemKind::Material | ItemKind::Block { .. } => {
+                return Err(Rejection::NotUsable);
+            }
         };
 
         let u = self.unit_mut(unit).ok_or(Rejection::UnknownEntity)?;
@@ -2786,14 +2822,33 @@ impl SimWorld {
                 to: u.pos,
             })
             .collect();
+        let sight = self
+            .triggers
+            .values()
+            .filter_map(|t| match t.on {
+                crate::trigger::On::Sighted { radius, .. } => Some(radius),
+                _ => None,
+            })
+            .fold(None, |m: Option<f32>, r| Some(m.map_or(r, |m| m.max(r))));
+        if let Some(r) = sight {
+            let fresh: Vec<Entity> = events
+                .iter()
+                .filter_map(|e| match *e {
+                    Event::Spawned { unit, .. } | Event::Respawned { unit, .. } => Some(unit),
+                    _ => None,
+                })
+                .collect();
+            happenings.extend(self.sightings(r, &fresh));
+        }
         let mut seen = 0;
         for _ in 0..MAX_ROUNDS {
             let end = events.len();
-            happenings.extend(
-                events[seen..end]
-                    .iter()
-                    .filter_map(|e| self.happening(e, &events[..end])),
-            );
+            for e in &events[seen..end] {
+                if let Some(h) = self.happening(e, &events[..end]) {
+                    happenings.push(h);
+                }
+                self.shared_happenings(e, &mut happenings);
+            }
             seen = end;
             if happenings.is_empty() {
                 break;
@@ -2854,12 +2909,84 @@ impl SimWorld {
                 unit,
                 actor: self.unit(npc)?.def.actor,
             }),
+            Event::BlockBroken { unit, block, .. } => Some(Happening::Broke { unit, block }),
+            Event::BlockPlaced { unit, block, .. } => Some(Happening::Placed { unit, block }),
             _ => None,
         }
     }
 
+    /// 한 이벤트에서 여러 대상이 나오는 일 — 해 뜸·짐은 플레이어마다, 주고받기는 플레이어 쪽마다.
+    /// 트리거만 본다.
+    fn shared_happenings(&self, event: &Event, out: &mut Vec<Happening>) {
+        let is_player = |e: Entity| self.unit(e).is_some_and(|u| u.def.class.is_some());
+        match *event {
+            Event::NightBegan | Event::DayBegan => {
+                let night = matches!(event, Event::NightBegan);
+                out.extend(
+                    self.player_units()
+                        .map(|unit| Happening::Turned { unit, night }),
+                );
+            }
+            Event::Damaged {
+                attacker, target, ..
+            } => {
+                for (me, other) in [(attacker, target), (target, attacker)] {
+                    if me != other
+                        && is_player(me)
+                        && let Some(o) = self.unit(other)
+                    {
+                        out.push(Happening::Fought {
+                            unit: me,
+                            actor: o.def.actor,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 플레이어마다 보이는 유닛과의 거리 변화 — `On::Sighted` 트리거가 있을 때만, `max_radius` 안쪽만.
+    fn sightings(&self, max_radius: f32, fresh: &[Entity]) -> Vec<Happening> {
+        let mut out = Vec::new();
+        let tiles = &self.tiles;
+        for p in self.player_units() {
+            let Some(pu) = self.unit(p).filter(|u| u.is_alive()) else {
+                continue;
+            };
+            let eye = tiles.world_to_tile(pu.pos);
+            for (other, o) in self.units() {
+                if other == p || !o.is_alive() || o.def.class.is_some() {
+                    continue;
+                }
+                let to = pu.pos.distance(o.pos);
+                if to > max_radius || !tiles.can_see(eye, tiles.world_to_tile(o.pos)) {
+                    continue;
+                }
+                // 이번 tick 에 나타난 유닛은 "멀리 있다가 들어온" 것으로 본다.
+                let from = if fresh.contains(&other) || fresh.contains(&p) {
+                    f32::INFINITY
+                } else {
+                    pu.prev_pos.distance(o.prev_pos)
+                };
+                out.push(Happening::Saw {
+                    unit: p,
+                    actor: o.def.actor,
+                    from,
+                    to,
+                });
+            }
+        }
+        out
+    }
+
     /// 효과 하나를 적용한다. 바뀐 것만 이벤트로 알린다 (같은 값으로 `SetFlag` 하면 조용하다).
-    fn apply_effect(&mut self, effect: Effect, subject: Entity, events: &mut Vec<Event>) {
+    pub(crate) fn apply_effect(
+        &mut self,
+        effect: Effect,
+        subject: Entity,
+        events: &mut Vec<Event>,
+    ) {
         match effect {
             Effect::SetFlag { scope, flag, value } => {
                 self.write_flag(scope, flag, subject, |_| value, events);
@@ -2978,7 +3105,9 @@ impl SimWorld {
                 crate::clock::Turn::None => {}
             }
         }
+        self.step_weather(events);
         self.respawn_due(events);
+        self.run_spawns(events);
         self.expire_ground_items(events);
         self.run_buffs(events);
         let tick = dt;

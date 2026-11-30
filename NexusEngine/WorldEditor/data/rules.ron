@@ -60,6 +60,8 @@
             requires: Level(cmp: Ge, value: 3),
         ),
         10: (range: 1.5, cooldown_ms: 1200, damage_mult: 1.0, buff: Some(1)),  // 독 물기 — 슬라임 왕
+        // 돌풍 베기 — 강베기 + 돌 던지기를 조합해 얻는다 (skill_fusions 1). 대상 둘레 1.5m.
+        11: (range: 3.0, cooldown_ms: 4000, damage_mult: 2.2, mp_cost: 25, radius: 1.5),
     },
 
     // 버프·상태이상 (R2b) — 수치는 파생 스탯에 더해지고, 같은 버프를 다시 걸면 시간만 다시 잰다.
@@ -103,10 +105,16 @@
         // 스킬북 (R3) — 쓰면 그 스킬을 배운다 / 한 레벨 올린다. 드롭 표·상점에 실으면 그것이 습득 경로다.
         3001: SkillBook(skill: 7, max_stack: 5, value: 300),   // 회오리 베기 비급 — 전사는 이미 가졌다
         3002: SkillBook(skill: 9, max_stack: 5, value: 800),   // 화염구 마도서 — 상점 1 이 판다
+        // 블록 아이템 — 부수면 떨어지고 E 로 놓는다 (blocks). 재료는 쓸 수 없는 제작 재료.
+        4001: Block(block: 1, max_stack: 99, value: 1),   // 흙 블록
+        4002: Block(block: 2, max_stack: 99, value: 3),   // 나무 판자
+        910: Material(max_stack: 99, value: 2),   // 돌 조각 — 흙을 파면 가끔 나온다
     },
 
     // 드롭 테이블 — 줄마다 따로 굴린다.
     loot: {
+        // 흙을 팔 때 더 굴리는 표 (blocks 1, 번호는 몬스터 표와 떨어뜨려 둔다).
+        20: [(item: 910, count: 1, chance_per_mille: 200)],
         1: [
             (item: 909, count: 1, chance_per_mille: 800),
             (item: 501, count: 1, chance_per_mille: 250),
@@ -258,6 +266,23 @@
             exp_reward: 400,
             bounty: 100,
         ),
+        // 들판의 거대 슬라임 — 필드보스 (field_bosses). 밤에 마을 들판에 한 마리만 나타나고,
+        // 플레이어가 쌓은 블록이 길을 막으면 부수고 온다 (breaks_built).
+        130: (
+            move_speed: 1.6,
+            max_hp: 900,
+            attack: 34,
+            defense: 10,
+            faction: 201,
+            ai: Aggressive,
+            aggro_range: 9.0,
+            leash_range: 24.0,
+            basic_attack: Some(2),
+            loot: Some(1),
+            exp_reward: 600,
+            bounty: 150,
+            breaks_built: true,
+        ),
     },
 
     // 마커 종류별 기본 액터 — 마커가 타입을 정하지 않았을 때(예전 존 파일 포함) 쓴다.
@@ -357,6 +382,8 @@
             recipes: [
                 (inputs: [(item: 909, count: 5)], fee: 10, output: 501),
                 (inputs: [(item: 909, count: 10)], output: 1101, requires: Level(cmp: Ge, value: 3)),
+                // 흙 블록 4 → 나무 판자 2 (샌드박스).
+                (inputs: [(item: 4001, count: 4)], output: 4002, count: 2),
             ],
         ),
     },
@@ -470,5 +497,89 @@
             when: Actor(1),
             then: [StartQuest(3)],
         ),
+        // 보스 흔적치 — 들판의 거대 슬라임(130)을 보고·맞붙고·쓰러뜨리면 쌓인다 (보스 도감, field_bosses).
+        5: (
+            on: Sighted(actor: Some(130), radius: 10.0),
+            then: [AddFlag(scope: Character, flag: 30130, delta: 1)],
+        ),
+        6: (
+            on: Engaged(actor: Some(130)),
+            then: [AddFlag(scope: Character, flag: 30130, delta: 1)],
+        ),
+        7: (
+            on: Killed(actor: Some(130)),
+            then: [AddFlag(scope: Character, flag: 30130, delta: 10)],
+        ),
+    },
+
+    // ── 샌드박스 ─────────────────────────────────────────────────────────────
+    // 형식은 apps/world-editor/src/sandbox_file.rs 모듈 문서. 이름·색은 display.ron.
+
+    // 블록 — allowed = 놓을 때 고를 수 있는 통과 속성(Solid 블록 · Platform 발판 · Background 배경),
+    // hits = 부수는 데 드는 타격 수, item = 부수면 떨어지는 블록 아이템, loot = 더 굴리는 드롭 표.
+    blocks: {
+        1: (allowed: [Solid, Platform, Background], hits: 2, item: Some(4001), loot: Some(20)),   // 흙
+        2: (allowed: [Solid, Platform, Background], hits: 3, item: Some(4002)),   // 나무 판자
+        9: (breakable: false),   // 기반암
+    },
+    // 번호 없이 칠한 막힌 칸(저작한 땅)은 흙으로 본다 — 존을 다시 칠하지 않아도 팔 수 있다.
+    natural_block: 1,
+    // 손 닿는 거리 (m) · 부수기·놓기 간격 (ms).
+    reach: 2.5,
+    work_ms: 250,
+
+    // 날씨 — min_ms~max_ms 동안 머물고 next 가중치로 다음 날씨를 굴린다.
+    weather: {
+        1: (min_ms: 60000, max_ms: 120000, next: [(2, 1), (3, 1)]),   // 맑음
+        2: (min_ms: 30000, max_ms: 60000, next: [(1, 1)]),   // 비
+        3: (min_ms: 30000, max_ms: 60000, next: [(1, 2), (2, 1)]),   // 안개
+    },
+    // 바이옴 — 레벨 파일의 biome 이 고른다. weathers 는 첫 날씨 가중치.
+    biomes: {
+        1: (weathers: [(1, 3), (2, 1), (3, 1)]),   // 들판
+    },
+    // 스폰 규칙 — period_ms 마다 when 이 참이면(대상 = 첫 플레이어) 한 마리씩, max_alive 까지.
+    // anchor: Area(center, radius) · AroundPlayer(min, max). unique 면 한 마리, 쓰러진 뒤 cooldown_ms 를 기다린다.
+    spawn_rules: {
+        // 밤의 습격 — 들판에서 밤이면 플레이어 둘레에 슬라임이 몰려온다.
+        1: (actor: 100, biome: Some(1), when: Night, max_alive: 3, period_ms: 8000, anchor: AroundPlayer(min: 8.0, max: 14.0)),
+        // 필드보스 — 밤의 들판 동쪽 끝.
+        2: (actor: 130, biome: Some(1), when: Night, period_ms: 5000, anchor: Area(center: (30.0, 0.0), radius: 3.0), unique: true, cooldown_ms: 300000, corpse_ms: 10000),
+    },
+    // 필드보스 — 키는 보스 액터. trace_flag(보스 흔적치 대역 30000~)가 stages 의 값을 넘을 때마다 도감이 한 단계 열린다.
+    field_bosses: {
+        130: (spawn_rule: 2, trace_flag: 30130, stages: [1, 5, 15]),
+    },
+    // 특성 — tracks 의 일을 할 때마다 경험치, curve(변수 level = 지금 레벨)를 넘으면 레벨, per_level 만큼 파생값이 는다.
+    // hidden 이면 처음 얻기 전까지 보이지 않는다.
+    traits: {
+        1: (tracks: [(Kill(), 1)], curve: "5 + level * 5", max_level: 10, per_level: (attack: 1)),   // 사냥꾼
+        2: (tracks: [(Break(), 1)], curve: "10 + level * 10", max_level: 10, per_level: (max_hp: 5)),   // 광부
+        3: (tracks: [(Place(), 1)], curve: "10 + level * 10", max_level: 10, per_level: (defense: 1)),   // 건축가
+        4: (tracks: [(Kill(actor: Some(130)), 1)], curve: "1", max_level: 1, per_level: (attack: 5, move_pct: 10), hidden: true),   // 거인 사냥꾼
+    },
+    // 스킬 조합 — inputs 를 다 가지면 output 을 배운다. consume 이면 재료 스킬을 잊는다.
+    skill_fusions: {
+        1: (inputs: [5, 6], output: 11),   // 강베기 + 돌 던지기 → 돌풍 베기
+    },
+    // 업적 — 트리거와 같은 on · when(적지 않으면 늘 참) + rewards. 번호는 1~9999.
+    // 플레이어 액터만, 한 번만 얻는다 — 달성하면 캐릭터 플래그 20000+번호가 1 이 된다(앱이 붙인다).
+    // 일반 트리거가 다 끝난 뒤에 판정하므로, 트리거가 센 플래그를 같은 tick 에 본다.
+    // 이름·설명은 display.ron 의 achievements.
+    achievements: {
+        1: (on: Killed(), rewards: [GiveCurrency(currency: 1, amount: 10)]),   // 첫 사냥
+        // 슬라임 처치 수는 트리거 1 이 캐릭터 플래그 1 에 센다.
+        2: (
+            on: Killed(actor: Some(100)),
+            when: Flag(scope: Character, flag: 1, cmp: Ge, value: 10),
+            rewards: [GiveCurrency(currency: 1, amount: 200), GiveItem(item: 504, count: 2)],
+        ),
+        3: (on: BlockBroken(), rewards: [GiveItem(item: 4001, count: 5)]),   // 첫 삽질
+        4: (on: BlockPlaced(), rewards: [GiveExp(30)]),   // 첫 건축
+        5: (on: DayBegan, rewards: [GiveCurrency(currency: 1, amount: 50)]),   // 첫 밤을 넘김
+        6: (
+            on: Killed(actor: Some(130)),
+            rewards: [GiveExp(500), GiveCurrency(currency: 1, amount: 300)],
+        ),   // 거인 사냥꾼
     },
 )

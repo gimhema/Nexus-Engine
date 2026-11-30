@@ -417,6 +417,36 @@ fn plan_actor(root: &Path, op: &FileOp) -> Result<Plan, String> {
                         .push(format!("고쳐 씀: {} (rules.ron)", quest_list(&quests)));
                 }
             }
+            // 샌드박스 표 — 스폰 규칙 `(actor: N,` · 특성 `Kill(actor: Some(N))` · 필드보스 항목(키가 액터).
+            let before = rules2.clone();
+            for (from, to) in [
+                (format!("(actor: {id},"), format!("(actor: {new_id},")),
+                (
+                    format!("actor: Some({id})"),
+                    format!("actor: Some({new_id})"),
+                ),
+            ] {
+                rules2 = rules2.replace(&from, &to);
+            }
+            if crate::game_data::field_boss_ids(&rules2)?.contains(&id) {
+                for (text, file) in [(&mut rules2, RULES_PATH), (&mut display2, DISPLAY_PATH)] {
+                    let Ok((rest, gone)) = crate::ron_patch::remove_entry(text, "field_bosses", id)
+                    else {
+                        continue; // 표시 파일에 도감 글이 없을 수 있다
+                    };
+                    let entry = crate::ron_patch::renumber_entry(
+                        &crate::ron_patch::dedent(&gone),
+                        id,
+                        new_id,
+                    )
+                    .ok_or_else(|| format!("{file}: 필드보스 #{id} 항목의 번호를 찾지 못함"))?;
+                    *text = crate::ron_patch::upsert_entry(&rest, "field_bosses", new_id, &entry)?;
+                }
+            }
+            if rules2 != before {
+                p.steps
+                    .push(String::from("고쳐 씀: 스폰 규칙·특성·필드보스 (rules.ron)"));
+            }
             // 마커 종류의 기본 액터.
             let mut settings = crate::game_data::settings_form(&rules2)?;
             if settings.default_actors.contains(&id) {

@@ -790,10 +790,44 @@ fn item_form(
                     max_stack: 1,
                 };
             }
+            let material = matches!(f.kind, ItemKindForm::Material { .. });
+            if ui
+                .selectable_label(material, "재료")
+                .on_hover_text("제작 재료 — 쓸 수 없고 겹쳐 든다")
+                .clicked()
+                && !material
+            {
+                f.kind = ItemKindForm::Material { max_stack: 99 };
+            }
+            let block = matches!(f.kind, ItemKindForm::Block { .. });
+            if ui
+                .selectable_label(block, "블록")
+                .on_hover_text("놓을 수 있는 블록 — 번호는 rules.ron 의 blocks")
+                .clicked()
+                && !block
+            {
+                f.kind = ItemKindForm::Block {
+                    block: 1,
+                    max_stack: 99,
+                };
+            }
         });
         ui.end_row();
 
         match &mut f.kind {
+            ItemKindForm::Material { max_stack } => {
+                ui.label("최대 겹침");
+                ui.add(egui::DragValue::new(max_stack).range(1..=9_999));
+                ui.end_row();
+            }
+            ItemKindForm::Block { block, max_stack } => {
+                ui.label("블록 번호");
+                ui.add(egui::DragValue::new(block).range(1..=u16::MAX));
+                ui.end_row();
+                ui.label("최대 겹침");
+                ui.add(egui::DragValue::new(max_stack).range(1..=9_999));
+                ui.end_row();
+            }
             ItemKindForm::SkillBook { skill, max_stack } => {
                 ui.label("가르치는 스킬");
                 let name = skills.iter().find(|(id, _)| id == skill).map_or_else(

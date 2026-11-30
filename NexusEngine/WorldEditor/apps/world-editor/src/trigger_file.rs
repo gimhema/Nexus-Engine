@@ -118,6 +118,29 @@ pub(crate) enum OnFile {
         center: (f32, f32),
         radius: f32,
     },
+    /// 해가 졌다·떴다 — 대상은 플레이어마다.
+    NightBegan,
+    DayBegan,
+    /// 플레이어가 그 액터를 `radius` 안에서 처음 보았다.
+    Sighted {
+        #[serde(default)]
+        actor: Option<u32>,
+        radius: f32,
+    },
+    /// 플레이어가 그 액터와 주고받았다 (때렸거나 맞았다).
+    Engaged {
+        #[serde(default)]
+        actor: Option<u32>,
+    },
+    /// 블록을 부쉈다·놓았다.
+    BlockBroken {
+        #[serde(default)]
+        block: Option<u16>,
+    },
+    BlockPlaced {
+        #[serde(default)]
+        block: Option<u16>,
+    },
 }
 
 /// 조건 — 트리거의 `when` 과 스킬의 `requires` 가 같은 형식을 쓴다 (R3).
@@ -161,6 +184,16 @@ pub(crate) enum ConditionFile {
     Cleared,
     /// 대상에게 그 버프가 걸려 있다 (R2b).
     HasBuff(u32),
+    /// 지금 밤이다.
+    Night,
+    /// 지금 날씨 · 이 존의 바이옴 (`sandbox_file`).
+    Weather(u16),
+    Biome(u16),
+    /// 대상 둘레 `radius`(m) 안에 플레이어가 놓은 칸이 `count` 개 이상.
+    BuiltNear {
+        radius: f32,
+        count: u32,
+    },
 }
 
 /// 퀘스트 상태 (R5).
@@ -320,6 +353,17 @@ pub(crate) fn validate(triggers: &BTreeMap<u32, TriggerFile>, known: &Known<'_>)
                     "on: Entered 의 중심은 유한한 수, 반경은 0 보다 커야 함",
                 ));
             }
+            OnFile::Sighted { actor, radius } => {
+                if !(radius.is_finite() && radius > 0.0) {
+                    err(String::from("on: Sighted 의 반경은 0 보다 커야 함"));
+                }
+                if let Some(a) = actor.filter(|a| !actor_exists(*a)) {
+                    err(format!("on: 없는 액터 {a}"));
+                }
+            }
+            OnFile::Engaged { actor: Some(a) } if !actor_exists(a) => {
+                err(format!("on: 없는 액터 {a}"));
+            }
             _ => {}
         }
         check_condition(&t.when, 0, known, &mut err);
@@ -361,6 +405,9 @@ pub(crate) fn check_condition(
             }
         }
         ConditionFile::Not(c) => check_condition(c, depth + 1, known, err),
+        ConditionFile::BuiltNear { radius, .. } if !(radius.is_finite() && *radius > 0.0) => {
+            err(String::from("when: BuiltNear 의 반경은 0 보다 커야 함"));
+        }
         _ => {}
     }
 }
@@ -381,6 +428,9 @@ pub(crate) fn refs(t: &TriggerFile) -> Refs {
         }
         OnFile::PickedUp { item: Some(i) } => {
             r.items.insert(i);
+        }
+        OnFile::Sighted { actor: Some(a), .. } | OnFile::Engaged { actor: Some(a) } => {
+            r.actors.insert(a);
         }
         _ => {}
     }
@@ -437,6 +487,104 @@ fn condition_refs(c: &ConditionFile, r: &mut Refs) {
     }
 }
 
+// ── 업적 ─────────────────────────────────────────────────────────────────────
+
+/// 업적 N 의 달성 표시 — 캐릭터 플래그 `20000 + N` 이 1 이면 달성 (`sandbox_file` 의 플래그 대역 표).
+pub(crate) const ACHIEVEMENT_FLAG_BASE: u32 = 20_000;
+/// 업적 번호 상한 — 플래그 대역(20000~29999)을 넘지 않게.
+pub(crate) const MAX_ACHIEVEMENT: u32 = 9_999;
+/// 업적이 들어가는 트리거 번호의 시작 — 일반 트리거가 다 끝난 뒤에 판정된다(앞 트리거가 센 플래그를 같은 tick 에 본다).
+pub(crate) const ACHIEVEMENT_TRIGGER_BASE: u32 = 1_000_000;
+
+/// 업적 하나 — 트리거와 같은 어휘(`on`·`when`)에 보상(`rewards`)만 다르게 부른다.
+///
+/// "한 번만" 과 달성 표시는 적지 않는다 — [`achievements_to_sim`] 이 붙인다. 대상은 **플레이어 액터만**
+/// (몬스터가 플레이어를 쓰러뜨려도 업적을 얻지 않게).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AchievementFile {
+    on: OnFile,
+    #[serde(default = "always")]
+    when: ConditionFile,
+    #[serde(default)]
+    rewards: Vec<EffectFile>,
+}
+
+impl AchievementFile {
+    fn as_trigger(&self) -> TriggerFile {
+        TriggerFile {
+            on: self.on,
+            when: self.when.clone(),
+            then: self.rewards.clone(),
+        }
+    }
+}
+
+/// 업적 N 의 달성 플래그.
+pub(crate) fn achievement_flag(id: u32) -> FlagId {
+    FlagId(ACHIEVEMENT_FLAG_BASE + id)
+}
+
+/// 업적 표 검사 — 번호 범위 + 트리거와 같은 번호 검사(오류는 `업적 N: …` 꼴).
+pub(crate) fn validate_achievements(
+    achievements: &BTreeMap<u32, AchievementFile>,
+    known: &Known<'_>,
+) -> Vec<String> {
+    let mut errors: Vec<String> = achievements
+        .keys()
+        .filter(|id| !(1..=MAX_ACHIEVEMENT).contains(*id))
+        .map(|id| format!("업적 {id}: 번호는 1~{MAX_ACHIEVEMENT} (달성 플래그 대역 20000~)"))
+        .collect();
+    let as_triggers: BTreeMap<u32, TriggerFile> = achievements
+        .iter()
+        .map(|(id, a)| (*id, a.as_trigger()))
+        .collect();
+    errors.extend(
+        validate(&as_triggers, known)
+            .into_iter()
+            .map(|e| e.replacen("트리거 ", "업적 ", 1)),
+    );
+    errors
+}
+
+/// 업적을 트리거로 — 대상이 `player` 이고 아직 못 얻었을 때만, 달성 플래그를 켜고 보상을 준다.
+pub(crate) fn achievements_to_sim(
+    achievements: &BTreeMap<u32, AchievementFile>,
+    player: ActorType,
+) -> Vec<(TriggerId, TriggerDef)> {
+    achievements
+        .iter()
+        .map(|(id, a)| {
+            let flag = achievement_flag(*id);
+            let done = Condition::Flag {
+                scope: FlagScope::Character,
+                flag,
+                cmp: Cmp::Ge,
+                value: 1,
+            };
+            let t = a.as_trigger();
+            let mut then = vec![Effect::SetFlag {
+                scope: FlagScope::Character,
+                flag,
+                value: 1,
+            }];
+            then.extend(t.then.iter().map(|e| Effect::from(*e)));
+            (
+                TriggerId(ACHIEVEMENT_TRIGGER_BASE + id),
+                TriggerDef {
+                    on: t.on.into(),
+                    when: Condition::All(vec![
+                        Condition::Actor(player),
+                        Condition::Not(Box::new(done)),
+                        (&t.when).into(),
+                    ]),
+                    then,
+                },
+            )
+        })
+        .collect()
+}
+
 /// 검증을 마친 표를 시뮬레이션 타입으로.
 pub(crate) fn to_sim(triggers: &BTreeMap<u32, TriggerFile>) -> Vec<(TriggerId, TriggerDef)> {
     triggers
@@ -467,6 +615,21 @@ impl From<OnFile> for On {
             OnFile::Entered { center, radius } => On::Entered {
                 center: Vec2::new(center.0, center.1),
                 radius,
+            },
+            OnFile::NightBegan => On::NightBegan,
+            OnFile::DayBegan => On::DayBegan,
+            OnFile::Sighted { actor, radius } => On::Sighted {
+                actor: actor.map(ActorType),
+                radius,
+            },
+            OnFile::Engaged { actor } => On::Engaged {
+                actor: actor.map(ActorType),
+            },
+            OnFile::BlockBroken { block } => On::BlockBroken {
+                block: block.map(nexus_sim::BlockId),
+            },
+            OnFile::BlockPlaced { block } => On::BlockPlaced {
+                block: block.map(nexus_sim::BlockId),
             },
         }
     }
@@ -511,6 +674,13 @@ impl From<&ConditionFile> for Condition {
             },
             ConditionFile::Cleared => Condition::Cleared,
             ConditionFile::HasBuff(b) => Condition::HasBuff(nexus_sim::BuffId(*b)),
+            ConditionFile::Night => Condition::Night,
+            ConditionFile::Weather(w) => Condition::Weather(nexus_sim::WeatherId(*w)),
+            ConditionFile::Biome(b) => Condition::Biome(nexus_sim::BiomeId(*b)),
+            ConditionFile::BuiltNear { radius, count } => Condition::BuiltNear {
+                radius: *radius,
+                count: *count,
+            },
         }
     }
 }

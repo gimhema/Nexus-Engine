@@ -415,6 +415,9 @@ pub(crate) struct Scene {
     /// 칸마다 놓인 **정적 오브젝트**(건물·소품). 지면과 **다른 층**이다 —
     /// 건물을 놓아도 그 칸의 지면 그림이 지워지지 않아야 한다.
     pub(crate) props: crate::terrain::ArtLayer,
+    /// 칸이 WorldCanvas 맵 조각에서 오는 존 — 저장할 때 칸 대신 이 링크를 적는다 (`map_piece`).
+    /// 이런 존에서는 칸 칠하기를 받지 않는다 (칠해도 저장되지 않으므로).
+    pub(crate) map: Option<crate::map_piece::MapLink>,
 }
 
 /// 그림 층의 칸 좌표를 `(dx, dy)` 만큼 민다 — 타일맵이 음수 쪽으로 늘었을 때.
@@ -466,6 +469,7 @@ impl Scene {
             ),
             art: crate::terrain::ArtLayer::new(),
             props: crate::terrain::ArtLayer::new(),
+            map: None,
         };
 
         // Server.cpp 의 숫자를 그대로 옮기고 미터로 읽는다.
@@ -516,6 +520,7 @@ impl Scene {
             walkable: true,
             level: 1,
             ramp: false,
+            ..Tile::default()
         };
         let ramp = Tile { ramp: true, ..high };
         let wall = Tile {

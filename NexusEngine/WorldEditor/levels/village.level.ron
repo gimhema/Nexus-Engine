@@ -11,6 +11,8 @@
 // Cleared 조건이 참이 된다(나가는 문 포털의 requires: Some(Cleared)).
 // bgm = 배경음악 파일(.ogg·.wav, 작업 디렉터리 기준 상대 경로).
 // day_night = 낮과 밤(월드 시계가 흐르고 밤에는 플레이어 주변만 밝다 — 바깥 레벨에 켠다, lighting 이 있으면 그쪽이 이긴다).
+// biome = 바이옴 번호(rules.ron 의 biomes — 날씨와 바이옴 스폰 규칙이 본다).
+// mode = 게임 모드(Free 자유 · Raid 보스레이드 — clear 가 목표 · Survival(duration_ms, rewards) 버티기).
 (
     version: 1,
     name: "마을",
@@ -21,4 +23,5 @@
     loading_ms: 800,
     view: Side,
     day_night: true,
+    biome: 1,
 )

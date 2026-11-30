@@ -229,6 +229,20 @@ pub(crate) struct LevelFile {
     /// `lighting` 이 있으면 그쪽이 이긴다(동굴처럼 늘 같은 빛). 시계는 꺼진 레벨에서 멈춰 있다가 이어 흐른다.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) day_night: bool,
+    /// 바이옴 번호 (`rules.ron` 의 `biomes`) — 날씨와 바이옴 스폰 규칙이 본다. 0 이면 없음.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub(crate) biome: u16,
+    /// 게임 모드 — 자유 · 보스레이드(`clear` 가 목표) · 생존(버티기).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::sandbox_file::ModeFile::is_free"
+    )]
+    pub(crate) mode: crate::sandbox_file::ModeFile,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_u16(n: &u16) -> bool {
+    *n == 0
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde 가 참조로 넘긴다
@@ -531,6 +545,23 @@ impl Levels {
             .is_some_and(|l| l.day_night && l.lighting.is_none())
     }
 
+    /// 그 레벨의 바이옴 (0 이면 없음).
+    pub(crate) fn biome_of(&self, id: &str) -> Option<nexus_sim::BiomeId> {
+        self.levels
+            .get(id)
+            .map(|l| l.biome)
+            .filter(|b| *b != 0)
+            .map(nexus_sim::BiomeId)
+    }
+
+    /// 그 레벨의 게임 모드 (레벨이 없으면 자유).
+    pub(crate) fn mode_of(&self, id: &str) -> crate::sandbox_file::ModeFile {
+        self.levels
+            .get(id)
+            .map(|l| l.mode.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn clear_of(&self, id: &str) -> Option<nexus_sim::ClearDef> {
         self.levels
             .get(id)
@@ -610,6 +641,20 @@ pub(crate) fn read_level(text: &str) -> Result<LevelFile, String> {
             return Err(String::from("clear 는 존이 있는 레벨에만 둘 수 있음"));
         }
         clear.check_shape()?;
+    }
+    match &file.mode {
+        crate::sandbox_file::ModeFile::Raid if file.clear.is_none() => {
+            return Err(String::from(
+                "보스레이드 모드는 clear(지정 보스 처치) 가 있어야 함",
+            ));
+        }
+        crate::sandbox_file::ModeFile::Survival { duration_ms, .. } if *duration_ms == 0 => {
+            return Err(String::from("생존 모드의 duration_ms 는 0 보다 커야 함"));
+        }
+        crate::sandbox_file::ModeFile::Survival { .. } if file.zone.is_none() => {
+            return Err(String::from("생존 모드는 존이 있는 레벨에만"));
+        }
+        _ => {}
     }
     if file.zone.is_none() && file.on_enter.is_none() {
         return Err(String::from(
@@ -697,6 +742,8 @@ pub(crate) fn to_ron(level: &LevelFile) -> String {
 // Cleared 조건이 참이 된다(나가는 문 포털의 requires: Some(Cleared)).
 // bgm = 배경음악 파일(.ogg·.wav, 작업 디렉터리 기준 상대 경로).
 // day_night = 낮과 밤(월드 시계가 흐르고 밤에는 플레이어 주변만 밝다 — 바깥 레벨에 켠다, lighting 이 있으면 그쪽이 이긴다).
+// biome = 바이옴 번호(rules.ron 의 biomes — 날씨와 바이옴 스폰 규칙이 본다).
+// mode = 게임 모드(Free 자유 · Raid 보스레이드 — clear 가 목표 · Survival(duration_ms, rewards) 버티기).
 ";
     format!("{header}{body}\n")
 }

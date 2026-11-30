@@ -19,7 +19,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nexus_core::Vec2;
-use nexus_sim::{ClassId, CurrencyId, FlagId, ItemId, QuestId, SkillId};
+use nexus_sim::{
+    BlockId, ClassId, CurrencyId, FlagId, ItemId, QuestId, SkillId, Tile, TileCoord, TraitId,
+    TraitState,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::scene::ActorId;
@@ -72,11 +75,127 @@ pub(crate) struct SaveData {
     pub(crate) appearance: Option<crate::appearance::Appearance>,
     /// 월드 시각 (0~24) — 레벨을 옮겨도·이어 해도 시각이 이어진다. `None` = 낮·밤이 생기기 전 파일.
     pub(crate) time_of_day: Option<f32>,
+    /// 특성 `(번호, 레벨·경험치)` — 번호 순.
+    pub(crate) traits: Vec<(TraitId, TraitState)>,
+    /// 존(파일 이름)마다 플레이 중에 바뀐 칸 — 부수고 놓은 것. 존 파일은 건드리지 않는다.
+    pub(crate) terrain: BTreeMap<String, TerrainDiff>,
+}
+
+/// 한 존의 지형 차분 — 그 존의 **플레이용 맵** 좌표로 적는다. 맵의 원점·칸 크기를 함께 적어 두어,
+/// 존 파일의 맵 크기가 바뀌어도 같은 월드 자리의 칸으로 되돌린다.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TerrainDiff {
+    pub(crate) origin: Vec2,
+    pub(crate) tile_size: f32,
+    pub(crate) cells: Vec<(TileCoord, Tile)>,
+}
+
+impl TerrainDiff {
+    /// 칸 `c` 의 가운데 월드 좌표 — 다른 맵에서 같은 칸을 찾을 때.
+    pub(crate) fn world_center(&self, c: TileCoord) -> Vec2 {
+        self.origin + (Vec2::new(c.x as f32, c.y as f32) + Vec2::splat(0.5)) * self.tile_size
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 파일 형식
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerrainFile {
+    origin: [f32; 2],
+    tile_size: f32,
+    /// 한 행에서 이어지는 같은 칸을 한 줄로 — 존 파일의 타일 행 묶음과 같은 모양.
+    runs: Vec<TerrainRunFile>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerrainRunFile {
+    y: i32,
+    x: i32,
+    len: u32,
+    walkable: bool,
+    level: u8,
+    ramp: bool,
+    #[serde(default)]
+    block: u16,
+    #[serde(default)]
+    built: bool,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TraitSaveFile {
+    level: u32,
+    #[serde(default)]
+    exp: u32,
+}
+
+fn terrain_file(d: &TerrainDiff) -> TerrainFile {
+    let mut cells = d.cells.clone();
+    cells.sort_by_key(|(c, _)| (c.y, c.x));
+    let mut runs: Vec<TerrainRunFile> = Vec::new();
+    for (c, t) in cells {
+        if let Some(r) = runs.last_mut()
+            && r.y == c.y
+            && r.x + i32::try_from(r.len).unwrap_or(i32::MAX) == c.x
+            && (r.walkable, r.level, r.ramp, r.block, r.built)
+                == (t.walkable, t.level, t.ramp, t.block.0, t.built)
+        {
+            r.len += 1;
+            continue;
+        }
+        runs.push(TerrainRunFile {
+            y: c.y,
+            x: c.x,
+            len: 1,
+            walkable: t.walkable,
+            level: t.level,
+            ramp: t.ramp,
+            block: t.block.0,
+            built: t.built,
+        });
+    }
+    TerrainFile {
+        origin: d.origin.to_array(),
+        tile_size: d.tile_size,
+        runs,
+    }
+}
+
+/// 한 존의 차분 칸 수 상한 — 잘못된 파일이 메모리를 다 쓰지 않게.
+const MAX_TERRAIN_CELLS: u64 = 1 << 22;
+
+fn terrain_diff(zone: &str, f: &TerrainFile) -> Result<TerrainDiff, String> {
+    if !(f.tile_size.is_finite() && f.tile_size > 0.0 && f.origin.iter().all(|v| v.is_finite())) {
+        return Err(format!("terrain '{zone}': 원점·칸 크기가 잘못됨"));
+    }
+    let total: u64 = f.runs.iter().map(|r| u64::from(r.len)).sum();
+    if total > MAX_TERRAIN_CELLS {
+        return Err(format!("terrain '{zone}': 칸이 너무 많음"));
+    }
+    let mut cells = Vec::new();
+    for r in &f.runs {
+        let tile = Tile {
+            walkable: r.walkable,
+            level: r.level,
+            ramp: r.ramp,
+            block: BlockId(r.block),
+            built: r.built,
+        };
+        for dx in 0..r.len {
+            let x = r.x.saturating_add(i32::try_from(dx).unwrap_or(i32::MAX));
+            cells.push((TileCoord::new(x, r.y), tile));
+        }
+    }
+    Ok(TerrainDiff {
+        origin: Vec2::from_array(f.origin),
+        tile_size: f.tile_size,
+        cells,
+    })
+}
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -126,6 +245,12 @@ struct SaveFile {
     /// 월드 시각 (0~24). 없는 예전 파일도 읽힌다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     time_of_day: Option<f32>,
+    /// 특성 `번호: (level, exp)`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    traits: BTreeMap<u16, TraitSaveFile>,
+    /// 존마다 바뀐 지형 `"zones/village.zone.ron": (origin, tile_size, runs)`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    terrain: BTreeMap<String, TerrainFile>,
 }
 
 /// 가진 스킬 — 지금은 목록, 스킬 레벨이 있던 예전 파일은 `번호: 레벨` 표 (K1).
@@ -217,6 +342,25 @@ pub(crate) fn to_ron(save: &SaveData) -> String {
             .collect(),
         appearance: save.appearance.clone(),
         time_of_day: save.time_of_day,
+        traits: save
+            .traits
+            .iter()
+            .map(|(id, s)| {
+                (
+                    id.0,
+                    TraitSaveFile {
+                        level: s.level,
+                        exp: s.exp,
+                    },
+                )
+            })
+            .collect(),
+        terrain: save
+            .terrain
+            .iter()
+            .filter(|(_, d)| !d.cells.is_empty())
+            .map(|(z, d)| (z.clone(), terrain_file(d)))
+            .collect(),
     };
     let config = ron::ser::PrettyConfig::new()
         .new_line("\n")
@@ -251,7 +395,25 @@ pub(crate) fn from_ron(text: &str) -> Result<SaveData, String> {
             return Err(format!("bags[{}]: 개수가 0", s.slot));
         }
     }
+    let mut terrain = BTreeMap::new();
+    for (zone, f) in &file.terrain {
+        terrain.insert(zone.clone(), terrain_diff(zone, f)?);
+    }
     Ok(SaveData {
+        traits: file
+            .traits
+            .iter()
+            .map(|(id, t)| {
+                (
+                    TraitId(*id),
+                    TraitState {
+                        level: t.level,
+                        exp: t.exp,
+                    },
+                )
+            })
+            .collect(),
+        terrain,
         actor: ActorId::new(file.actor),
         class: file.class.map(ClassId),
         skills: file.skills.map(|f| match f {
@@ -389,7 +551,45 @@ mod tests {
             wallet: Some(vec![(CurrencyId(1), 250)]),
             storage: vec![(4, ItemId(909), 30)],
             quests: vec![(QuestId(1), Some((0, vec![2])), 0), (QuestId(2), None, 3)],
+            traits: vec![(TraitId(1), TraitState { level: 2, exp: 7 })],
+            terrain: BTreeMap::from([(
+                String::from("zones/village.zone.ron"),
+                TerrainDiff {
+                    origin: Vec2::new(-32.0, -16.0),
+                    tile_size: 1.0,
+                    cells: vec![
+                        (TileCoord::new(3, 4), Tile::default()),
+                        (TileCoord::new(5, 6), brick()),
+                        (TileCoord::new(6, 6), brick()),
+                    ],
+                },
+            )]),
         }
+    }
+
+    fn brick() -> Tile {
+        Tile {
+            walkable: false,
+            block: BlockId(2),
+            built: true,
+            ..Tile::default()
+        }
+    }
+
+    #[test]
+    fn terrain_is_written_as_row_runs_and_old_saves_have_none() {
+        let text = to_ron(&sample());
+        assert!(text.contains("len: 2"), "이어진 같은 칸은 한 줄: {text}");
+        let old = SaveData {
+            terrain: BTreeMap::new(),
+            traits: Vec::new(),
+            ..sample()
+        };
+        let text = to_ron(&old);
+        assert!(!text.contains("terrain") && !text.contains("traits"));
+        assert!(from_ron(&text).unwrap().terrain.is_empty());
+        let d = &sample().terrain["zones/village.zone.ron"];
+        assert_eq!(d.world_center(TileCoord::new(5, 6)), Vec2::new(-26.5, -9.5));
     }
 
     #[test]
@@ -422,8 +622,10 @@ mod tests {
 
     #[test]
     fn a_save_from_before_mp_still_opens_and_starts_full() {
+        // 지형 차분의 `ramp:` 가 "mp:" 를 품으므로 지형은 뺀 채로 본다.
         let old = SaveData {
             mp: None,
+            terrain: BTreeMap::new(),
             ..sample()
         };
         let text = to_ron(&old);

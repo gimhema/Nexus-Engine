@@ -13,11 +13,13 @@
 
 mod ai;
 mod authority;
+mod block;
 mod buff;
 mod clock;
 mod combat;
 mod dungeon;
 mod faction;
+mod fusion;
 mod item;
 mod loot;
 mod platformer;
@@ -26,22 +28,27 @@ mod progress;
 mod quest;
 mod script;
 mod skills;
+mod spawn;
 mod stats;
 mod tilemap;
 mod trade;
+mod traits;
 mod trigger;
 mod unit;
+mod weather;
 mod world;
 
 pub use authority::{Authority, Event, Intent, LocalAuthority, Rejection};
+pub use block::{BlockDef, BlockId, Collision, DEFAULT_REACH, DEFAULT_WORK_MS};
 pub use buff::{ActiveBuff, BuffDef, BuffId};
 pub use clock::DayCycle;
 pub use combat::{
     Affects, Aim, Area, EffectKind, Projectile, SkillDef, SkillEffect, SkillId, damage, in_area,
     per_mille,
 };
-pub use dungeon::ClearDef;
+pub use dungeon::{ClearDef, SurvivalDef};
 pub use faction::{FactionId, FactionTable, Relation};
+pub use fusion::{FusionDef, FusionId};
 pub use item::{
     AccessoryKind, BAG_SLOTS, Bag, BagKind, EquipPos, EquipSlot, GroundItem, Inventory, ItemDef,
     ItemId, ItemKind, ItemStack,
@@ -53,6 +60,7 @@ pub use progress::{Growth, Progress, exp_to_next};
 pub use quest::{Active, Objective, QuestDef, QuestEntry, QuestId, QuestLog, QuestState, Stage};
 pub use script::{ScriptCallId, ScriptHost, ScriptLog};
 pub use skills::{SkillRules, skill_variables};
+pub use spawn::{Anchor, SpawnRuleDef, SpawnRuleId};
 pub use stats::{
     ClassDef, ClassId, Derived, DerivedStat, EquipRules, EquipTotals, Formula, FormulaError,
     MAX_STATS, RESERVED, StatRules, StatSheet,
@@ -62,8 +70,10 @@ pub use trade::{
     CraftDef, CraftId, CurrencyId, DEFAULT_INTERACT_RANGE, Destination, Goods, Price, Recipe,
     Service, ShopDef, ShopId, TeleportDef, TeleportId, Wallet,
 };
+pub use traits::{Track, TraitBonus, TraitDef, TraitId, TraitState};
 pub use trigger::{
     Cmp, Condition, Effect, FlagId, FlagScope, Flags, MAX_ROUNDS, On, TriggerDef, TriggerId,
 };
 pub use unit::{ActorType, AiKind, Unit, UnitDef};
+pub use weather::{BiomeDef, BiomeId, WeatherDef, WeatherId};
 pub use world::{DEFAULT_PICKUP_RANGE, SimWorld};

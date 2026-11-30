@@ -1879,6 +1879,12 @@ fn details(root: &Path, asset: &Asset, assets: &[Asset], forms: &Forms) -> Detai
                         ItemKindForm::SkillBook { skill, max_stack } => {
                             format!("스킬북 · 스킬 #{skill} · 최대 {max_stack}개")
                         }
+                        ItemKindForm::Material { max_stack } => {
+                            format!("재료 · 최대 {max_stack}개")
+                        }
+                        ItemKindForm::Block { block, max_stack } => {
+                            format!("블록 · 블록 #{block} · 최대 {max_stack}개")
+                        }
                     },
                 );
             }

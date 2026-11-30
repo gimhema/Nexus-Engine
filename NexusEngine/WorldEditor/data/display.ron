@@ -65,6 +65,11 @@
             tint: (1.0, 0.8, 0.45),
             profile: "동굴 깊은 곳의 우두머리. 쓰러뜨리면 나가는 문이 열린다.",
         ),
+        130: (
+            name: "들판의 거대 슬라임",
+            sheet: "assets/third_party/slime-garakh/monster.sheet.ron",
+            tint: (0.85, 0.55, 0.95),
+        ),
     },
 
     items: {
@@ -98,6 +103,9 @@
         2503: (name: "건틀릿", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/gloves_gauntlet.sheet.ron")]),
         3001: (name: "회오리 베기 비급", color: (0.85, 0.55, 0.30)),
         3002: (name: "화염구 마도서", color: (0.95, 0.40, 0.20)),
+        4001: (name: "흙 블록", color: (0.55, 0.38, 0.22)),
+        4002: (name: "나무 판자", color: (0.78, 0.58, 0.34)),
+        910: (name: "돌 조각", color: (0.6, 0.6, 0.62)),
     },
 
     // 낮과 밤 — 색은 sRGB (0~1). 한낮에는 조명을 켜지 않는다(그림 색 그대로). 해 질 녘·새벽 twilight_hours 동안
@@ -132,6 +140,7 @@
         8: (name: "치유"),
         9: (name: "화염구"),
         10: (name: "독 물기"),
+        11: (name: "돌풍 베기"),
     },
 
     // 진영의 표시 이름. 번호는 rules.ron 의 진영 번호(서버 EFactionId 번호 공간)와 같다.
@@ -180,5 +189,45 @@
         "vit": (name: "체력"),
         "int": (name: "지능"),
         "agi": (name: "민첩"),
+    },
+
+    // ── 샌드박스 — 번호는 rules.ron 의 blocks · weather · biomes · traits · field_bosses ──
+    // 블록 이름과 색 (sRGB) — 플레이 중 놓은 블록에 이 색을 얹는다.
+    blocks: {
+        1: (name: "흙", color: (0.55, 0.38, 0.22)),
+        2: (name: "나무 판자", color: (0.78, 0.58, 0.34)),
+        9: (name: "기반암", color: (0.25, 0.25, 0.28)),
+    },
+    // 날씨 이름과 하늘에 곱할 색 (sRGB, 낮·밤 색에 더 곱해진다).
+    weather: {
+        1: (name: "맑음"),
+        2: (name: "비", tint: (0.62, 0.66, 0.74)),
+        3: (name: "안개", tint: (0.82, 0.84, 0.86)),
+    },
+    biomes: {
+        1: (name: "들판"),
+    },
+    traits: {
+        1: (name: "사냥꾼", description: "무엇이든 쓰러뜨릴 때마다 손이 익는다 — 레벨마다 공격 +1."),
+        2: (name: "광부", description: "땅을 팔수록 몸이 단단해진다 — 레벨마다 최대 HP +5."),
+        3: (name: "건축가", description: "블록을 놓을수록 버티는 법을 안다 — 레벨마다 방어 +1."),
+        4: (name: "거인 사냥꾼", description: "들판의 거대 슬라임을 쓰러뜨린 자 — 공격 +5, 이동 속도 +10%."),
+    },
+    // 보스 도감 — 흔적치가 단계를 넘을 때마다 한 줄씩 드러난다 (rules.ron 의 stages 와 같은 수).
+    field_bosses: {
+        130: (stages: [
+            "밤의 들판에서 거대한 그림자를 보았다.",
+            "몸집이 집채만 하다. 쌓은 벽을 무너뜨리고 다가온다.",
+            "쓰러뜨리면 다시 나타나기까지 오래 걸린다 (5분).",
+        ]),
+    },
+    // 업적 이름·설명 — 번호는 rules.ron 의 achievements.
+    achievements: {
+        1: (name: "첫 사냥", description: "무엇이든 처음으로 쓰러뜨렸다."),
+        2: (name: "슬라임 학살자", description: "슬라임을 열 마리 쓰러뜨렸다."),
+        3: (name: "첫 삽질", description: "처음으로 블록을 부쉈다."),
+        4: (name: "첫 건축", description: "처음으로 블록을 놓았다."),
+        5: (name: "첫 밤을 넘김", description: "밤을 버티고 아침을 맞았다."),
+        6: (name: "거인 사냥꾼", description: "들판의 거대 슬라임을 쓰러뜨렸다."),
     },
 )

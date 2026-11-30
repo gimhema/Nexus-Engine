@@ -30,6 +30,10 @@
 //! skill 번호                  단축키 스킬 (숫자키 1~9 와 같다, 플레이 중)
 //! key left|right|up|down|none 횡스크롤 키를 누르고 있기 (다음 key 까지, none = 모두 뗌) — ←→ 걷기, ↑↓ 사다리
 //! jump                        횡스크롤 점프 (Space 와 같다)
+//! dig X Y                     그 자리 칸의 블록을 한 번 친다 (Q 와 같다, 플레이 중)
+//! place X Y [solid|platform|background]   그 칸에 가방의 블록을 놓는다 (E 와 같다)
+//! fuse 조합번호               스킬 조합 (플레이 패널의 "조합")
+//! weather 날씨번호            날씨를 바로 바꾼다 (0 = 없음) — 화면 확인용
 //! time 시각                   월드 시각을 옮긴다 (0~24, 낮·밤이 흐르는 레벨에서) — 밤 화면 확인용
 //! hotbar 칸 스킬번호          단축키 배치 (R3, 칸 0 = 그 스킬 빼기) — 스킬 창의 칸 고르기와 같다
 //! trade tp 표 목적지 | trade craft 표 레시피   NPC 창의 텔레포트·제작 단추 (R4-2, 말을 건 뒤)
@@ -143,6 +147,14 @@ pub(crate) enum Step {
     },
     /// 횡스크롤 점프 (Space 와 같다).
     Jump,
+    /// 그 월드 자리의 칸을 친다 (Q 와 같다).
+    Dig(Vec2),
+    /// 그 칸에 블록을 놓는다 (E 와 같다) — 통과 속성을 함께 고른다.
+    Place(Vec2, nexus_sim::Collision),
+    /// 스킬 조합 (플레이 패널의 "조합" 단추).
+    Fuse(nexus_sim::FusionId),
+    /// 날씨를 바로 바꾼다 — 화면 확인용 (`None` = 날씨 없음).
+    Weather(Option<nexus_sim::WeatherId>),
     /// 월드 시각을 옮긴다 (0~24) — 낮·밤 확인용.
     Time(f32),
     /// 단축키 배치 (R3) — `key` 1~9 칸에 `skill` 을 놓는다. `key` 가 0 이면 그 스킬을 뺀다.
@@ -331,6 +343,30 @@ fn parse_step(text: &str) -> Result<Step, String> {
         }
         "items" => return Ok(Step::ToggleItems),
         "jump" => return Ok(Step::Jump),
+        "dig" => return Ok(Step::Dig(Vec2::new(number(1)?, number(2)?))),
+        "place" => {
+            let collision = match words.get(3).copied() {
+                None | Some("solid") => nexus_sim::Collision::Solid,
+                Some("platform") => nexus_sim::Collision::Platform,
+                Some("background") => nexus_sim::Collision::Background,
+                Some(_) => return Err(format!("'{text}': place X Y [solid|platform|background]")),
+            };
+            return Ok(Step::Place(Vec2::new(number(1)?, number(2)?), collision));
+        }
+        "fuse" => {
+            return words
+                .get(1)
+                .and_then(|w| w.parse().ok())
+                .map(|n| Step::Fuse(nexus_sim::FusionId(n)))
+                .ok_or_else(|| format!("'{text}': fuse 조합번호"));
+        }
+        "weather" => {
+            return words
+                .get(1)
+                .and_then(|w| w.parse().ok())
+                .map(|n: u16| Step::Weather((n > 0).then_some(nexus_sim::WeatherId(n))))
+                .ok_or_else(|| format!("'{text}': weather 날씨번호 (0 = 없음)"));
+        }
         "time" => {
             let hour: f32 = words
                 .get(1)

@@ -78,6 +78,8 @@ pub struct UnitDef {
     pub respawn_ms: u32,
     /// 이 유닛을 쓰러뜨린 쪽이 받는 재화 (R4). 경험치처럼 바로 지갑에 들어간다.
     pub bounty: Option<crate::trade::Price>,
+    /// 지능형 — 쫓는 길을 플레이어가 놓은 블록이 막으면 부수고 지나간다 (`crate::ai`).
+    pub breaks_built: bool,
 }
 
 impl Default for UnitDef {
@@ -103,6 +105,7 @@ impl Default for UnitDef {
             growth: Growth::default(),
             respawn_ms: 0,
             bounty: None,
+            breaks_built: false,
         }
     }
 }
@@ -193,6 +196,15 @@ pub struct Unit {
     pub(crate) buffs: Vec<crate::buff::ActiveBuff>,
     /// 횡스크롤 상태 (중력·사다리). 쿼터뷰 존에서는 쓰지 않는다.
     pub(crate) body: crate::platformer::Body,
+    /// 다음에 부수기·놓기를 할 수 있는 시각 (`crate::block`).
+    pub(crate) work_ready: Duration,
+    /// 이 유닛을 세운 스폰 규칙 (`crate::spawn`). 마커로 선 유닛은 `None`.
+    pub(crate) spawned_by: Option<crate::spawn::SpawnRuleId>,
+    /// 특성 (`crate::traits`) — 번호 순.
+    pub(crate) traits:
+        std::collections::BTreeMap<crate::traits::TraitId, crate::traits::TraitState>,
+    /// 특성 레벨이 더하는 파생값 합계 — 특성 레벨이 바뀔 때 다시 계산한다.
+    pub(crate) trait_bonus: crate::traits::TraitBonus,
 }
 
 impl Unit {
@@ -226,7 +238,30 @@ impl Unit {
             quests: crate::quest::QuestLog::default(),
             buffs: Vec::new(),
             body: crate::platformer::Body::default(),
+            work_ready: Duration::ZERO,
+            spawned_by: None,
+            traits: std::collections::BTreeMap::new(),
+            trait_bonus: crate::traits::TraitBonus::default(),
         }
+    }
+
+    /// 특성 하나의 상태 — 얻은 적이 없으면 `None`.
+    #[must_use]
+    pub fn trait_state(&self, id: crate::traits::TraitId) -> Option<crate::traits::TraitState> {
+        self.traits.get(&id).copied()
+    }
+
+    /// 얻은 특성 전부 — 번호 순 (저장·화면용).
+    pub fn trait_states(
+        &self,
+    ) -> impl Iterator<Item = (crate::traits::TraitId, crate::traits::TraitState)> + '_ {
+        self.traits.iter().map(|(i, s)| (*i, *s))
+    }
+
+    /// 스폰 규칙이 세운 유닛이면 그 규칙.
+    #[must_use]
+    pub fn spawned_by(&self) -> Option<crate::spawn::SpawnRuleId> {
+        self.spawned_by
     }
 
     /// 퀘스트 기록 (R5).
@@ -271,7 +306,7 @@ impl Unit {
             .sheet
             .as_ref()
             .map_or(self.def.mp_regen, |s| s.derived.mp_regen);
-        self.buffed(base, |b| b.mp_regen)
+        self.buffed(base, |b| b.mp_regen, 0)
     }
 
     /// 걸려 있는 버프 (R2b).
@@ -304,16 +339,18 @@ impl Unit {
         let pct: i32 = self
             .buffs
             .iter()
-            .fold(100, |sum, b| sum.saturating_add(b.def.move_pct));
+            .fold(100_i32, |sum, b| sum.saturating_add(b.def.move_pct))
+            .saturating_add(self.trait_bonus.move_pct);
         self.def.move_speed * pct.max(0) as f32 / 100.0
     }
 
-    /// 파생값에 버프 증감을 더한다 — 0 아래로 내려가지 않는다.
-    fn buffed(&self, base: u32, part: impl Fn(&crate::buff::BuffDef) -> i32) -> u32 {
+    /// 파생값에 버프·특성 증감을 더한다 — 0 아래로 내려가지 않는다.
+    fn buffed(&self, base: u32, part: impl Fn(&crate::buff::BuffDef) -> i32, traited: i32) -> u32 {
         let sum = self
             .buffs
             .iter()
-            .fold(i64::from(base), |sum, b| sum + i64::from(part(&b.def)));
+            .fold(i64::from(base), |sum, b| sum + i64::from(part(&b.def)))
+            + i64::from(traited);
         u32::try_from(sum.max(0)).unwrap_or(u32::MAX)
     }
 
@@ -377,7 +414,7 @@ impl Unit {
             },
             |s| s.derived.attack,
         );
-        self.buffed(base, |b| b.attack)
+        self.buffed(base, |b| b.attack, self.trait_bonus.attack)
     }
 
     /// 레벨 성장이 반영된 최대 HP. **`def().max_hp` 대신 이것을 쓴다.**
@@ -391,7 +428,8 @@ impl Unit {
             },
             |s| s.derived.max_hp,
         );
-        self.buffed(base, |b| b.max_hp).max(1)
+        self.buffed(base, |b| b.max_hp, self.trait_bonus.max_hp)
+            .max(1)
     }
 
     #[must_use]
@@ -410,7 +448,7 @@ impl Unit {
             },
             |s| s.derived.max_mp,
         );
-        self.buffed(base, |b| b.max_mp)
+        self.buffed(base, |b| b.max_mp, self.trait_bonus.max_mp)
     }
 
     /// 상한이 줄었으면 현재 HP·MP 를 맞춘다 (R2b). 죽은 유닛을 살리지 않는다.
@@ -466,7 +504,7 @@ impl Unit {
             },
             |s| s.derived.defense,
         );
-        self.buffed(base, |b| b.defense)
+        self.buffed(base, |b| b.defense, self.trait_bonus.defense)
     }
 
     #[must_use]

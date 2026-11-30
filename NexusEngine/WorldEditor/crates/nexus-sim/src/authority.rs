@@ -132,6 +132,23 @@ pub enum Intent {
         slot: u16,
         count: u32,
     },
+    /// `at` 칸의 블록을 한 번 친다 — 쌓이면 부서진다 (`crate::block`). 손 닿는 거리 안이어야 한다.
+    Dig {
+        unit: Entity,
+        at: crate::tilemap::TileCoord,
+    },
+    /// 소모품 가방 `slot` 의 블록 아이템 하나를 `at` 칸에 `collision` 으로 놓는다 (`crate::block`).
+    Place {
+        unit: Entity,
+        at: crate::tilemap::TileCoord,
+        slot: u16,
+        collision: crate::block::Collision,
+    },
+    /// 스킬 조합 표 `fusion` 으로 재료 스킬을 합쳐 새 스킬을 배운다 (`crate::fusion`).
+    FuseSkills {
+        unit: Entity,
+        fusion: crate::fusion::FusionId,
+    },
     /// 쓰러진 유닛을 `at` 에서 일으킨다 — HP·MP 를 최대치의 `hp_per_mille`(천분율)만큼 채우고,
     /// 지금 레벨에서 모은 경험치의 `exp_loss_per_mille` 를 잃는다 (레벨은 내려가지 않는다).
     /// 기본 부활은 입력 쪽(플레이)이, 맞춤 부활은 액터 스크립트(`on_dead`)가 낸다.
@@ -172,7 +189,10 @@ impl Intent {
             | Self::Withdraw { unit, .. }
             | Self::AcceptQuest { unit, .. }
             | Self::TurnInQuest { unit, .. }
-            | Self::AbandonQuest { unit, .. } => unit,
+            | Self::AbandonQuest { unit, .. }
+            | Self::Dig { unit, .. }
+            | Self::Place { unit, .. }
+            | Self::FuseSkills { unit, .. } => unit,
         }
     }
 }
@@ -250,6 +270,14 @@ pub enum Rejection {
     QuestUnavailable,
     /// 아직 보고할 수 없다 — 진행 중이 아니거나 목표를 다 채우지 않았다 (R5).
     QuestNotReady,
+    /// 부술 수 없는 칸 — 빈 칸·발판·기반암.
+    NotBreakable,
+    /// 몬스터는 플레이어가 놓은 칸만 부순다.
+    NotBuilt,
+    /// 칸이 차 있거나, 그 자리에 몸이 걸친 유닛이 있다.
+    Occupied,
+    /// 조합 재료 스킬을 다 갖고 있지 않다.
+    MissingSkills,
 }
 
 /// tick 동안 일어난 일.
@@ -435,6 +463,55 @@ pub enum Event {
         item: ItemId,
         count: u32,
     },
+    /// 블록을 쳤지만 아직 부서지지 않았다.
+    TileDamaged {
+        unit: Entity,
+        at: crate::tilemap::TileCoord,
+        hits: u32,
+        needed: u32,
+    },
+    /// 블록이 부서졌다 — 칸은 빈 칸이 됐다.
+    BlockBroken {
+        unit: Entity,
+        at: crate::tilemap::TileCoord,
+        block: crate::block::BlockId,
+    },
+    /// 블록을 놓았다.
+    BlockPlaced {
+        unit: Entity,
+        at: crate::tilemap::TileCoord,
+        block: crate::block::BlockId,
+    },
+    /// 날씨가 바뀌었다 (`crate::weather`).
+    WeatherChanged { weather: crate::weather::WeatherId },
+    /// 스폰 규칙이 유닛을 세웠다 (`crate::spawn`) — 이름·그림을 붙이는 것은 앱의 일.
+    Spawned {
+        unit: Entity,
+        rule: crate::spawn::SpawnRuleId,
+    },
+    /// 스폰 규칙이 세운 유닛의 시체를 치웠다. `unit` 핸들은 이제 무효다.
+    Despawned { unit: Entity },
+    /// 특성을 처음 얻었다 — 숨은 특성이 드러나는 순간 (`crate::traits`).
+    TraitDiscovered {
+        unit: Entity,
+        id: crate::traits::TraitId,
+    },
+    /// 특성 레벨이 올랐다.
+    TraitLeveled {
+        unit: Entity,
+        id: crate::traits::TraitId,
+        level: u32,
+    },
+    /// 스킬을 조합했다 — 새 스킬을 배웠다 (`crate::fusion`).
+    SkillsFused {
+        unit: Entity,
+        fusion: crate::fusion::FusionId,
+        skill: SkillId,
+    },
+    /// 생존 모드 — 버티기 전에 플레이어가 쓰러졌다 (`crate::dungeon`). 존마다 한 번.
+    SurvivalFailed,
+    /// 생존 모드 — 끝까지 버텼다. 보상을 적용했고 `Condition::Cleared` 가 참이 된다.
+    SurvivalCleared,
     /// 쓰러진 유닛이 일어났다 (`Intent::Revive`). 핸들은 그대로다 — 리스폰과 다르다.
     Revived {
         unit: Entity,
@@ -540,6 +617,9 @@ impl Authority for LocalAuthority {
         self.world.run_quests(&mut events);
         // 던전 클리어도 같은 이벤트로 센다 — 포털보다 먼저라야 깬 그 tick 에 나가는 문이 열린다 (R6-2).
         self.world.run_clear(&mut events);
+        self.world.run_survival(&mut events);
+        // 특성은 이번 tick 의 일이 다 모인 뒤 — 트리거 효과로 받은 아이템·제작도 센다.
+        self.world.run_traits(&mut events);
         // 포털은 맨 마지막 — 포털 자리의 도달 목표를 먼저 센 뒤에 넘긴다 (R6).
         self.world.run_portals(&mut events);
         self.ticks += 1;
@@ -618,6 +698,14 @@ fn apply(world: &mut SimWorld, intent: Intent, events: &mut Vec<Event>) -> Resul
         Intent::AcceptQuest { unit, npc, quest } => world.accept_quest(unit, npc, quest, events),
         Intent::TurnInQuest { unit, npc, quest } => world.turn_in_quest(unit, npc, quest, events),
         Intent::AbandonQuest { unit, quest } => world.abandon_quest(unit, quest, events),
+        Intent::Dig { unit, at } => world.dig(unit, at, events),
+        Intent::Place {
+            unit,
+            at,
+            slot,
+            collision,
+        } => world.place(unit, at, slot, collision, events),
+        Intent::FuseSkills { unit, fusion } => world.fuse_skills(unit, fusion, events),
         Intent::Revive {
             unit,
             at,
@@ -861,6 +949,7 @@ mod tests {
                         walkable: true,
                         level: 1,
                         ramp: x == 5 && y == 7,
+                        ..Tile::default()
                     },
                 );
             }

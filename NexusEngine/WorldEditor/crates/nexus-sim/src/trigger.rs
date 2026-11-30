@@ -162,6 +162,17 @@ pub enum Condition {
     Cleared,
     /// 대상에게 그 버프가 걸려 있다 (R2b).
     HasBuff(crate::buff::BuffId),
+    /// 지금 밤이다 (월드 시계). 시계가 없는 존은 늘 낮이다.
+    Night,
+    /// 지금 날씨가 그것이다 (`crate::weather`). 날씨가 없는 존이면 거짓.
+    Weather(crate::weather::WeatherId),
+    /// 이 존의 바이옴이 그것이다.
+    Biome(crate::weather::BiomeId),
+    /// 대상 둘레 `radius`(m) 안에 플레이어가 놓은 칸이 `count` 개 이상 — 건축물 밀도.
+    BuiltNear {
+        radius: f32,
+        count: u32,
+    },
 }
 
 /// 한다 — 대상 유닛(캐릭터 플래그·아이템·경험치)이나 월드(월드 플래그)를 바꾼다.
@@ -224,6 +235,26 @@ pub enum On {
     PickedUp { item: Option<ItemId> },
     /// 원 안으로 걸어 들어왔다 (지난 tick 에는 밖) — 대상은 들어온 유닛. 순간이동은 걸리지 않는다.
     Entered { center: Vec2, radius: f32 },
+    /// 해가 졌다 — 대상은 **플레이어마다**(직업이 있는 유닛).
+    NightBegan,
+    /// 해가 떴다 — 대상은 플레이어마다.
+    DayBegan,
+    /// 플레이어가 그 액터를 처음 보았다 — `radius` 안으로 들어온 순간(보이는 것만, 레벨 시야 규칙).
+    /// 대상은 본 플레이어. `actor` 가 없으면 아무 유닛.
+    Sighted {
+        actor: Option<ActorType>,
+        radius: f32,
+    },
+    /// 플레이어가 그 액터와 주고받았다 — 때렸거나 맞았다 (맞을 때마다). 대상은 플레이어.
+    Engaged { actor: Option<ActorType> },
+    /// 블록을 부쉈다 — 대상은 부순 쪽.
+    BlockBroken {
+        block: Option<crate::block::BlockId>,
+    },
+    /// 블록을 놓았다 — 대상은 놓은 쪽.
+    BlockPlaced {
+        block: Option<crate::block::BlockId>,
+    },
 }
 
 /// 트리거 번호 — 판정 순서이자 [`Event::TriggerFired`](crate::Event::TriggerFired) 의 이름.
@@ -265,6 +296,30 @@ pub(crate) enum Happening {
         unit: Entity,
         actor: ActorType,
     },
+    /// 해가 졌다(`true`)·떴다 — 플레이어 하나에 하나씩.
+    Turned {
+        unit: Entity,
+        night: bool,
+    },
+    /// 플레이어 `unit` 과 그 액터 사이의 거리가 `from` 에서 `to` 로 (둘 다 이번 tick 의 위치 기준).
+    Saw {
+        unit: Entity,
+        actor: ActorType,
+        from: f32,
+        to: f32,
+    },
+    Fought {
+        unit: Entity,
+        actor: ActorType,
+    },
+    Broke {
+        unit: Entity,
+        block: crate::block::BlockId,
+    },
+    Placed {
+        unit: Entity,
+        block: crate::block::BlockId,
+    },
 }
 
 impl Happening {
@@ -284,6 +339,24 @@ impl Happening {
                 let r2 = radius * radius;
                 (from.distance_squared(center) > r2 && to.distance_squared(center) <= r2)
                     .then_some(unit)
+            }
+            (On::NightBegan, Self::Turned { unit, night: true })
+            | (On::DayBegan, Self::Turned { unit, night: false }) => Some(unit),
+            (
+                On::Sighted { actor, radius },
+                Self::Saw {
+                    unit,
+                    actor: seen,
+                    from,
+                    to,
+                },
+            ) => (actor.is_none_or(|a| a == seen) && from > radius && to <= radius).then_some(unit),
+            (On::Engaged { actor }, Self::Fought { unit, actor: met }) => {
+                actor.is_none_or(|a| a == met).then_some(unit)
+            }
+            (On::BlockBroken { block }, Self::Broke { unit, block: b })
+            | (On::BlockPlaced { block }, Self::Placed { unit, block: b }) => {
+                block.is_none_or(|x| x == b).then_some(unit)
             }
             _ => None,
         }
@@ -639,6 +712,131 @@ mod tests {
         );
         f.set(FlagId(3), 0);
         assert_eq!(f.iter().count(), 1, "0 으로 만들면 지운다");
+    }
+
+    fn mark(on: On, flag: u32) -> TriggerDef {
+        TriggerDef {
+            on,
+            when: Condition::Always,
+            then: vec![Effect::AddFlag {
+                scope: FlagScope::Character,
+                flag: FlagId(flag),
+                delta: 1,
+            }],
+        }
+    }
+
+    /// 플레이어(직업 있는) 영웅 — 해 뜸·짐·목격·교전은 플레이어 쪽이 대상이다.
+    fn player_arena() -> (LocalAuthority, Entity) {
+        let (mut auth, hero) = arena();
+        if let Some(u) = auth.world_mut().unit_mut(hero) {
+            u.def.class = Some(crate::ClassId(1));
+            u.def.basic_attack = Some(HIT);
+        }
+        (auth, hero)
+    }
+
+    #[test]
+    fn nightfall_and_dawn_reach_every_player() {
+        let (mut auth, hero) = player_arena();
+        let w = auth.world_mut();
+        w.define_trigger(TriggerId(1), mark(On::NightBegan, 1));
+        w.define_trigger(TriggerId(2), mark(On::DayBegan, 2));
+        w.set_day_cycle(
+            Some(crate::DayCycle {
+                day_ms: 24_000,
+                ..crate::DayCycle::default()
+            }),
+            18.95,
+        );
+        for _ in 0..30 {
+            auth.tick(DT);
+        }
+        assert!(auth.world().check(&Condition::Night, hero));
+        auth.world_mut().set_time_of_day(5.95);
+        for _ in 0..30 {
+            auth.tick(DT);
+        }
+        let u = auth.world().unit(hero).unwrap();
+        assert_eq!((u.flag(FlagId(1)), u.flag(FlagId(2))), (1, 1));
+    }
+
+    #[test]
+    fn sighting_fires_on_coming_into_view_and_fighting_on_every_exchange() {
+        let (mut auth, hero) = player_arena();
+        auth.world_mut().define_trigger(
+            TriggerId(1),
+            mark(
+                On::Sighted {
+                    actor: Some(SLIME),
+                    radius: 3.0,
+                },
+                1,
+            ),
+        );
+        auth.world_mut()
+            .define_trigger(TriggerId(2), mark(On::Engaged { actor: Some(SLIME) }, 2));
+        let big = auth.world_mut().spawn_unit(
+            Vec2::new(12.5, 5.5),
+            0.0,
+            UnitDef {
+                actor: SLIME,
+                max_hp: 9999,
+                ..UnitDef::default()
+            },
+        );
+        auth.submit(Intent::MoveTo {
+            unit: hero,
+            target: Vec2::new(11.0, 5.5),
+        });
+        for _ in 0..60 {
+            auth.tick(DT);
+        }
+        assert_eq!(
+            auth.world().unit(hero).unwrap().flag(FlagId(1)),
+            1,
+            "한 번만 본다"
+        );
+        auth.submit(Intent::Attack {
+            unit: hero,
+            target: big,
+            skill: HIT,
+        });
+        auth.tick(DT);
+        assert_eq!(auth.world().unit(hero).unwrap().flag(FlagId(2)), 1);
+    }
+
+    #[test]
+    fn world_state_conditions() {
+        let (mut auth, hero) = player_arena();
+        let w = auth.world_mut();
+        assert!(!w.check(&Condition::Night, hero), "시계가 없으면 낮");
+        w.define_weather(
+            crate::WeatherId(3),
+            crate::WeatherDef {
+                min_ms: 1000,
+                max_ms: 1000,
+                next: vec![],
+            },
+        );
+        w.define_biome(
+            crate::BiomeId(2),
+            crate::BiomeDef {
+                weathers: vec![(crate::WeatherId(3), 1)],
+            },
+        );
+        w.set_biome(Some(crate::BiomeId(2)));
+        assert!(w.check(&Condition::Weather(crate::WeatherId(3)), hero));
+        assert!(w.check(&Condition::Biome(crate::BiomeId(2)), hero));
+        let near = Condition::BuiltNear {
+            radius: 2.0,
+            count: 2,
+        };
+        assert!(!w.check(&near, hero));
+        let brick = crate::Collision::Solid.tile(crate::BlockId(1), true);
+        w.restore_tile(crate::TileCoord::new(6, 5), brick);
+        w.restore_tile(crate::TileCoord::new(4, 5), brick);
+        assert!(w.check(&near, hero));
     }
 
     #[test]

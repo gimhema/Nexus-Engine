@@ -759,6 +759,10 @@ impl Editing {
     /// 누름→끌기→뗌 한 번이 **언두 한 스텝**이다. 칸 하나를 여러 번 지나가도
     /// 기록은 하나로 남는다.
     pub(crate) fn paint_pointer(&mut self, scene: &mut Scene, p: &PointerInput) {
+        // 맵 조각 존 — 칸은 WorldCanvas 원본이 정한다. 칠해도 저장되지 않으므로 받지 않는다.
+        if scene.map.is_some() {
+            return;
+        }
         if let Some(at) = self.take_eyedropper(scene, p) {
             if let Some(tile) = scene.tiles.get(at) {
                 self.brush = tile;

@@ -45,6 +45,10 @@ struct ZoneFile {
     /// 존 경계 AABB (m, XY). 서버 `ZoneConfig::boundsMin/Max` 의 XY.
     bounds: BoundsFile,
     tiles: TilesFile,
+    /// WorldCanvas 맵 조각 (`*.map.ron`, 작업 디렉터리 기준) — 있으면 칸은 거기서 오고 `tiles.runs` 는 빈다.
+    /// `tiles` 의 origin·tile_size 는 조각을 놓을 자리, width·height 는 조각 크기를 적어 둔다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    map: Option<String>,
     /// 칸마다 칠한 **지면 그림** 번호 (`data/terrain.ron`). 타일(규칙)과는 별개의 층이다.
     ///
     /// 그림을 쓰지 않는 존도 있으므로 생략 가능하게 둔다 — 이 필드가 없는 예전 파일도 읽힌다.
@@ -86,6 +90,22 @@ struct RunFile {
     walkable: bool,
     level: u8,
     ramp: bool,
+    /// 블록 번호 (`rules.ron` 의 `blocks`). 0(정하지 않음)은 쓰지 않는다 — 예전 파일과 바이트가 같다.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    block: u16,
+    /// 플레이어가 놓은 칸 — 저장 파일의 지형 차분에서만 나온다. 저작한 존에서는 늘 거짓.
+    #[serde(default, skip_serializing_if = "is_false")]
+    built: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_u16(n: &u16) -> bool {
+    *n == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// 한 행에서 `x` 부터 `len` 칸이 같은 그림이다. 타일 행 묶음과 같은 이유로 묶는다.
@@ -352,8 +372,29 @@ impl ZoneFile {
                 walkable: tile.walkable,
                 level: tile.level,
                 ramp: tile.ramp,
+                block: tile.block.0,
+                built: tile.built,
             })
             .collect();
+
+        // 맵 조각 존 — 칸은 조각에 있으니 적지 않고, 조각을 놓은 자리만 적는다. 씬 맵이 존 경계를 따라
+        // 늘어 칸 번호가 밀렸어도 조각의 자리는 그대로다.
+        let tiles_file = match &scene.map {
+            Some(link) => TilesFile {
+                origin: link.origin.to_array(),
+                tile_size: link.tile_size,
+                width: link.width,
+                height: link.height,
+                runs: Vec::new(),
+            },
+            None => TilesFile {
+                origin: tiles.origin().to_array(),
+                tile_size: tiles.tile_size(),
+                width: tiles.width(),
+                height: tiles.height(),
+                runs,
+            },
+        };
 
         Self {
             version: FORMAT_VERSION,
@@ -361,13 +402,8 @@ impl ZoneFile {
                 min: scene.zone.min.to_array(),
                 max: scene.zone.max.to_array(),
             },
-            tiles: TilesFile {
-                origin: tiles.origin().to_array(),
-                tile_size: tiles.tile_size(),
-                width: tiles.width(),
-                height: tiles.height(),
-                runs,
-            },
+            tiles: tiles_file,
+            map: scene.map.as_ref().map(|l| l.path.clone()),
             art: art_runs(&scene.art, tiles),
             props: art_runs(&scene.props, tiles),
             markers: scene
@@ -398,7 +434,7 @@ impl ZoneFile {
         }
     }
 
-    fn into_scene(self) -> Result<Scene, String> {
+    fn into_scene(mut self) -> Result<Scene, String> {
         if self.version != FORMAT_VERSION {
             return Err(format!(
                 "형식 {} 은(는) 읽을 수 없음 (이 에디터는 {FORMAT_VERSION})",
@@ -415,6 +451,22 @@ impl ZoneFile {
             ));
         }
 
+        // 맵 조각 존 — 칸은 조각에서. 크기도 조각을 따른다 (조각을 고쳐 다시 빌드하면 바뀔 수 있다).
+        let piece = match &self.map {
+            Some(path) => {
+                if !self.tiles.runs.is_empty() {
+                    return Err(String::from(
+                        "map(맵 조각)이 있는 존에는 tiles.runs 를 적지 않는다 — 칸은 조각에서 온다",
+                    ));
+                }
+                let piece = crate::map_piece::load(Path::new(path))?;
+                self.tiles.width = piece.width;
+                self.tiles.height = piece.height;
+                Some((path.clone(), piece))
+            }
+            None => None,
+        };
+
         let t = &self.tiles;
         if !(1..=MAX_TILEMAP_SIDE).contains(&t.width) || !(1..=MAX_TILEMAP_SIDE).contains(&t.height)
         {
@@ -427,7 +479,17 @@ impl ZoneFile {
             return Err(String::from("tile_size 는 0 보다 큰 수여야 함"));
         }
         let origin = finite2(t.origin, "tiles.origin")?;
-        let mut tiles = TileMap::new(t.width, t.height, t.tile_size, origin, Tile::default());
+        let mut tiles = match &piece {
+            Some((_, p)) => p.tile_map(origin, t.tile_size),
+            None => TileMap::new(t.width, t.height, t.tile_size, origin, Tile::default()),
+        };
+        let map = piece.map(|(path, p)| crate::map_piece::MapLink {
+            path,
+            origin,
+            tile_size: t.tile_size,
+            width: p.width,
+            height: p.height,
+        });
         for r in &t.runs {
             let end = r.x.checked_add(r.len);
             if r.len == 0 || r.y >= t.height || end.is_none_or(|e| e > t.width) {
@@ -440,6 +502,8 @@ impl ZoneFile {
                 walkable: r.walkable,
                 level: r.level,
                 ramp: r.ramp,
+                block: nexus_sim::BlockId(r.block),
+                built: r.built,
             };
             for x in r.x..r.x + r.len {
                 tiles.set(TileCoord::new(x as i32, r.y as i32), tile);
@@ -458,6 +522,7 @@ impl ZoneFile {
             tiles,
             art,
             props,
+            map,
         };
         for (i, m) in self.markers.into_iter().enumerate() {
             let pos = finite2(m.pos, &format!("markers[{i}].pos"))?;

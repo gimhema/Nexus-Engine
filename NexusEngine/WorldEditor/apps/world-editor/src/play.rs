@@ -345,6 +345,8 @@ pub(crate) struct LevelLinks {
     pub(crate) requires: HashMap<String, Condition>,
     /// 지금 레벨의 던전 클리어 (R6-2). 없으면 클리어가 없는 존.
     pub(crate) clear: Option<nexus_sim::ClearDef>,
+    /// 지금 존 파일 이름 — 저장 파일의 지형 차분 키 (`SaveData::terrain`).
+    pub(crate) zone: String,
 }
 
 /// 포털 `travel` 번호의 시작 — NPC 텔레포트 번호(`GameData::travel_level`)와 겹치지 않게 띄운다.
@@ -566,6 +568,26 @@ pub(crate) struct SkillLine {
     pub(crate) slot: Option<usize>,
 }
 
+/// 특성 한 줄 — 플레이 패널.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TraitLine {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) level: u32,
+    pub(crate) max_level: u32,
+    pub(crate) exp: u32,
+    pub(crate) needed: u32,
+}
+
+/// 통과 속성의 화면 이름.
+pub(crate) fn collision_name(c: nexus_sim::Collision) -> &'static str {
+    match c {
+        nexus_sim::Collision::Solid => "블록",
+        nexus_sim::Collision::Platform => "발판",
+        nexus_sim::Collision::Background => "배경",
+    }
+}
+
 /// 진행 중인 플레이 한 판.
 #[derive(Debug)]
 pub(crate) struct PlaySession {
@@ -622,6 +644,14 @@ pub(crate) struct PlaySession {
     /// 포기를 한 번 누른 퀘스트 (T2) — 실수로 진행을 잃지 않게 두 번 누른다.
     abandon_armed: Option<QuestId>,
     data: GameData,
+    /// 블록을 놓을 통과 속성 (R 키로 바꾼다).
+    collision: nexus_sim::Collision,
+    /// 저장 파일의 존별 지형 차분 — 다른 존의 것은 그대로 들고 있다가 다시 저장한다.
+    terrain: std::collections::BTreeMap<String, crate::save_file::TerrainDiff>,
+    /// 플레이용 맵이 씬 맵에서 밀린 칸 수 — 0 이면 그림 층과 같은 좌표라 시뮬레이션 맵을 그대로 그린다.
+    tile_shift: (i32, i32),
+    /// 레벨의 게임 모드 이름 (자유·보스레이드·생존).
+    mode: &'static str,
 }
 
 impl PlaySession {
@@ -640,12 +670,14 @@ impl PlaySession {
         // 어디든 걸을 수 있게. 늘어난 칸은 기본 타일이고, 청크라 칠하지 않은 곳은 메모리를 쓰지 않는다 (R6-3).
         // 씬·존 파일은 건드리지 않는다: 화면은 씬의 맵으로 그리고, 시뮬레이션과는 월드 미터로만 이어진다.
         let mut tiles = scene.tiles.clone();
-        tiles.grow_to_cover(
-            scene.zone.min,
-            scene.zone.max,
-            nexus_sim::Tile::default(),
-            crate::zone_file::MAX_TILEMAP_SIDE,
-        );
+        let tile_shift = tiles
+            .grow_to_cover(
+                scene.zone.min,
+                scene.zone.max,
+                nexus_sim::Tile::default(),
+                crate::zone_file::MAX_TILEMAP_SIDE,
+            )
+            .unwrap_or((0, 0));
         let mut world = SimWorld::new(tiles);
         data.install(&mut world);
 
@@ -814,6 +846,21 @@ impl PlaySession {
             .get(&player)
             .is_some_and(|l: &Label| data.scripted_revive(l.actor));
 
+        // 이 존에서 부수고 놓았던 칸 — 저장한 맵의 월드 자리로 되돌린다(존 파일의 맵 크기가 바뀌어도).
+        let terrain = options
+            .save
+            .as_ref()
+            .map(|s| s.terrain.clone())
+            .unwrap_or_default();
+        if let Some(diff) = terrain.get(&options.links.zone) {
+            for &(c, tile) in &diff.cells {
+                let at = world.tiles().world_to_tile(diff.world_center(c));
+                world.restore_tile(at, tile);
+            }
+        }
+        // 스폰 규칙은 플레이어를 세운 뒤에 — 첫 판정은 한 주기 뒤.
+        data.install_spawn_rules(&mut world);
+
         // 새 게임은 규칙의 시작 시각, 이어 하기·레벨 이동은 저장한 시각부터 (시계는 레벨이 켤 때 — `set_day_night`).
         let data_start_hour = data.day_cycle().start_hour;
         let mut auth = LocalAuthority::new(world);
@@ -850,11 +897,231 @@ impl PlaySession {
             sounds: Vec::new(),
             editor_camera,
             data,
+            collision: nexus_sim::Collision::Solid,
+            terrain,
+            tile_shift,
+            mode: "자유",
         };
         session.note(String::from(
-            "플레이 시작 — 클릭: 이동 · 적 클릭: 공격 · 아이템 클릭: 줍기 · 숫자키: 스킬",
+            "플레이 시작 — 클릭: 이동 · 적 클릭: 공격 · 아이템 클릭: 줍기 · 숫자키: 스킬 · Q 부수기 · E 놓기 · R 통과 속성",
         ));
         Ok(session)
+    }
+
+    /// 레벨의 바이옴·게임 모드를 건다 (설정 작업 — `set_view` 와 같은 때).
+    pub(crate) fn set_level_rules(
+        &mut self,
+        biome: Option<nexus_sim::BiomeId>,
+        mode: &crate::sandbox_file::ModeFile,
+    ) {
+        let w = self.auth.world_mut();
+        w.set_biome(biome);
+        w.set_survival(mode.survival());
+        self.mode = mode.label();
+        if let Some(d) = mode.survival() {
+            self.note(format!(
+                "생존 모드 — {}초 동안 쓰러지지 않고 버티세요",
+                d.duration_ms / 1000
+            ));
+        }
+    }
+
+    /// 화면에 그릴 시뮬레이션 맵 — 그림 층(씬 맵 좌표)과 좌표가 같을 때만. 아니면 `None`(씬 맵을 그린다).
+    pub(crate) fn render_tiles(&self) -> Option<&nexus_sim::TileMap> {
+        (self.tile_shift == (0, 0)).then(|| self.world().tiles())
+    }
+
+    /// 게임 모드 이름.
+    pub(crate) fn mode_label(&self) -> &'static str {
+        self.mode
+    }
+
+    // ── 샌드박스 — 부수기·놓기·조합 ────────────────────────────────────────
+
+    /// 놓을 통과 속성.
+    pub(crate) fn collision(&self) -> nexus_sim::Collision {
+        self.collision
+    }
+
+    pub(crate) fn set_collision(&mut self, c: nexus_sim::Collision) {
+        self.collision = c;
+    }
+
+    /// 날씨를 바로 바꾼다 — 에디터 스크립트 `weather` (확인용 설정 작업).
+    pub(crate) fn set_weather(&mut self, w: Option<nexus_sim::WeatherId>) {
+        self.auth.world_mut().set_weather(w);
+    }
+
+    /// 놓을 통과 속성을 다음으로 (블록·발판·배경).
+    pub(crate) fn cycle_collision(&mut self) {
+        use nexus_sim::Collision as C;
+        self.collision = match self.collision {
+            C::Solid => C::Platform,
+            C::Platform => C::Background,
+            C::Background => C::Solid,
+        };
+        let line = format!("놓을 통과 속성: {}", collision_name(self.collision));
+        self.note(line);
+    }
+
+    /// `at`(월드 m) 칸을 친다.
+    pub(crate) fn dig_at(&mut self, at: Vec2) {
+        let c = self.world().tiles().world_to_tile(at);
+        self.auth.submit(Intent::Dig {
+            unit: self.player,
+            at: c,
+        });
+    }
+
+    /// `at` 칸에 가방의 첫 블록 아이템을 지금 통과 속성으로 놓는다. 블록이 없으면 알린다.
+    pub(crate) fn place_at(&mut self, at: Vec2) {
+        let slot = self.world().unit(self.player).and_then(|u| {
+            u.inventory()
+                .bag(BagKind::Consumable)
+                .iter()
+                .find(|(_, s)| self.data.block_of_item(s.item).is_some())
+                .and_then(|(i, _)| u16::try_from(i).ok())
+        });
+        let Some(slot) = slot else {
+            self.note(String::from("놓을 블록이 가방에 없습니다"));
+            return;
+        };
+        let c = self.world().tiles().world_to_tile(at);
+        self.auth.submit(Intent::Place {
+            unit: self.player,
+            at: c,
+            slot,
+            collision: self.collision,
+        });
+    }
+
+    /// 스킬 조합.
+    pub(crate) fn fuse(&mut self, fusion: nexus_sim::FusionId) {
+        self.auth.submit(Intent::FuseSkills {
+            unit: self.player,
+            fusion,
+        });
+    }
+
+    /// 바이옴 이름 — 바이옴이 없는 레벨이면 빈 글.
+    pub(crate) fn biome_text(&self) -> String {
+        self.world()
+            .biome()
+            .map(|b| self.data.biome_name(b))
+            .unwrap_or_default()
+    }
+
+    /// 날씨 이름 — 날씨가 없는 레벨이면 빈 글.
+    pub(crate) fn weather_text(&self) -> String {
+        self.world()
+            .weather()
+            .map(|w| self.data.weather_name(w))
+            .unwrap_or_default()
+    }
+
+    /// 생존 모드 남은 시간 글 — 진행 중이 아니면 빈 글.
+    pub(crate) fn survival_text(&self) -> String {
+        if self.world().survival_failed() {
+            return String::from("생존 실패");
+        }
+        self.world()
+            .survival_left()
+            .map(|d| format!("버티기 {:.0}초", d.as_secs_f32().ceil()))
+            .unwrap_or_default()
+    }
+
+    /// 특성 줄 `(이름, 설명, 레벨, 최대, 경험치, 필요)` — 숨은 특성은 얻은 뒤에만.
+    pub(crate) fn trait_lines(&self) -> Vec<TraitLine> {
+        let world = self.world();
+        let Some(me) = world.unit(self.player) else {
+            return Vec::new();
+        };
+        world
+            .trait_defs()
+            .filter_map(|(id, def)| {
+                let state = me.trait_state(id);
+                if def.hidden && state.is_none() {
+                    return None;
+                }
+                let s = state.unwrap_or_default();
+                let (name, description) = self.data.trait_look(id);
+                Some(TraitLine {
+                    name,
+                    description,
+                    level: s.level,
+                    max_level: def.max_level,
+                    exp: s.exp,
+                    needed: world.trait_exp_needed(id, s.level),
+                })
+            })
+            .collect()
+    }
+
+    /// 스킬 도감 — 데이터의 모든 스킬, 가졌는지와 함께 (번호 순).
+    pub(crate) fn codex_lines(&self) -> Vec<(SkillId, String, bool)> {
+        let me = self.world().unit(self.player);
+        self.data
+            .skill_ids()
+            .map(|s| (s, self.data.skill_name(s), me.is_some_and(|u| u.knows(s))))
+            .collect()
+    }
+
+    /// 스킬 조합 줄 `(조합, "재료 + 재료 → 결과", 지금 할 수 있나)`.
+    pub(crate) fn fusion_lines(&self) -> Vec<(nexus_sim::FusionId, String, bool)> {
+        let world = self.world();
+        world
+            .fusions()
+            .map(|(id, def)| {
+                let inputs: Vec<String> = def
+                    .inputs
+                    .iter()
+                    .map(|s| self.data.skill_name(*s))
+                    .collect();
+                let text = format!(
+                    "{} → {}",
+                    inputs.join(" + "),
+                    self.data.skill_name(def.output)
+                );
+                (id, text, world.can_fuse(self.player, id))
+            })
+            .collect()
+    }
+
+    /// 업적 `(이름, 설명, 달성했나)` — 번호 순.
+    pub(crate) fn achievement_lines(&self) -> Vec<(String, String, bool)> {
+        let me = self.world().unit(self.player);
+        self.data
+            .achievements()
+            .iter()
+            .map(|(id, name, desc)| {
+                let flag = crate::trigger_file::achievement_flag(*id);
+                (
+                    name.clone(),
+                    desc.clone(),
+                    me.is_some_and(|u| u.flag(flag) >= 1),
+                )
+            })
+            .collect()
+    }
+
+    /// 보스 도감 — `(보스 이름, 흔적치, 드러난 글)`. 흔적이 0 이면 "???" 하나.
+    pub(crate) fn boss_codex(&self) -> Vec<(String, i32, Vec<String>)> {
+        let me = self.world().unit(self.player);
+        self.data
+            .field_bosses()
+            .iter()
+            .map(|(actor, flag, stages)| {
+                let trace = me.map_or(0, |u| u.flag(*flag));
+                let open = stages.iter().filter(|t| trace >= **t).count();
+                let texts = self.data.boss_texts(*actor);
+                let name = if open == 0 {
+                    String::from("???")
+                } else {
+                    self.data.actor_type_name(*actor)
+                };
+                (name, trace, texts.iter().take(open).cloned().collect())
+            })
+            .collect()
     }
 
     /// 플레이 시점을 정한다 — 레벨 파일의 `view`. 횡스크롤이면 중력도 켠다 (설정 작업).
@@ -894,10 +1161,16 @@ impl PlaySession {
 
     /// 조명을 받지 않는 배경(하늘)에 곱할 색 — 낮·밤 레벨이 아니거나 한낮이면 흰색.
     pub(crate) fn sky_tint(&self) -> [f32; 3] {
-        match self.world().day_cycle().filter(|_| self.day_night) {
+        let base = match self.world().day_cycle().filter(|_| self.day_night) {
             Some(cycle) => self.data.day_night().ambient(self.hour(), &cycle),
             None => [1.0; 3],
-        }
+        };
+        // 날씨가 하늘에 색을 더 곱한다 (비 — 잿빛, 안개 — 흐림).
+        let w = self
+            .world()
+            .weather()
+            .map_or([1.0; 3], |w| self.data.weather_tint(w));
+        [base[0] * w[0], base[1] * w[1], base[2] * w[2]]
     }
 
     /// 낮·밤 조명 — 한낮이면 비어 있다. 밤에는 주변광이 어둡고 플레이어 주변만 밝다 (`day_night` 모듈 doc).
@@ -1464,6 +1737,22 @@ impl PlaySession {
 
     /// 지금 상태를 저장 데이터로 (P3). `zone` 은 편집기가 열어 둔 존 파일이다.
     pub(crate) fn save_data(&self, zone: String) -> SaveData {
+        // 지형 — 다른 존의 차분은 그대로, 이 존의 것만 지금 맵으로 갈아 끼운다.
+        let mut terrain = self.terrain.clone();
+        let tiles = self.world().tiles();
+        let cells: Vec<_> = self.world().tile_changes().collect();
+        if cells.is_empty() {
+            terrain.remove(&zone);
+        } else {
+            terrain.insert(
+                zone.clone(),
+                crate::save_file::TerrainDiff {
+                    origin: tiles.origin(),
+                    tile_size: tiles.tile_size(),
+                    cells,
+                },
+            );
+        }
         let u = self.world().unit(self.player);
         let progress = u.map(|u| u.progress()).unwrap_or_default();
         let inventory = u.map(Unit::inventory);
@@ -1522,6 +1811,8 @@ impl PlaySession {
             world_flags: self.world().world_flags().iter().collect(),
             appearance: self.look.as_ref().map(|(a, _)| a.clone()),
             time_of_day: Some(self.hour()),
+            traits: u.map(|u| u.trait_states().collect()).unwrap_or_default(),
+            terrain,
         }
     }
 
@@ -2255,6 +2546,30 @@ impl PlaySession {
                 self.player = unit;
             }
         }
+        // 스폰 규칙이 세운 유닛 — 액터 표의 이름·그림을 붙인다.
+        if let Event::Spawned { unit, .. } = event
+            && let Some(u) = self.world().unit(unit)
+        {
+            let actor = ActorId::new(u.def().actor.0);
+            let label = Label {
+                name: self.data.actor_type_name(u.def().actor),
+                actor,
+                tint: self.data.actor_look(actor).map_or(NO_TINT, ActorLook::tint),
+                fallback: ItemKind::Monster.color(),
+            };
+            self.labels.insert(unit, label);
+        }
+        // 치운 시체 — 핸들이 무효다.
+        if let Event::Despawned { unit } = event {
+            self.labels.remove(&unit);
+            self.animators.remove(&unit);
+            self.hit_flash.remove(&unit);
+            self.facing_west.remove(&unit);
+            if self.attack_target() == Some(unit) {
+                self.order = Order::Idle;
+                self.chase_goal = None;
+            }
+        }
         // 예약한 스킬이 맞았으면 비운다 — 이후로는 기본 공격으로 이어 간다.
         if let Event::Damaged {
             attacker, skill, ..
@@ -2481,6 +2796,61 @@ impl PlaySession {
             Event::Evading { unit } => format!("{} 추격 포기", self.name(unit)),
             Event::NightBegan => String::from("해가 졌다 — 밤이다"),
             Event::DayBegan => String::from("해가 떴다"),
+            Event::BlockBroken { unit, block, .. } if unit == self.player => {
+                format!("{} 을(를) 부쉈다", self.data.block_name(block))
+            }
+            Event::BlockBroken { unit, block, .. } => format!(
+                "{} 이(가) {} 을(를) 부쉈다",
+                self.name(unit),
+                self.data.block_name(block)
+            ),
+            Event::BlockPlaced { unit, block, .. } if unit == self.player => format!(
+                "{} 을(를) 놓았다 ({})",
+                self.data.block_name(block),
+                collision_name(self.collision)
+            ),
+            Event::WeatherChanged { weather } => {
+                format!("날씨가 바뀌었다 — {}", self.data.weather_name(weather))
+            }
+            Event::Spawned { unit, .. }
+                if self.world().unit(unit).is_some_and(|u| {
+                    self.data
+                        .field_bosses()
+                        .iter()
+                        .any(|(a, _, _)| *a == u.def().actor)
+                }) =>
+            {
+                format!("{} 이(가) 나타났다!", self.name(unit))
+            }
+            Event::TraitDiscovered { unit, id } if unit == self.player => {
+                format!("새 특성: {}", self.data.trait_look(id).0)
+            }
+            Event::TraitLeveled { unit, id, level } if unit == self.player => {
+                format!("{} 특성 레벨 {level}", self.data.trait_look(id).0)
+            }
+            Event::FlagChanged {
+                unit: Some(unit),
+                flag,
+                value: 1,
+                ..
+            } if unit == self.player
+                && (crate::trigger_file::ACHIEVEMENT_FLAG_BASE + 1
+                    ..=crate::trigger_file::ACHIEVEMENT_FLAG_BASE
+                        + crate::trigger_file::MAX_ACHIEVEMENT)
+                    .contains(&flag.0)
+                && let Some((_, name, _)) = self
+                    .data
+                    .achievements()
+                    .iter()
+                    .find(|(id, _, _)| crate::trigger_file::achievement_flag(*id) == flag) =>
+            {
+                format!("업적 달성 — {name}")
+            }
+            Event::SkillsFused { unit, skill, .. } if unit == self.player => {
+                format!("스킬 조합 — {} 을(를) 익혔다", self.data.skill_name(skill))
+            }
+            Event::SurvivalFailed => String::from("생존 실패 — 레벨을 다시 열어 도전하세요"),
+            Event::SurvivalCleared => String::from("생존 성공! — 보상을 받았다"),
             Event::Blocked { unit } if unit == self.player => String::from("길이 막혔습니다"),
             Event::Rejected { intent, reason } if intent.unit() == self.player => {
                 // 쿨타임은 주문이 계속 기다리면 되는 일이다. 그 밖의 거절은 주문을 끝낸다
@@ -2601,6 +2971,70 @@ impl PlaySession {
     }
 
     // ── 그리기 ───────────────────────────────────────────────────────────────
+
+    /// 플레이 중에 바뀐 블록 칸 — 블록 색을 얹고, 부수는 중인 칸은 금(어두운 띠)으로.
+    /// 배경 블록은 규칙상 빈 칸이라 타일 그림에 나오지 않으므로 여기서만 보인다.
+    pub(crate) fn build_blocks(&self, camera: &Camera2d, px: f32, out: &mut Vec<RenderCommand>) {
+        let world = self.world();
+        let tiles = world.tiles();
+        let size = tiles.tile_size();
+        let (lo, hi) = camera.visible_bounds();
+        let pad = Vec2::splat(size);
+        let rect = |center: Vec2, sz: Vec2, bias: f32, color: [f32; 4]| RenderCommand::DrawRect {
+            center,
+            size: sz,
+            rotation: 0.0,
+            z: 0.0,
+            depth_bias: bias,
+            color,
+            uv: UvRect::FULL,
+            texture: TextureId::WHITE,
+        };
+        for (c, t) in world.tile_changes() {
+            let center = tiles.tile_center(c);
+            if center.cmplt(lo - pad).any() || center.cmpgt(hi + pad).any() || t.block.is_none() {
+                continue;
+            }
+            let Some(mut color) = self.data.block_color(t.block) else {
+                continue;
+            };
+            let (sz, at) = if !t.walkable {
+                (Vec2::splat(size), center)
+            } else if t.level >= 1 && !t.ramp {
+                // 발판 — 위쪽 얇은 판.
+                let h = size * 0.25;
+                (
+                    Vec2::new(size, h),
+                    center + Vec2::new(0.0, (size - h) * 0.5),
+                )
+            } else {
+                color[3] = 0.45;
+                (Vec2::splat(size), center)
+            };
+            out.push(rect(at, sz, BIAS_ITEM - DEPTH_LAYER, color));
+        }
+        // 부수는 중 — 남은 만큼 어두운 띠가 칸을 덮는다.
+        let me = world.unit(self.player);
+        if let Some(me) = me {
+            let reach = world.reach() + size;
+            let c0 = tiles.world_to_tile(me.pos() - Vec2::splat(reach));
+            let c1 = tiles.world_to_tile(me.pos() + Vec2::splat(reach));
+            for y in c0.y..=c1.y {
+                for x in c0.x..=c1.x {
+                    let c = nexus_sim::TileCoord::new(x, y);
+                    if let Some((hits, needed)) = world.dig_progress(c) {
+                        let k = hits as f32 / needed.max(1) as f32;
+                        out.push(rect(
+                            tiles.tile_center(c),
+                            Vec2::new(size * k, (2.0 * px).max(size * 0.12)),
+                            BIAS_ITEM,
+                            [0.05, 0.03, 0.02, 0.85],
+                        ));
+                    }
+                }
+            }
+        }
+    }
 
     /// 지면 층 — 땅의 아이템, 이동 경로, 공격 대상 표시.
     pub(crate) fn build_ground(
@@ -2980,6 +3414,10 @@ mod text {
             Rejection::RequirementNotMet => "조건이 맞지 않습니다",
             Rejection::QuestUnavailable => "받을 수 없는 퀘스트입니다",
             Rejection::QuestNotReady => "아직 보고할 수 없습니다",
+            Rejection::NotBreakable => "부술 수 없는 칸입니다",
+            Rejection::NotBuilt => "자연 지형은 부술 수 없습니다",
+            Rejection::Occupied => "그 칸은 비어 있지 않습니다",
+            Rejection::MissingSkills => "재료 스킬이 모자랍니다",
         }
     }
 }
@@ -2990,6 +3428,10 @@ mod text {
 /// 데이터에서 사라진 아이템은 조용히 버린다 (규칙이 바뀌었다고 이어 하기가 막히면 곤란하다).
 fn restore(world: &mut SimWorld, player: Entity, save: &SaveData) {
     world.set_progress(player, Progress::new(save.level, save.exp));
+    // 특성 — 데이터에서 사라진 특성은 sim 이 버린다.
+    for &(id, state) in &save.traits {
+        world.set_trait(player, id, state);
+    }
     for &(slot, item, count) in &save.bags {
         world.place_item(player, slot, ItemStack { item, count });
     }
@@ -3771,12 +4213,100 @@ mod tests {
         assert_eq!(potions(&s), before + 3, "보상 포션");
 
         let again = s.save_data(String::new());
-        assert_eq!(again.flags, [(FlagId(1), 5), (FlagId(2), 1)]);
+        // 20001 = 업적 1(첫 사냥) 달성 표시.
+        assert_eq!(
+            again.flags,
+            [(FlagId(1), 5), (FlagId(2), 1), (FlagId(20_001), 1)]
+        );
         assert_eq!(
             again.world_flags,
             [(FlagId(40), 9)],
             "월드 플래그도 이어진다"
         );
+    }
+
+    #[test]
+    fn achievements_are_granted_once_to_the_player_and_listed() {
+        // rules.ron 업적 1(첫 사냥, 10골드)·2(슬라임 10마리째, 200골드 + 수호 물약 2).
+        use nexus_sim::{CurrencyId, FlagId};
+        const GUARD: ItemId = ItemId(504);
+        let mut save = session().save_data(String::new());
+        save.flags = vec![(FlagId(1), 9)];
+        let mut s = PlaySession::start(
+            &Scene::server_default(),
+            Camera2d::default(),
+            GameData::embedded(),
+            PlayOptions {
+                look: None,
+                spawn: None,
+                save: Some(save),
+                class: None,
+                links: Default::default(),
+            },
+        )
+        .unwrap();
+        let me = s.player();
+        assert!(s.achievement_lines().iter().all(|(_, _, done)| !done));
+        let gold = |s: &PlaySession| s.world().unit(me).unwrap().wallet().get(CurrencyId(1));
+        let guards = |s: &PlaySession| {
+            let u = s.world().unit(me).unwrap();
+            u.inventory().bag(BagKind::Consumable).count_of(GUARD)
+        };
+        let (gold0, guards0) = (gold(&s), guards(&s));
+        let slime = find(&s, "슬라임");
+        s.click(s.world().unit(slime).unwrap().pos(), 0.01);
+        for _ in 0..900 {
+            s.tick(DT, None);
+            if !s.world().unit(slime).unwrap().is_alive() {
+                break;
+            }
+        }
+        assert!(!s.world().unit(slime).unwrap().is_alive(), "{:?}", s.log);
+        // 열 마리째 — 트리거 1 이 센 플래그를 같은 tick 의 업적 2 가 본다.
+        let u = s.world().unit(me).unwrap();
+        assert_eq!((u.flag(FlagId(20_001)), u.flag(FlagId(20_002))), (1, 1));
+        let bounty = 15;
+        assert_eq!(gold(&s), gold0 + bounty + 10 + 200, "처치 보상 + 업적 1·2");
+        assert_eq!(guards(&s), guards0 + 2);
+        assert!(
+            s.log
+                .iter()
+                .any(|l| l.contains("업적 달성 — 슬라임 학살자")),
+            "{:?}",
+            s.log
+        );
+        let done: Vec<String> = s
+            .achievement_lines()
+            .into_iter()
+            .filter(|(_, _, d)| *d)
+            .map(|(n, _, _)| n)
+            .collect();
+        assert_eq!(done, ["첫 사냥", "슬라임 학살자"]);
+
+        // 한 번만 — 되살아난 슬라임을 다시 잡아도 업적 보상은 다시 나오지 않는다.
+        let alive_slime = |s: &PlaySession| {
+            s.world()
+                .units()
+                .find(|(_, u)| u.is_alive() && u.def().actor.0 == 100)
+                .map(|(e, _)| e)
+        };
+        for _ in 0..600 {
+            if alive_slime(&s).is_some() {
+                break;
+            }
+            s.tick(DT, None);
+        }
+        let slime = alive_slime(&s).expect("리스폰");
+        let gold1 = gold(&s);
+        s.click(s.world().unit(slime).unwrap().pos(), 0.01);
+        for _ in 0..900 {
+            s.tick(DT, None);
+            if !s.world().unit(slime).unwrap().is_alive() {
+                break;
+            }
+        }
+        assert!(!s.world().unit(slime).unwrap().is_alive(), "{:?}", s.log);
+        assert_eq!(gold(&s), gold1 + bounty, "업적 보상은 다시 없다");
     }
 
     #[test]
@@ -4437,7 +4967,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(s.gold(), 115, "시작 100 + 슬라임 15");
+        assert_eq!(s.gold(), 125, "시작 100 + 슬라임 15 + 업적 1(첫 사냥) 10");
         let mut old = s.save_data(String::new());
         old.wallet = None;
         assert_eq!(new_game(None, Some(old)).gold(), 100);
@@ -4597,6 +5127,7 @@ mod tests {
                 look: None,
                 links: LevelLinks {
                     here: here.to_owned(),
+                    zone: String::new(),
                     clear: None,
                     requires: requires
                         .iter()
@@ -4696,6 +5227,7 @@ mod tests {
                     here: String::from("dungeon"),
                     requires: levels.entry_conditions(),
                     clear: Some(clear),
+                    zone: String::new(),
                 },
                 ..PlayOptions::default()
             },
@@ -5012,5 +5544,156 @@ mod tests {
             s.log
         );
         assert_eq!(s.gold(), gold + 20);
+    }
+
+    // ── 샌드박스 — 부수기·놓기·지형 저장·밤의 습격·조합 ─────────────────────
+
+    const VILLAGE_ZONE: &str = "zones/village.zone.ron";
+
+    fn village_with(save: Option<SaveData>) -> PlaySession {
+        let scene = crate::zone_file::from_ron(include_str!("../../../zones/village.zone.ron"))
+            .expect("마을 존");
+        let mut s = PlaySession::start(
+            &scene,
+            Camera2d::default(),
+            GameData::embedded(),
+            PlayOptions {
+                save,
+                links: LevelLinks {
+                    zone: String::from(VILLAGE_ZONE),
+                    ..LevelLinks::default()
+                },
+                ..PlayOptions::default()
+            },
+        )
+        .unwrap();
+        s.set_view(ViewMode::Side);
+        s
+    }
+
+    fn settle(s: &mut PlaySession, ticks: u32) {
+        for _ in 0..ticks {
+            s.tick(DT, None);
+        }
+    }
+
+    /// 땅을 파고 블록을 놓으면 그 존의 차분으로 저장되고, 같은 존을 다시 열면 그대로다 (존 파일은 그대로).
+    #[test]
+    fn digging_and_building_in_the_village_are_saved_per_zone_and_come_back() {
+        let mut s = village_with(None);
+        settle(&mut s, 40);
+        let me = s.player();
+        let p = s.world().unit(me).unwrap().pos();
+        assert!(s.world().unit(me).unwrap().is_grounded());
+        let tiles = s.world().tiles();
+        let below = tiles.world_to_tile(Vec2::new(p.x + 1.0, p.y - 0.5));
+        assert!(!tiles.get(below).unwrap().walkable, "발 옆 아래는 땅");
+        // 흙은 두 번 쳐야 부서진다 (작업 간격 250ms).
+        for _ in 0..2 {
+            s.dig_at(Vec2::new(p.x + 1.0, p.y - 0.5));
+            settle(&mut s, 6);
+        }
+        assert!(s.world().tiles().get(below).unwrap().is_empty());
+        assert!(s.log().any(|l| l == "흙 을(를) 부쉈다"), "{:?}", s.log);
+        assert!(
+            s.world()
+                .ground_items()
+                .any(|(_, g)| g.stack.item == ItemId(4001)),
+            "흙 블록이 떨어진다"
+        );
+        // 광부 특성이 붙는다 — 숨은 특성은 아직 안 보인다.
+        let traits = s.trait_lines();
+        assert!(traits.iter().any(|t| t.name == "광부" && t.exp == 1));
+        assert!(!traits.iter().any(|t| t.name == "거인 사냥꾼"));
+
+        // 가방의 블록을 발판으로 놓는다 — 몸이 걸치지 않는 왼쪽 두 칸 옆.
+        s.auth.world_mut().give_item(me, ItemId(4001), 2);
+        s.set_collision(nexus_sim::Collision::Platform);
+        let up = Vec2::new(p.x - 2.0, p.y + 0.5);
+        s.place_at(up);
+        settle(&mut s, 2);
+        let placed = s.world().tiles().world_to_tile(up);
+        let t = s.world().tiles().get(placed).unwrap();
+        assert!(t.built && t.level == 1 && t.block == nexus_sim::BlockId(1));
+
+        let save = s.save_data(String::from(VILLAGE_ZONE));
+        assert_eq!(save.terrain[VILLAGE_ZONE].cells.len(), 2);
+        assert!(save.traits.iter().any(|(id, _)| id.0 == 2));
+        // 저장 파일을 거쳐도 같다.
+        let save = crate::save_file::from_ron(&crate::save_file::to_ron(&save)).unwrap();
+
+        let back = village_with(Some(save.clone()));
+        let tiles = back.world().tiles();
+        assert!(tiles.get(below).unwrap().is_empty());
+        assert_eq!(tiles.get(placed), Some(t));
+        assert!(
+            back.trait_lines()
+                .iter()
+                .any(|t| t.name == "광부" && t.exp == 1)
+        );
+        // 다른 존(키가 다른 존)에서는 마을의 차분이 쓰이지 않지만 버려지지도 않는다.
+        let elsewhere = new_game(None, Some(save));
+        let kept = elsewhere.save_data(String::from("zones/sample.zone.ron"));
+        assert_eq!(kept.terrain[VILLAGE_ZONE].cells.len(), 2);
+    }
+
+    /// 들판(바이옴 1)의 밤 — 슬라임이 플레이어 둘레로 몰려오고 필드보스가 나타난다. 이름이 붙어 있다.
+    #[test]
+    fn night_in_the_field_brings_raiders_and_the_field_boss() {
+        let mut s = village_with(None);
+        s.set_level_rules(
+            Some(nexus_sim::BiomeId(1)),
+            &crate::sandbox_file::ModeFile::Free,
+        );
+        assert!(!s.weather_text().is_empty(), "들판에는 날씨가 있다");
+        settle(&mut s, 20);
+        let before = s.world().unit_count();
+        assert_eq!(
+            s.world().unit_count(),
+            before,
+            "낮에는 아무것도 몰려오지 않는다"
+        );
+        s.set_day_night(true);
+        s.set_hour(22.0);
+        settle(&mut s, 200);
+        let raiders = s
+            .world()
+            .units()
+            .filter(|(_, u)| u.spawned_by() == Some(nexus_sim::SpawnRuleId(1)))
+            .count();
+        assert!(raiders >= 1, "밤의 습격");
+        let boss = s
+            .world()
+            .units()
+            .find(|(_, u)| u.spawned_by() == Some(nexus_sim::SpawnRuleId(2)))
+            .map(|(e, _)| e)
+            .expect("필드보스");
+        assert_eq!(s.name(boss), "들판의 거대 슬라임");
+        assert!(
+            s.log().any(|l| l == "들판의 거대 슬라임 이(가) 나타났다!"),
+            "{:?}",
+            s.log
+        );
+        // 도감 — 아직 보지 못했으니 이름도 숨겨진다.
+        assert_eq!(s.boss_codex()[0].0, "???");
+    }
+
+    /// 강베기 + 돌 던지기 → 돌풍 베기. 스킬 도감에 보유로 바뀐다.
+    #[test]
+    fn two_skills_fuse_into_a_new_one() {
+        let mut s = new_game(Some(ClassId(1)), None);
+        let fusions = s.fusion_lines();
+        assert_eq!(fusions.len(), 1);
+        assert!(fusions[0].2, "전사는 재료를 둘 다 가졌다");
+        assert!(fusions[0].1.contains("돌풍 베기"));
+        s.fuse(fusions[0].0);
+        s.tick(DT, None);
+        assert!(s.log().any(|l| l == "스킬 조합 — 돌풍 베기 을(를) 익혔다"));
+        assert!(
+            s.codex_lines()
+                .iter()
+                .any(|(id, _, known)| id.0 == 11 && *known)
+        );
+        assert!(!s.fusion_lines()[0].2, "이미 가진 결과는 다시 못 만든다");
     }
 }
