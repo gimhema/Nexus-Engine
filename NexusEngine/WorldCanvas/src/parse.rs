@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use crate::color::{KEEP, Palette, Rgba, generate_ramp};
 use crate::doc::{
-    AtlasDef, ClipDef, Document, ImageDef, ImageKind, LightDef, Op, OpAt, OutputDef, Ramp, STATES,
-    SheetDef, VERSION,
+    AtlasDef, ClipDef, Collision, Document, ImageDef, ImageKind, LightDef, MapDef, Op, OpAt,
+    OutputDef, Ramp, STATES, SheetDef, TileKey, TilesDef, VERSION,
 };
 use crate::error::{Error, Result};
 
@@ -220,6 +220,13 @@ fn parse_in(src: &str, dir: Option<PathBuf>) -> Result<Document> {
                 }
                 doc.atlas = Some(parse_atlas(&mut p, l)?);
             }
+            "tiles" => {
+                if doc.tiles.is_some() {
+                    return Err(l.err("tiles 블록이 두 번 나옴"));
+                }
+                doc.tiles = Some(parse_tiles(&mut p, l)?);
+            }
+            "map" => doc.maps.push(parse_map(&mut p, l, &w)?),
             "output" => {
                 if doc.output.is_some() {
                     return Err(l.err("output 블록이 두 번 나옴"));
@@ -928,8 +935,83 @@ fn parse_atlas(p: &mut Parser<'_>, opened: Line<'_>) -> Result<AtlasDef> {
     })
 }
 
+/// `tiles` — 줄마다 `<문자> <그림|-> <충돌> [block <번호>]`.
+fn parse_tiles(p: &mut Parser<'_>, opened: Line<'_>) -> Result<TilesDef> {
+    let usage = || {
+        format!(
+            "tiles 안에는 `<문자> <그림|-> <충돌> [block <번호>]` — 충돌: {}",
+            Collision::NAMES.join(" / ")
+        )
+    };
+    let mut keys = Vec::new();
+    while let Some(l) = p.block_line(opened, "tiles")? {
+        let w = l.words();
+        let block = match w.as_slice() {
+            [_, _, _] => 0,
+            [_, _, _, "block", n] => match uint(&l, n)? {
+                0 => return Err(l.err("block 번호는 1 부터")),
+                n => u16::try_from(n).map_err(|_| l.err(format!("block 번호가 너무 큼: {n}")))?,
+            },
+            _ => return Err(l.err(usage())),
+        };
+        let key = match w[0].as_bytes() {
+            [c] if !c.is_ascii_whitespace() => *c,
+            _ => return Err(l.err(format!("타일 문자는 한 글자: {}", w[0]))),
+        };
+        let picture = match w[1] {
+            "-" => None,
+            name if is_name(name) => Some(name.to_owned()),
+            other => return Err(l.err(format!("그림 이름이 아님: {other}"))),
+        };
+        let collision = Collision::from_name(w[2]).ok_or_else(|| l.err(usage()))?;
+        keys.push(TileKey {
+            key,
+            picture,
+            collision,
+            block,
+            line: l.no,
+        });
+    }
+    Ok(TilesDef {
+        keys,
+        line: opened.no,
+    })
+}
+
+/// `map <이름>` — 한 글자가 한 칸, 첫 줄이 맨 위.
+fn parse_map(p: &mut Parser<'_>, opened: Line<'_>, w: &[&str]) -> Result<MapDef> {
+    arity(&opened, w, 2, "map <이름>")?;
+    if !is_name(w[1]) {
+        return Err(opened.err(format!("맵 이름은 글자·숫자·_ 만: {}", w[1])));
+    }
+    let mut rows: Vec<Vec<u8>> = Vec::new();
+    while let Some(l) = p.block_line(opened, "map")? {
+        if l.text.contains(char::is_whitespace) {
+            return Err(l.err("맵 행에 공백이 있음 — 한 글자가 한 칸"));
+        }
+        if let Some(first) = rows.first()
+            && first.len() != l.text.len()
+        {
+            return Err(l.err(format!(
+                "맵 행 길이가 다름 — 첫 행 {}, 이 행 {}",
+                first.len(),
+                l.text.len()
+            )));
+        }
+        rows.push(l.text.as_bytes().to_vec());
+    }
+    if rows.is_empty() {
+        return Err(opened.err("맵 행이 없음"));
+    }
+    Ok(MapDef {
+        name: w[1].to_owned(),
+        rows,
+        line: opened.no,
+    })
+}
+
 fn parse_output(p: &mut Parser<'_>, opened: Line<'_>) -> Result<OutputDef> {
-    let (mut image, mut sheet, mut image_ref) = (None, None, None);
+    let (mut image, mut sheet, mut image_ref, mut maps) = (None, None, None, None);
     while let Some(l) = p.block_line(opened, "output")? {
         let (key, rest) = l
             .text
@@ -939,6 +1021,7 @@ fn parse_output(p: &mut Parser<'_>, opened: Line<'_>) -> Result<OutputDef> {
         match key {
             "image" => image = Some(rest.to_owned()),
             "sheet" => sheet = Some(rest.to_owned()),
+            "maps" => maps = Some(rest.to_owned()),
             "image_ref" => {
                 let s = rest
                     .strip_prefix('"')
@@ -957,6 +1040,7 @@ fn parse_output(p: &mut Parser<'_>, opened: Line<'_>) -> Result<OutputDef> {
         image: need(image, "image")?,
         sheet: sheet.filter(|s| !s.is_empty()),
         image_ref,
+        maps: maps.filter(|s| !s.is_empty()),
     })
 }
 
@@ -1035,7 +1119,19 @@ pub fn validate(doc: &Document) -> Result<()> {
             }
         }
     }
+    check_world(doc)?;
     if let Some(out) = &doc.output {
+        if doc.tiles.is_some() {
+            if !doc.maps.is_empty() && out.maps.is_none() {
+                return Err(Error::new(
+                    "map 블록이 있으면 output 에 `maps <폴더>` 가 필요함",
+                ));
+            }
+            return Ok(());
+        }
+        if out.maps.is_some() {
+            return Err(Error::new("output 의 maps 폴더가 있는데 tiles 블록이 없음"));
+        }
         match (&out.sheet, &doc.sheet, &doc.atlas) {
             (None, Some(s), _) => {
                 return Err(Error::at(
@@ -1050,6 +1146,84 @@ pub fn validate(doc: &Document) -> Result<()> {
             }
             (_, None, None) => return Err(Error::new("output 이 있는데 sheet 도 atlas 도 없음")),
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// 타일 문자와 맵 — 문자 중복, 그림 크기, 충돌과 블록의 조합, 맵에 쓴 문자.
+fn check_world(doc: &Document) -> Result<()> {
+    let Some(tiles) = &doc.tiles else {
+        if let Some(m) = doc.maps.first() {
+            return Err(Error::at(m.line, "map 을 쓰려면 tiles 블록이 필요함"));
+        }
+        return Ok(());
+    };
+    if doc.sheet.is_some() || doc.atlas.is_some() {
+        return Err(Error::at(
+            tiles.line,
+            "tiles 는 sheet·atlas 와 한 문서에 함께 둘 수 없음 — 결과 그림이 하나다",
+        ));
+    }
+    if doc.cell.0 == 0 {
+        return Err(Error::at(
+            tiles.line,
+            "tiles 를 쓰려면 `cell <가로> <세로>` 가 필요함 (타일 한 칸 크기)",
+        ));
+    }
+    if tiles.keys.is_empty() {
+        return Err(Error::at(tiles.line, "tiles 에 줄이 없음"));
+    }
+    let mut seen = HashSet::new();
+    for k in &tiles.keys {
+        let err = |msg: String| Error::at(k.line, msg);
+        if !seen.insert(k.key) {
+            return Err(err(format!("타일 문자 '{}' 가 두 번 나옴", k.key as char)));
+        }
+        match (k.collision, &k.picture, k.block) {
+            (Collision::Empty, Some(_), _) => {
+                return Err(err(String::from("empty 칸에는 그림을 둘 수 없음 — `-`")));
+            }
+            (Collision::Empty | Collision::Ladder, _, b) if b != 0 => {
+                return Err(err(format!(
+                    "{} 칸에는 block 을 둘 수 없음 — 부술 수 있는 것은 solid·platform·back",
+                    k.collision.name()
+                )));
+            }
+            _ => {}
+        }
+        if let Some(name) = &k.picture {
+            let img = doc
+                .image(name)
+                .ok_or_else(|| err(format!("그림 `{name}` 이(가) 없음")))?;
+            if img.size != doc.cell {
+                return Err(err(format!(
+                    "타일 그림 `{name}` 의 크기 {:?} 가 칸 크기 {:?} 와 다름",
+                    img.size, doc.cell
+                )));
+            }
+        }
+    }
+    let mut names = HashSet::new();
+    for m in &doc.maps {
+        if !names.insert(m.name.as_str()) {
+            return Err(Error::at(
+                m.line,
+                format!("맵 이름이 두 번 나옴: {}", m.name),
+            ));
+        }
+        for (r, row) in m.rows.iter().enumerate() {
+            if let Some(&c) = row.iter().find(|&&c| tiles.get(c).is_none()) {
+                return Err(Error::at(
+                    m.line,
+                    format!(
+                        "맵 `{}` 의 {}번째 행: tiles 에 없는 문자 '{}'",
+                        m.name,
+                        r + 1,
+                        c as char
+                    ),
+                ));
+            }
         }
     }
     Ok(())

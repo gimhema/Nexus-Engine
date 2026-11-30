@@ -128,8 +128,11 @@ pub fn build_atlas(doc: &Document, atlas: &AtlasDef) -> Result<(Rgba8, Vec<Place
     Ok((out, placed))
 }
 
-/// 결과 그림 — 시트든 아틀라스든.
+/// 결과 그림 — 시트든 아틀라스든 타일셋이든.
 pub fn build_image(doc: &Document) -> Result<Rgba8> {
+    if doc.tiles.is_some() {
+        return crate::world::build_tileset(doc);
+    }
     match &doc.atlas {
         Some(atlas) => Ok(build_atlas(doc, atlas)?.0),
         None => build_sheet(doc),

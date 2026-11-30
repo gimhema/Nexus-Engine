@@ -358,6 +358,15 @@ fn load(ctx: &egui::Context, path: &Path) -> Result<Loaded, String> {
         rgba.insert(img.name.clone(), pixels);
     }
     let (composite_rgba, placed) = match (&doc.sheet, &doc.atlas) {
+        // 월드 원본 — 첫 맵 조각을 타일 그림으로, 맵이 없으면 타일셋
+        _ if doc.tiles.is_some() => {
+            let img = match doc.maps.first() {
+                Some(map) => worldcanvas::world::render_map(&doc, map, 1, false),
+                None => worldcanvas::world::build_tileset(&doc),
+            }
+            .map_err(|e| e.to_string())?;
+            (Some(img), Vec::new())
+        }
         (_, Some(atlas)) => {
             let (img, placed) = export::build_atlas(&doc, atlas).map_err(|e| e.to_string())?;
             (Some(img), placed)

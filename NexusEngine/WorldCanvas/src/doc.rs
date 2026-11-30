@@ -25,6 +25,10 @@ pub struct Document {
     pub images: Vec<ImageDef>,
     pub sheet: Option<SheetDef>,
     pub atlas: Option<AtlasDef>,
+    /// 월드 타일 — 맵 문자 하나가 무엇(그림·충돌·블록)인지. [`crate::world`] 참고.
+    pub tiles: Option<TilesDef>,
+    /// 맵 조각 — 한 글자가 한 칸. 문자의 뜻은 [`Self::tiles`].
+    pub maps: Vec<MapDef>,
     pub output: Option<OutputDef>,
 }
 
@@ -504,4 +508,91 @@ pub struct OutputDef {
     /// `.sheet.ron` 의 `image` 필드에 쓸 값. 없으면 정의 파일 기준 상대 경로를 계산한다.
     /// 빈 문자열이면 에디터 내장 그림을 뜻한다.
     pub image_ref: Option<String>,
+    /// 맵 조각(`<이름>.map.ron`)을 쓸 폴더 — `map` 블록이 있을 때만.
+    pub maps: Option<String>,
+}
+
+/// 타일 한 칸의 충돌 — WorldEditor 횡스크롤 타일 뜻으로 옮겨진다 ([`crate::world`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Collision {
+    /// 막힌 칸 (`walkable: false`).
+    Solid,
+    /// 위에서만 밟히는 발판 (`level: 1`).
+    Platform,
+    /// 사다리 (`ramp: true`).
+    Ladder,
+    /// 지나가는 칸 — 그림만 있는 배경.
+    Back,
+    /// 아무것도 없는 칸. 그림도 블록도 둘 수 없다.
+    Empty,
+}
+
+impl Collision {
+    pub const NAMES: [&str; 5] = ["solid", "platform", "ladder", "back", "empty"];
+
+    #[must_use]
+    pub fn from_name(s: &str) -> Option<Self> {
+        Some(match s {
+            "solid" => Self::Solid,
+            "platform" => Self::Platform,
+            "ladder" => Self::Ladder,
+            "back" => Self::Back,
+            "empty" => Self::Empty,
+            _ => return None,
+        })
+    }
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Platform => "platform",
+            Self::Ladder => "ladder",
+            Self::Back => "back",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+/// `tiles` 블록의 한 줄 — `<문자> <그림|-> <충돌> [block <번호>]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileKey {
+    pub key: u8,
+    /// 칸 크기 그림 이름. `None` 이면 그림 없음(`-`).
+    pub picture: Option<String>,
+    pub collision: Collision,
+    /// WorldEditor `rules.ron` 의 블록 번호 — 부술 수 있는 재료. 0 은 정하지 않음.
+    pub block: u16,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TilesDef {
+    pub keys: Vec<TileKey>,
+    pub line: usize,
+}
+
+impl TilesDef {
+    #[must_use]
+    pub fn get(&self, key: u8) -> Option<&TileKey> {
+        self.keys.iter().find(|k| k.key == key)
+    }
+}
+
+/// 맵 조각 하나. `rows[0]` 이 **맨 위** 행이다 (보이는 그대로 적는다).
+#[derive(Clone, Debug)]
+pub struct MapDef {
+    pub name: String,
+    pub rows: Vec<Vec<u8>>,
+    pub line: usize,
+}
+
+impl MapDef {
+    #[must_use]
+    pub fn size(&self) -> (u32, u32) {
+        (
+            self.rows.first().map_or(0, Vec::len) as u32,
+            self.rows.len() as u32,
+        )
+    }
 }

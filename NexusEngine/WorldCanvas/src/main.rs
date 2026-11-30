@@ -12,6 +12,7 @@ use worldcanvas::lint;
 use worldcanvas::parse::{parse, parse_file};
 use worldcanvas::preview;
 use worldcanvas::resolve::Resolver;
+use worldcanvas::world;
 
 const USAGE: &str = "\
 worldcanvas — 텍스트 원본(.canvas)으로 픽셀 스프라이트 시트를 만든다
@@ -23,11 +24,13 @@ worldcanvas — 텍스트 원본(.canvas)으로 픽셀 스프라이트 시트를
           [--value | --silhouette] [--actual] [--onion]
                                                 확대 미리보기 (기본: 시트 배치, ./preview/<이름>.png)
                                                 명도·실루엣 보기, 1·2배 덧붙임, 이전 프레임 잔상
+          [--map 이름]                          맵 조각을 타일 그림으로 (tiles 가 있는 원본은 첫 맵이 기본)
   lint    <원본.canvas> [--frames a,b] [--detail] [--limit N] [-o 표시.png] [--scale N]
                                                 도트 품질 검사 — 계단·밴딩·줄무늬·고립 픽셀·명도·팔레트·움직임
   lineup  <원본.canvas>… [--views s,e,n] [--clip Idle] [--frame 0] [--scale N] [-o 파일.png]
                                                 여러 원본의 같은 프레임을 발 높이 맞춰 한 장에 + 디테일 밀도
   build   <원본.canvas> [--out 폴더]             시트 PNG + .sheet.ron 출력 (경로는 output 블록)
+                                                월드 원본이면 타일셋 PNG + 맵마다 <이름>.map.ron
   analyze <그림.png> [--crop x,y,w,h] [--colors N]
                                                 참고 그림의 색 수·재질별 램프·단계 폭·색상 회전, 팔레트 초안
   import  <시트.png> --cell WxH -o <원본.canvas> [--directions N] [--clip 상태:프레임:ms:loop|once]...
@@ -218,6 +221,27 @@ fn cmd_list(a: &Args) -> Result<()> {
             }
         }
     }
+    if let Some(tiles) = &doc.tiles {
+        let pics = world::tileset_pictures(tiles);
+        println!(
+            "\n타일 ({}종, 타일셋 그림 {}장)",
+            tiles.keys.len(),
+            pics.len()
+        );
+        for k in &tiles.keys {
+            let pic = k.picture.as_deref().unwrap_or("-");
+            let block = if k.block == 0 {
+                String::new()
+            } else {
+                format!(" block {}", k.block)
+            };
+            println!("  {} {pic} {}{block}", k.key as char, k.collision.name());
+        }
+        for m in &doc.maps {
+            let (w, h) = m.size();
+            println!("\n맵 {} — {w}x{h}칸 ({}줄)", m.name, m.line);
+        }
+    }
     Ok(())
 }
 
@@ -248,6 +272,40 @@ fn cmd_show(a: &Args) -> Result<()> {
 fn cmd_preview(a: &Args) -> Result<()> {
     let path = a.pos(0, "원본 파일")?;
     let doc = load(path)?;
+    let scale = match a.flag(&["--scale"]) {
+        Some(s) => s
+            .parse()
+            .map_err(|_| Error::new(format!("--scale 은 정수: {s}")))?,
+        None => 4,
+    };
+    let stem = Path::new(path)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+
+    // 맵 조각 — `--map` 이 있거나, 프레임을 고르지 않은 월드 원본이면 첫 맵
+    let map = match a.flag(&["--map"]) {
+        Some(name) => Some(
+            doc.maps
+                .iter()
+                .find(|m| m.name == name)
+                .ok_or_else(|| Error::new(format!("{path}: 맵 `{name}` 이(가) 없음")))?,
+        ),
+        None if a.flag(&["--frames"]).is_none() && !a.has("--all") => doc.maps.first(),
+        None => None,
+    };
+    if let Some(map) = map {
+        let img = world::render_map(&doc, map, scale, a.has("--grid"))?;
+        let out = match a.flag(&["-o", "--out"]) {
+            Some(o) => PathBuf::from(o),
+            None => PathBuf::from("preview").join(format!("{stem}.{}.png", map.name)),
+        };
+        write(&out, &export::encode_png(&img)?)?;
+        println!("{} ({}x{})", out.display(), img.width, img.height);
+        return Ok(());
+    }
+
     let layout = if let Some(list) = a.flag(&["--frames"]) {
         vec![list.split(',').map(|s| Some(s.trim().to_owned())).collect()]
     } else if a.has("--all") {
@@ -258,14 +316,13 @@ fn cmd_preview(a: &Args) -> Result<()> {
             .iter()
             .map(|r| r.iter().cloned().map(Some).collect())
             .collect()
+    } else if let Some(tiles) = &doc.tiles {
+        world::tileset_pictures(tiles)
+            .chunks(world::TILESET_COLUMNS as usize)
+            .map(|r| r.iter().map(|n| Some((*n).to_owned())).collect())
+            .collect()
     } else {
         preview::sheet_layout(&doc).unwrap_or_else(|| preview::all_layout(&doc, 8))
-    };
-    let scale = match a.flag(&["--scale"]) {
-        Some(s) => s
-            .parse()
-            .map_err(|_| Error::new(format!("--scale 은 정수: {s}")))?,
-        None => 4,
     };
     let opt = preview::Options {
         scale,
@@ -285,13 +342,7 @@ fn cmd_preview(a: &Args) -> Result<()> {
     }
     let out = match a.flag(&["-o", "--out"]) {
         Some(o) => PathBuf::from(o),
-        None => {
-            let stem = Path::new(path)
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy();
-            PathBuf::from("preview").join(format!("{stem}.png"))
-        }
+        None => PathBuf::from("preview").join(format!("{stem}.png")),
     };
     write(&out, &export::encode_png(&img)?)?;
     println!("{} ({}x{})", out.display(), img.width, img.height);
@@ -436,6 +487,31 @@ fn cmd_build(a: &Args) -> Result<()> {
     };
     let image_path = place(&output.image);
     let tag = |e: Error| Error::new(format!("{path}:{e}"));
+
+    if doc.tiles.is_some() {
+        let img = world::build_tileset(&doc).map_err(tag)?;
+        write(&image_path, &export::encode_png(&img)?)?;
+        println!("{} ({}x{})", image_path.display(), img.width, img.height);
+        let source = Path::new(path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        if let Some(maps) = &output.maps {
+            let map_dir = match a.flag(&["--out"]) {
+                Some(out) => PathBuf::from(out),
+                None => dir.join(maps),
+            };
+            let tileset_ref = export::relative(&image_path, &map_dir);
+            for map in &doc.maps {
+                let file = map_dir.join(format!("{}.map.ron", map.name));
+                let ron = world::map_ron(&doc, map, &tileset_ref, &source).map_err(tag)?;
+                write(&file, ron.as_bytes())?;
+                let (w, h) = map.size();
+                println!("{} ({w}x{h}칸)", file.display());
+            }
+        }
+        return Ok(());
+    }
 
     if let Some(atlas) = &doc.atlas {
         let (img, placed) = export::build_atlas(&doc, atlas).map_err(tag)?;
