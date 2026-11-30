@@ -99,6 +99,15 @@ impl<'a> Resolver<'a> {
             },
             Op::Outline { c } => bm.outline(*c),
             Op::Selout { c, pairs } => bm.selout(*c, pairs),
+            Op::Rim { c, dx, dy, pairs } => bm.rim(*c, *dx, *dy, pairs),
+            Op::Model(m) => {
+                let ramps = m
+                    .prims
+                    .iter()
+                    .map(|p| self.ramp(&p.ramp).map_err(|e| Error::at(p.line, e.msg)))
+                    .collect::<Result<Vec<_>>>()?;
+                crate::model::render(bm, m, &ramps);
+            }
             Op::Mirror => bm.mirror(),
             Op::Ellipse { x, y, w, h, c } => bm.ellipse(*x, *y, *w, *h, *c),
             Op::Poly { c, points } => bm.poly(points, *c),

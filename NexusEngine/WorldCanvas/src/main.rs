@@ -11,6 +11,7 @@ use worldcanvas::import::{self, ClipSpec};
 use worldcanvas::lint;
 use worldcanvas::parse::{parse, parse_file};
 use worldcanvas::preview;
+use worldcanvas::profile;
 use worldcanvas::resolve::Resolver;
 use worldcanvas::world;
 
@@ -33,6 +34,9 @@ worldcanvas — 텍스트 원본(.canvas)으로 픽셀 스프라이트 시트를
                                                 월드 원본이면 타일셋 PNG + 맵마다 <이름>.map.ron
   analyze <그림.png> [--crop x,y,w,h] [--colors N]
                                                 참고 그림의 색 수·재질별 램프·단계 폭·색상 회전, 팔레트 초안
+  profile <원본.canvas[:프레임] | 그림.png[@x,y,w,h]>… [--downscale N] [--colors N]
+                                                화풍 지표를 나란히 — 명도 폭·하이라이트·채도·검은 외곽선·평평한 면·명도 경계·색상 회전
+                                                참고 PNG 는 줄이고(--downscale)·색을 묶어(--colors) 잰다
   import  <시트.png> --cell WxH -o <원본.canvas> [--directions N] [--clip 상태:프레임:ms:loop|once]...
                                                 기존 PNG 를 원본 형식으로 가져오기
 ";
@@ -130,6 +134,7 @@ fn run(raw: &[String]) -> Result<()> {
         "build" => cmd_build(&args),
         "import" => cmd_import(&args),
         "analyze" => cmd_analyze(&args),
+        "profile" => cmd_profile(&args),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
             Ok(())
@@ -590,6 +595,74 @@ fn cmd_analyze(a: &Args) -> Result<()> {
     let result = analyze::analyze(&img, &analyze::Options { crop, colors });
     print!("{}", analyze::format(&result));
     Ok(())
+}
+
+fn cmd_profile(a: &Args) -> Result<()> {
+    if a.positional.is_empty() {
+        return Err(Error::new(format!("원본이나 PNG 가 필요함\n\n{USAGE}")));
+    }
+    let number = |flag: &str| -> Result<u32> {
+        a.flag(&[flag]).map_or(Ok(0), |v| {
+            v.parse()
+                .map_err(|_| Error::new(format!("{flag} 는 정수: {v}")))
+        })
+    };
+    let downscale = number("--downscale")?;
+    let colors = number("--colors")? as usize;
+    let mut rows = Vec::new();
+    for input in &a.positional {
+        if let Some(i) = input.find(".canvas") {
+            let (path, rest) = input.split_at(i + ".canvas".len());
+            let doc = load(path)?;
+            let frame = match rest.strip_prefix(':') {
+                Some(f) => f.to_string(),
+                None => default_frame(&doc)
+                    .ok_or_else(|| Error::new(format!("{path}: 프레임이 없음")))?,
+            };
+            let bm = Resolver::new(&doc).get(&frame)?;
+            let img = export::bitmap_rgba(&bm, &doc.palette);
+            rows.push((format!("{path}:{frame}"), profile::measure(&img)));
+        } else {
+            let (path, crop) = match input.rsplit_once('@') {
+                Some((p, c)) => {
+                    let v: Vec<u32> = c.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                    match v.as_slice() {
+                        [x, y, w, h] => (p, Some((*x, *y, *w, *h))),
+                        _ => return Err(Error::new(format!("@ 뒤는 x,y,w,h: {input}"))),
+                    }
+                }
+                None => (input.as_str(), None),
+            };
+            let bytes = std::fs::read(path).map_err(|e| Error::new(format!("{path}: {e}")))?;
+            let img = export::decode_png(&bytes).map_err(|e| Error::new(format!("{path}: {e}")))?;
+            let img = profile::prepare(
+                &img,
+                profile::Prep {
+                    crop,
+                    downscale,
+                    colors,
+                },
+            );
+            rows.push((input.clone(), profile::measure(&img)));
+        }
+    }
+    print!("{}", profile::format(&rows));
+    Ok(())
+}
+
+/// 대표 프레임 — Idle 의 남쪽(정면) 첫 칸, 없으면 첫 프레임.
+fn default_frame(doc: &Document) -> Option<String> {
+    let from_sheet = doc.sheet.as_ref().and_then(|s| {
+        let clip = s.clips.iter().find(|c| c.state == "Idle")?;
+        let row = clip.rows.get(3).or_else(|| clip.rows.first())?;
+        row.first().cloned()
+    });
+    from_sheet.or_else(|| {
+        doc.images
+            .iter()
+            .find(|i| i.kind == ImageKind::Frame)
+            .map(|i| i.name.clone())
+    })
 }
 
 fn cmd_import(a: &Args) -> Result<()> {

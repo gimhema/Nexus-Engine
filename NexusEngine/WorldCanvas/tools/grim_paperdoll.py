@@ -12,7 +12,7 @@
 
 같은 칸·같은 프레임이어야 겹치므로(WorldEditor `sprites.rs` 「파츠」) 모든 파츠가 **같은 기준점**을 쓴다:
 손(정면 왼 39~46·오른 67~74, 87~93), 다리(정면 44·58 폭 10, 76~98), 발(98~105), 어깨선 60, 목(깃) 50~62.
-화풍·도형 도우미는 tools/grim_sd.py 와 같다 (각진 다각형, 면 셰이딩, 1px 외곽선).
+화풍·도형 도우미는 tools/grim_sd.py 와 같다 (각진 다각형, 면 셰이딩, 빛받이 테두리, 재질별 색 외곽선).
 
 앞뒤(`layer`, 동·북·서·남): 몸 0 < 하의 2 < 신발 3 < 상의 4 < 장갑 5 < 머리 6 < 무기 7 (뒷모습은 -1, 몸 뒤) ·
 망토는 앞·옆 -1 / 뒷모습 8.
@@ -524,7 +524,7 @@ def part_canvas(key, draw, layer):
                 b = f["bob"] - G.UP
                 shift = [f"    shift {f['dx']} 0"] if view == "e" and f.get("dx") else []
                 lines += [f"frame {clip}_{view}_{i}", *draw(view, b, f, i), *shift,
-                          "    speckle B C 4 7", "    speckle A B 3 11", "    outline o", "end", ""]
+                          "    outline o", f"    rim o -1 -1 {G.RIM}", f"    selout o {G.SELOUT}", "end", ""]
     # 사망 — 대기 첫 프레임을 발 축으로 돌린다 (파츠마다 같은 피벗이라 겹친 그대로 쓰러진다)
     for view in "sne":
         # 미는 양은 돌리기 안에서 — 돌린 뒤 shift 하면 칸 밖으로 나간 머리가 이미 잘려 있다

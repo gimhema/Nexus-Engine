@@ -138,7 +138,7 @@ pub fn analyze(img: &Rgba8, opt: &Options) -> Analysis {
 }
 
 /// 가중 k-평균. 시작점은 가장 많이 쓰인 색에서 출발해 매번 가장 먼 색을 고른다 (결정적).
-fn kmeans(points: &[(Oklab, u32, Rgba)], k: usize) -> Vec<(Oklab, u32)> {
+pub(crate) fn kmeans(points: &[(Oklab, u32, Rgba)], k: usize) -> Vec<(Oklab, u32)> {
     if points.is_empty() {
         return Vec::new();
     }
@@ -190,7 +190,7 @@ fn kmeans(points: &[(Oklab, u32, Rgba)], k: usize) -> Vec<(Oklab, u32)> {
         .collect()
 }
 
-fn nearest(centers: &[Oklab], p: Oklab) -> usize {
+pub(crate) fn nearest(centers: &[Oklab], p: Oklab) -> usize {
     centers
         .iter()
         .enumerate()

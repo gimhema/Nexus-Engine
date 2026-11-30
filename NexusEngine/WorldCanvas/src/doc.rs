@@ -160,6 +160,16 @@ pub enum Op {
         c: u8,
         pairs: Vec<(u8, u8)>,
     },
+    /// 빛받이 테두리. 안쪽 색 `from` 픽셀의 가로 `dx` 쪽이나 세로 `dy` 쪽 이웃이 외곽선 `c`(또는 투명)이면 `to` 로.
+    /// `rim o -1 -1 …` = 왼쪽 위 빛을 받는 가장자리 1px 을 한 단계 밝게. `outline` 뒤·`selout` 앞에 쓴다.
+    Rim {
+        c: u8,
+        dx: i32,
+        dy: i32,
+        pairs: Vec<(u8, u8)>,
+    },
+    /// 3D 모형을 원하는 방향·고도에서 찍어 램프 색으로 칠한다 — [`crate::model`].
+    Model(crate::model::Model),
     /// 왼쪽 절반을 오른쪽에 좌우 대칭으로 복사한다. 가로가 홀수면 가운데 열은 그대로.
     Mirror,
     /// `(x, y, 가로, 세로)` 사각형에 내접하는 채운 타원.
@@ -251,9 +261,11 @@ impl Op {
             | Self::Poly { c, .. }
             | Self::Outline { c } => vec![*c],
             Self::Swap { from, to, .. } => vec![*from, *to],
-            Self::Selout { c, pairs } | Self::Aa { c, pairs } => std::iter::once(*c)
-                .chain(pairs.iter().flat_map(|(from, to)| [*from, *to]))
-                .collect(),
+            Self::Selout { c, pairs } | Self::Aa { c, pairs } | Self::Rim { c, pairs, .. } => {
+                std::iter::once(*c)
+                    .chain(pairs.iter().flat_map(|(from, to)| [*from, *to]))
+                    .collect()
+            }
             Self::Dither { a, b, .. } | Self::Speckle { a, b, .. } => vec![*a, *b],
             Self::Mask { keys, ops } => keys
                 .iter()
@@ -269,6 +281,7 @@ impl Op {
             | Self::StampRot { .. }
             | Self::Shade { .. }
             | Self::Light { .. }
+            | Self::Model(_)
             | Self::Pattern { .. } => Vec::new(),
         }
     }
@@ -312,6 +325,14 @@ impl fmt::Display for Op {
                 }
                 Ok(())
             }
+            Self::Rim { c, dx, dy, pairs } => {
+                write!(f, "rim {} {dx} {dy}", ch(c))?;
+                for (from, to) in pairs {
+                    write!(f, " {}{}", ch(from), ch(to))?;
+                }
+                Ok(())
+            }
+            Self::Model(m) => write!(f, "{m}"),
             Self::Mirror => write!(f, "mirror"),
             Self::Ellipse { x, y, w, h, c } => write!(f, "ellipse {x} {y} {w} {h} {}", ch(c)),
             Self::Poly { c, points } => {

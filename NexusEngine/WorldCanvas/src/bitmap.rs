@@ -571,6 +571,24 @@ impl Bitmap {
             }
         }
     }
+
+    /// 빛받이 테두리 — [`crate::doc::Op::Rim`]. 가로 `dx` 쪽이나 세로 `dy` 쪽 이웃이 외곽선 `c`·투명·그림 밖이면
+    /// 안쪽 색을 `pairs` 의 결과색으로. 한 번만 바꾼다 (바꾼 픽셀을 다시 보지 않는다).
+    pub fn rim(&mut self, c: u8, dx: i32, dy: i32, pairs: &[(u8, u8)]) {
+        let src = self.clone();
+        let edge = |x: i32, y: i32| src.get(x, y).is_none_or(|n| n == c || n == TRANSPARENT);
+        for y in 0..self.h as i32 {
+            for x in 0..self.w as i32 {
+                let Some(p) = src.get(x, y) else { continue };
+                let Some(&(_, to)) = pairs.iter().find(|(from, _)| *from == p) else {
+                    continue;
+                };
+                if (dx != 0 && edge(x + dx, y)) || (dy != 0 && edge(x, y + dy)) {
+                    self.set(x, y, to);
+                }
+            }
+        }
+    }
 }
 
 /// 마스크 안에서 바깥까지 가장 먼 거리 (4방향 걸음) — 덩어리 두께.
@@ -633,6 +651,17 @@ mod tests {
 
     fn text(b: &Bitmap) -> Vec<String> {
         b.rows()
+    }
+
+    #[test]
+    fn rim_lights_only_the_edges_facing_the_light() {
+        let mut b = bm(&["oooo", "oBBo", "oBBo", "oooo"]);
+        b.rim(b'o', -1, -1, &[(b'B', b'A')]);
+        assert_eq!(text(&b), ["oooo", "oAAo", "oABo", "oooo"]);
+        // 그림 밖·투명도 가장자리로 본다
+        let mut b = bm(&["BB", ".B"]);
+        b.rim(b'o', 1, 0, &[(b'B', b'A')]);
+        assert_eq!(text(&b), ["BA", ".A"]);
     }
 
     #[test]

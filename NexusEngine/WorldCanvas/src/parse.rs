@@ -523,6 +523,76 @@ fn per_frame(text: &str, i: usize, count: usize) -> std::result::Result<String, 
     Ok(out)
 }
 
+/// `model <yaw> <pitch> <ox> <oy> [scale S] [smooth K] [contour D]` … `end` — [`crate::model`].
+fn parse_model(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::model::Model> {
+    use crate::model::{Kind, Model, Prim, tenths};
+    let usage =
+        "형식: model <방향°> <고도°> <원점x> <원점y> [scale 배율] [smooth 폭] [contour 깊이]";
+    if w.len() < 5 || !(w.len() - 5).is_multiple_of(2) {
+        return Err(l.err(usage));
+    }
+    let num = |s: &str| tenths(s).ok_or_else(|| l.err(format!("수가 아님: {s}")));
+    let mut m = Model {
+        yaw: int(&l, w[1])?,
+        pitch: int(&l, w[2])?,
+        ox: int(&l, w[3])?,
+        oy: int(&l, w[4])?,
+        scale: 10,
+        smooth: 0,
+        contour: 0,
+        prims: Vec::new(),
+    };
+    if !(0..=90).contains(&m.pitch) {
+        return Err(l.err("고도는 0~90"));
+    }
+    for kv in w[5..].chunks(2) {
+        let v = num(kv[1])?;
+        match kv[0] {
+            "scale" if v > 0 => m.scale = v,
+            "smooth" if v >= 0 => m.smooth = v,
+            "contour" if v >= 0 => m.contour = v,
+            _ => return Err(l.err(format!("{usage} — 받은 값: {} {}", kv[0], kv[1]))),
+        }
+    }
+    while let Some(inner) = p.block_line(l, "model")? {
+        let iw = inner.words();
+        let kind = Kind::from_name(iw[0]).ok_or_else(|| {
+            inner.err(format!(
+                "모형 도형은 {} 중 하나: {}",
+                Kind::NAMES.join("·"),
+                iw[0]
+            ))
+        })?;
+        let (lo, hi) = kind.arity();
+        let n = iw.len().saturating_sub(2);
+        if iw.len() < 2 || n < lo || n > hi {
+            return Err(inner.err(format!(
+                "형식: {} <램프> 수 {lo}{}개",
+                kind.name(),
+                if hi > lo {
+                    format!("~{hi}")
+                } else {
+                    String::new()
+                }
+            )));
+        }
+        let args = iw[2..]
+            .iter()
+            .map(|s| tenths(s).ok_or_else(|| inner.err(format!("수가 아님: {s}"))))
+            .collect::<Result<Vec<_>>>()?;
+        m.prims.push(Prim {
+            kind,
+            ramp: iw[1].to_owned(),
+            args,
+            line: inner.no,
+        });
+    }
+    if m.prims.is_empty() {
+        return Err(l.err("모형에 도형이 없음"));
+    }
+    Ok(m)
+}
+
 fn parse_op(p: &mut Parser<'_>, l: Line<'_>) -> Result<Op> {
     let w = l.words();
     let op = match w[0] {
@@ -652,6 +722,30 @@ fn parse_op(p: &mut Parser<'_>, l: Line<'_>) -> Result<Op> {
                 pairs,
             }
         }
+        "rim" => {
+            if w.len() < 5 {
+                return Err(l.err(String::from(
+                    "형식: rim <외곽색> <dx> <dy> <안쪽색><결과색> ... (예: rim o -1 -1 BA AR)",
+                )));
+            }
+            let (dx, dy) = (int(&l, w[2])?, int(&l, w[3])?);
+            if !(-1..=1).contains(&dx) || !(-1..=1).contains(&dy) || (dx, dy) == (0, 0) {
+                return Err(l.err("rim 방향은 -1·0·1 이고 둘 다 0 일 수 없음"));
+            }
+            let mut pairs = Vec::with_capacity(w.len() - 4);
+            for pair in &w[4..] {
+                match pair.as_bytes() {
+                    [from, to] => pairs.push((*from, *to)),
+                    _ => return Err(l.err(format!("안쪽색·결과색 두 글자여야 함: {pair}"))),
+                }
+            }
+            Op::Rim {
+                c: color(&l, w[1])?,
+                dx,
+                dy,
+                pairs,
+            }
+        }
         "mirror" => {
             arity(&l, &w, 1, "mirror")?;
             Op::Mirror
@@ -680,6 +774,7 @@ fn parse_op(p: &mut Parser<'_>, l: Line<'_>) -> Result<Op> {
                 points,
             }
         }
+        "model" => Op::Model(parse_model(p, l, &w)?),
         "mask" => {
             if w.len() != 2 {
                 return Err(l.err("형식: mask <색들> … end"));
