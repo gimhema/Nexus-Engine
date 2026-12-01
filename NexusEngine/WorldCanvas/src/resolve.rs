@@ -104,7 +104,12 @@ impl<'a> Resolver<'a> {
                 let ramps = m
                     .prims
                     .iter()
-                    .map(|p| self.ramp(&p.ramp).map_err(|e| Error::at(p.line, e.msg)))
+                    .map(|p| {
+                        if p.ramp == crate::model::OCCLUDER {
+                            return Ok(Vec::new());
+                        }
+                        self.ramp(&p.ramp).map_err(|e| Error::at(p.line, e.msg))
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 crate::model::render(bm, m, &ramps);
             }

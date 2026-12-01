@@ -567,7 +567,8 @@ def catalog():
         if cat == "head":
             out.append(f"        (key: {ron_str(key)}, name: {ron_str(name)}, category: \"head\", "
                        f"palette: \"cloth\", tinted: false, slot: None),")
-    return "\n".join(out + ["    ],", ")", ""])
+    # 아이소 레벨에서는 같은 파츠 키의 8방향판(tools/grim_iso_paperdoll.py)을 읽는다
+    return "\n".join(out + ["    ],", '    views: {"Iso": "grim_iso"},', ")", ""])
 
 
 def register():

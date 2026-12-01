@@ -11,12 +11,17 @@
 //! - 명암: 화면 왼쪽 위·앞에서 오는 빛, half-Lambert 를 램프 단계 수로 나눈다. 5단계 램프면 정면이 두 번째 색.
 //! - 윤곽(`contour`): 이웃 픽셀이 이만큼 더 가까우면(겹친 팔·다리 뒤) 그 픽셀을 램프의 가장 어두운 색으로.
 //! - 정리: 같은 재질 안의 외톨이 명암 점(단계 경계의 잡티)은 이웃 다수 단계로 바꾼다.
+//! - 가림막: 램프 이름이 `-` 인 도형은 그리지 않고 앞을 가리기만 한다 — 종이 인형 파츠를 찍을 때 몸을
+//!   가림막으로 넣으면 몸 뒤로 간 칼·망토가 방향마다 저절로 가려진다.
 //!
 //! 수는 문서에 소수 한 자리까지 적고 `i32`(×10)로 들고 있다 — 문서 모델이 결정적이고 `Eq` 를 지킨다.
 
 use std::fmt;
 
 use crate::bitmap::Bitmap;
+
+/// 그리지 않고 가리기만 하는 도형의 램프 이름.
+pub const OCCLUDER: &str = "-";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -673,6 +678,25 @@ mod tests {
         };
         let (upright, leaning) = (plate(0.0).unwrap(), plate(20.0).unwrap());
         assert!(leaning < upright, "윗부분 왼쪽 끝 {leaning} < {upright}");
+    }
+
+    #[test]
+    fn an_occluder_hides_what_is_behind_it_but_is_not_drawn() {
+        // 앞(카메라 쪽)의 큰 가림막 구 뒤에 작은 구 — 가려진 가운데는 비고, 밖으로 나온 곳만 그린다.
+        let mut b = Bitmap::new(24, 24);
+        let mut m = model(
+            0,
+            0,
+            vec![
+                prim(Kind::Sphere, &[0.0, -6.0, 0.0, 5.0]),
+                prim(Kind::Sphere, &[0.0, 6.0, 0.0, 9.0]),
+            ],
+        );
+        m.ox = 12;
+        m.oy = 12;
+        render(&mut b, &m, &[Vec::new(), b"abcde".to_vec()]);
+        assert_eq!(b.get(12, 11), Some(b'.'), "가림막 자리는 비어 있다");
+        assert_ne!(b.get(12, 4), Some(b'.'), "가림막 밖으로 나온 뒤쪽 구는 그린다");
     }
 
     #[test]
