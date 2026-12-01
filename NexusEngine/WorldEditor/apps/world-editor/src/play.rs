@@ -1841,7 +1841,7 @@ impl PlaySession {
         }
         let actor = self.actor_of(unit);
         (
-            sprites.sheet(actor),
+            sprites.sheet_in(actor, self.view),
             sprites.parts(actor, worn, effect),
             None,
         )
@@ -2405,7 +2405,7 @@ impl PlaySession {
             *west = side_facing_west(u.heading() - self.view.yaw(), *west);
             next_anim(
                 self.animators.entry(unit).or_default(),
-                sprites.map(|s| s.sheet(actor).anim()),
+                sprites.map(|s| s.sheet_in(actor, self.view).anim()),
                 UnitPose {
                     alive: u.is_alive(),
                     moving: u.is_moving(),

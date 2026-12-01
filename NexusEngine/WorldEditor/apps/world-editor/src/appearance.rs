@@ -10,7 +10,9 @@
 //!
 //! [`Appearance`] 는 **템플릿 키 + 피부색 + (파츠 키, 색) 목록**이다. 색은 색 묶음의 번호가 아니라
 //! 값으로 저장한다 — 생성기가 색 묶음을 고쳐도 저장한 캐릭터의 색이 바뀌지 않게.
-//! 그리는 쪽은 [`Appearance::resolve`] 로 몸 시트 경로와 파츠([`PartRef`])를 얻는다. 장비 외형과 합치는
+//! 그리는 쪽은 [`Appearance::resolve`] 로 몸 시트 경로와 파츠([`PartRef`])를 얻는다.
+//! 템플릿은 레벨 시점마다 다른 시트 폴더를 둘 수 있다(`views: {"Iso": "grim_iso"}`) — 같은 파츠 키로 찍은
+//! 8방향판 같은 것. 외형(키·색)은 그대로이고 그 시점의 레벨에서만 그 폴더의 시트를 읽는다. 장비 외형과 합치는
 //! 규칙은 템플릿 기본 파츠와 같다(`sprites::compose`) — 상의·신발·모자는 그 자리에 외형 장비를 입으면 빠진다.
 //!
 //! # 종족 특징
@@ -28,6 +30,7 @@ use nexus_assets::{AnimState, SpriteAnimator};
 use nexus_sim::EquipSlot;
 use serde::{Deserialize, Serialize};
 
+use crate::level::ViewMode;
 use crate::sprites::PartRef;
 
 /// 종이 인형 애셋 폴더 (작업 디렉터리 기준).
@@ -81,6 +84,9 @@ struct TemplateFile {
     reference: String,
     body: String,
     parts: Vec<PartEntryFile>,
+    /// 레벨 시점(`Iso` 등) → 같은 파츠 키의 시트가 있는 폴더 (공용 카탈로그 폴더 기준).
+    #[serde(default)]
+    views: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,11 +146,21 @@ pub(crate) struct TemplateEntry {
     dir: String,
     body: String,
     pub(crate) parts: Vec<PartEntry>,
+    /// 시점 → 시트 폴더 (작업 디렉터리 기준).
+    views: BTreeMap<String, String>,
 }
 
 impl TemplateEntry {
     fn sheet(&self, file: &str) -> String {
         format!("{}/{file}", self.dir)
+    }
+
+    /// 그 시점의 레벨에서 읽을 시트 — 시점 폴더가 있으면 그쪽.
+    fn sheet_in(&self, view: ViewMode, file: &str) -> String {
+        match self.views.get(&format!("{view:?}")) {
+            Some(dir) => format!("{dir}/{file}"),
+            None => self.sheet(file),
+        }
     }
 
     fn of(&self, category: &str) -> impl Iterator<Item = &PartEntry> {
@@ -203,6 +219,11 @@ impl Catalog {
                 reference: t.reference,
                 dir: format!("{CATALOG_DIR}/{folder}"),
                 body: t.body,
+                views: t
+                    .views
+                    .into_iter()
+                    .map(|(view, folder)| (view, format!("{CATALOG_DIR}/{folder}")))
+                    .collect(),
                 parts: t
                     .parts
                     .into_iter()
@@ -303,7 +324,7 @@ fn rgb(c: [f32; 4]) -> (f32, f32, f32) {
 impl Appearance {
     /// 카탈로그로 시트 경로를 푼다. 템플릿이 없으면 `None`(기본 액터 그림으로 그린다),
     /// 카탈로그에 없는 파츠는 건너뛴다 — 생성기에서 파츠를 지워도 이어 하기가 막히지 않게.
-    pub(crate) fn resolve(&self, catalog: &Catalog) -> Option<ResolvedLook> {
+    pub(crate) fn resolve(&self, catalog: &Catalog, view: ViewMode) -> Option<ResolvedLook> {
         let t = catalog.template(&self.template)?;
         let parts = self
             .parts
@@ -311,7 +332,7 @@ impl Appearance {
             .filter_map(|(key, colour)| {
                 let p = t.part(key)?;
                 Some(PartRef {
-                    sheet: t.sheet(&format!("{key}.sheet.ron")),
+                    sheet: t.sheet_in(view, &format!("{key}.sheet.ron")),
                     // 컬러 그림에 색을 곱하면 물든다 — 색 그대로인 파츠는 곱하지 않는다.
                     tint: if p.tinted {
                         rgba(*colour)
@@ -323,7 +344,7 @@ impl Appearance {
             })
             .collect();
         Some(ResolvedLook {
-            body: t.sheet(&t.body),
+            body: t.sheet_in(view, &t.body),
             skin: rgba(self.skin),
             parts,
         })
@@ -348,6 +369,8 @@ pub(crate) struct Creator {
     pub(crate) animator: SpriteAnimator,
     /// 무작위 고르기 상태 (SplitMix64).
     seed: u64,
+    /// 게임이 시작할 레벨의 시점 — 미리보기를 그 시점의 시트로 그린다.
+    pub(crate) view: ViewMode,
 }
 
 /// 처음 고른 차림 — 무엇이든 보이도록 흔한 것으로.
@@ -411,6 +434,7 @@ impl Creator {
             colour,
             animator,
             seed,
+            view: ViewMode::default(),
         }
     }
 
@@ -588,7 +612,7 @@ impl Creator {
     }
 
     pub(crate) fn resolved(&self) -> Option<ResolvedLook> {
-        self.appearance().resolve(&self.catalog)
+        self.appearance().resolve(&self.catalog, self.view)
     }
 
     /// 화면 문구 `{look_*}` 의 값 — `(이름, 글)`.
@@ -709,6 +733,7 @@ mod tests {
                     reference: String::new(),
                     dir: String::new(),
                     body: String::new(),
+                    views: BTreeMap::new(),
                     parts: cats
                         .iter()
                         .map(|c| PartEntry {
@@ -746,6 +771,26 @@ mod tests {
         let mut cat = tiny_catalog(&both[..1]);
         assert!(!cat.keep_concept(CharacterConcept::ObjectHead));
         assert_eq!(cat.templates.len(), 1);
+    }
+
+    #[test]
+    fn a_view_folder_replaces_the_sheets_only_in_that_view() {
+        let mut cat = tiny_catalog(&[("grim", &["head"][..])]);
+        let t = &mut cat.templates[0];
+        t.dir = "pd/grim".into();
+        t.body = "body.sheet.ron".into();
+        t.views.insert("Iso".into(), "pd/grim_iso".into());
+        let look = Appearance {
+            template: "grim".into(),
+            skin: (1.0, 1.0, 1.0),
+            parts: vec![("head_1".into(), (1.0, 1.0, 1.0))],
+        };
+        let side = look.resolve(&cat, ViewMode::Side).unwrap();
+        assert_eq!(side.body, "pd/grim/body.sheet.ron");
+        assert_eq!(side.parts[0].sheet, "pd/grim/head_1.sheet.ron");
+        let iso = look.resolve(&cat, ViewMode::Iso).unwrap();
+        assert_eq!(iso.body, "pd/grim_iso/body.sheet.ron");
+        assert_eq!(iso.parts[0].sheet, "pd/grim_iso/head_1.sheet.ron");
     }
 
     #[test]
@@ -805,7 +850,7 @@ mod tests {
         let text = ron::to_string(&look).unwrap();
         let back: Appearance = ron::from_str(&text).unwrap();
         assert_eq!(back, look);
-        let resolved = back.resolve(&cat).unwrap();
+        let resolved = back.resolve(&cat, ViewMode::Quarter).unwrap();
         assert!(resolved.body.ends_with("sd_beast/body.sheet.ron"));
         assert_eq!(resolved.parts.len(), look.parts.len());
         assert!(

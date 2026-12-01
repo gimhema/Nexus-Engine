@@ -650,6 +650,8 @@ pub(crate) struct PartRef {
 pub(crate) struct SpriteSources {
     /// 액터 타입별 몸 시트.
     pub(crate) sheets: Vec<(ActorId, String)>,
+    /// 레벨 시점마다 다른 몸 시트 — `(액터, 시점 이름, 경로)`.
+    pub(crate) view_sheets: Vec<(ActorId, String, String)>,
     /// 액터 타입(템플릿)별 기본 파츠.
     pub(crate) actor_parts: Vec<(ActorId, Vec<PartRef>)>,
     /// 외형을 바꾸는 장비의 파츠. 여기에 없는 장비는 외형에 영향이 없다.
@@ -736,6 +738,8 @@ pub(crate) struct SpriteLibrary {
     fallback: Sheet,
     /// 액터 타입별 시트. 여러 타입이 같은 그림을 써도 한 번만 올린다.
     by_actor: BTreeMap<ActorId, Sheet>,
+    /// (액터, 시점 이름) → 그 시점의 몸 시트. 없으면 [`by_actor`](Self::by_actor).
+    by_actor_view: BTreeMap<(ActorId, String), Sheet>,
     /// 액터 타입(템플릿)별 기본 파츠 — 몸 시트와 격자가 맞는 것만 남는다.
     parts_by_actor: BTreeMap<ActorId, Vec<(LoadedPart, Option<EquipSlot>)>>,
     /// 외형을 바꾸는 장비의 파츠. 입은 유닛의 몸과 맞는지는 그릴 때 본다([`Sheet::fits`]).
@@ -760,6 +764,7 @@ impl SpriteLibrary {
     pub(crate) fn textures(&self) -> Vec<TextureId> {
         let mut all: Vec<TextureId> = std::iter::once(&self.fallback)
             .chain(self.by_actor.values())
+            .chain(self.by_actor_view.values())
             .chain(self.parts_by_actor.values().flatten().map(|((s, _), _)| s))
             .chain(self.parts_by_item.values().flatten().map(|(s, _)| s))
             .chain(self.by_path.values())
@@ -797,6 +802,19 @@ impl SpriteLibrary {
                     by_actor.insert(*actor, sheet);
                 }
                 Err(e) => warnings.push(format!("액터 {} 시트를 쓸 수 없음 — {e}", actor.raw())),
+            }
+        }
+
+        let mut by_actor_view = BTreeMap::new();
+        for (actor, view, path) in &sources.view_sheets {
+            match load_once(renderer, path, &mut uploaded) {
+                Ok(sheet) => {
+                    by_actor_view.insert((*actor, view.clone()), sheet);
+                }
+                Err(e) => warnings.push(format!(
+                    "액터 {} 시점 {view} 시트를 쓸 수 없음 — {e}",
+                    actor.raw()
+                )),
             }
         }
 
@@ -853,6 +871,7 @@ impl SpriteLibrary {
         Ok(Self {
             fallback,
             by_actor,
+            by_actor_view,
             parts_by_actor,
             parts_by_item,
             by_path: BTreeMap::new(),
@@ -1031,6 +1050,13 @@ impl SpriteLibrary {
     /// 이 액터 타입이 쓸 시트. 없으면 내장 플레이스홀더.
     pub(crate) fn sheet(&self, actor: ActorId) -> &Sheet {
         self.by_actor.get(&actor).unwrap_or(&self.fallback)
+    }
+
+    /// 그 시점의 레벨에서 쓸 시트 — 시점 시트가 있으면 그것, 없으면 [`sheet`](Self::sheet).
+    pub(crate) fn sheet_in(&self, actor: ActorId, view: crate::level::ViewMode) -> &Sheet {
+        self.by_actor_view
+            .get(&(actor, format!("{view:?}")))
+            .unwrap_or_else(|| self.sheet(actor))
     }
 
     /// 에디터 마커용 공용 재생기를 진행한다. **고정 timestep 에서만** 호출한다 —

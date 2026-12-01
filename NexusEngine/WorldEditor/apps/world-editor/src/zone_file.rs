@@ -965,6 +965,10 @@ mod tests {
         ("village", include_str!("../../../zones/village.zone.ron")),
         ("house", include_str!("../../../zones/house.zone.ron")),
         ("dungeon", include_str!("../../../zones/dungeon.zone.ron")),
+        (
+            "iso_village",
+            include_str!("../../../zones/iso_village.zone.ron"),
+        ),
     ];
 
     /// 손으로 쓴 존 파일을 에디터 저장 모양으로 다시 쓴다 (R6-2 의 던전 존이 손으로 쓴 것이다).

@@ -849,13 +849,13 @@ impl Editor {
         // 외형은 새 게임이면 만든 것, 이어 하기면 저장한 것. 그릴 시트는 카탈로그로 푼다 —
         // 카탈로그가 없으면 외형은 저장해 두되 액터의 기본 그림으로 그린다.
         let appearance = new_look.or_else(|| save.as_ref().and_then(|s| s.appearance.clone()));
+        let view = self.levels.view_of(&here);
         let look = appearance.map(|a| {
             let resolved = appearance::Catalog::load(std::path::Path::new("."))
                 .ok()
-                .and_then(|c| a.resolve(&c));
+                .and_then(|c| a.resolve(&c, view));
             (a, resolved)
         });
-        let view = self.levels.view_of(&here);
         let day_night = self.levels.day_night_of(&here);
         let biome = self.levels.biome_of(&here);
         let mode = self.levels.mode_of(&here);
@@ -1381,11 +1381,14 @@ impl Editor {
                         let seed = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(1, |d| d.as_nanos() as u64);
-                        self.making = Some((
-                            appearance::Creator::new(catalog, seed),
-                            ClassId(class),
-                            level,
-                        ));
+                        let mut creator = appearance::Creator::new(catalog, seed);
+                        // 미리보기는 게임이 시작할 레벨의 시점 시트로 (아이소면 8방향판).
+                        creator.view = self.levels.view_of(if level.trim().is_empty() {
+                            self.levels.startup()
+                        } else {
+                            &level
+                        });
+                        self.making = Some((creator, ClassId(class), level));
                         if self.screens.screen(CUSTOMIZE_SCREEN).is_none() {
                             self.notify(format!("'{CUSTOMIZE_SCREEN}' 화면이 없습니다"), true);
                         } else if let Some(shell) = self.shell.as_mut() {

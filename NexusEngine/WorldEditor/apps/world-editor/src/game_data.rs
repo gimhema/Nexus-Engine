@@ -1003,6 +1003,9 @@ struct ActorLookFile {
     /// 각 시트는 몸 시트와 격자가 같아야 한다 (`sprites` 모듈 doc 「파츠」).
     #[serde(default)]
     parts: Vec<PartLookFile>,
+    /// 레벨 시점마다 다른 몸 시트 — `{"Iso": "assets/…/iso_obj_….sheet.ron"}`. 없는 시점은 `sheet`.
+    #[serde(default)]
+    views: BTreeMap<String, String>,
 }
 
 /// 파츠 한 장 — 시트 정의 경로와 곱할 색(머리색·옷 색).
@@ -1072,6 +1075,8 @@ pub(crate) struct ActorLook {
     pub(crate) profile: String,
     /// 템플릿 기본 파츠.
     parts: Vec<PartRef>,
+    /// 레벨 시점(`Iso` 등) → 그 시점에서 쓸 몸 시트.
+    pub(crate) views: BTreeMap<String, String>,
 }
 
 impl ActorLook {
@@ -1859,6 +1864,7 @@ impl GameData {
                             tint: [r_, g, b, 1.0],
                             profile: l.profile,
                             parts: l.parts.iter().map(PartLookFile::to_ref).collect(),
+                            views: l.views,
                         },
                     )
                 })
@@ -2648,6 +2654,15 @@ impl GameData {
     pub(crate) fn sprite_sources(&self) -> SpriteSources {
         SpriteSources {
             sheets: self.sprite_sheets(),
+            view_sheets: self
+                .actor_looks
+                .iter()
+                .flat_map(|(id, look)| {
+                    look.views
+                        .iter()
+                        .map(move |(view, path)| (*id, view.clone(), path.clone()))
+                })
+                .collect(),
             actor_parts: self
                 .actor_looks
                 .iter()
@@ -2862,6 +2877,8 @@ pub(crate) struct ActorForm {
     pub(crate) tint: (f32, f32, f32),
     /// NPC 프로필 글 (R4-2) — 표시 반쪽.
     pub(crate) profile: String,
+    /// 시점별 몸 시트 — 편집기가 고치지 않아도 저장할 때 그대로 다시 쓴다.
+    pub(crate) views: BTreeMap<String, String>,
 }
 
 /// AI 종류 — 편집기 드롭다운용 (파일 형식 `AiFile` 과 같은 세 가지).
@@ -2932,6 +2949,7 @@ impl ActorForm {
             sheet: String::new(),
             tint: (1.0, 1.0, 1.0),
             profile: String::new(),
+            views: BTreeMap::new(),
         }
     }
 
@@ -3035,6 +3053,20 @@ impl ActorForm {
                 crate::ron_patch::quote(self.profile.trim())
             ));
         }
+        if !self.views.is_empty() {
+            let list: Vec<String> = self
+                .views
+                .iter()
+                .map(|(v, p)| {
+                    format!(
+                        "{}: {}",
+                        crate::ron_patch::quote(v),
+                        crate::ron_patch::quote(p)
+                    )
+                })
+                .collect();
+            s.push_str(&format!("    views: {{{}}},\n", list.join(", ")));
+        }
         s.push_str("),");
         s
     }
@@ -3083,6 +3115,7 @@ pub(crate) fn actor_forms(rules: &str, display: &str) -> Result<BTreeMap<u32, Ac
         form.sheet = look.sheet;
         form.tint = look.tint;
         form.profile = look.profile;
+        form.views = look.views;
     }
     Ok(out)
 }
@@ -4466,7 +4499,8 @@ mod tests {
             .iter()
             .find(|(id, _)| *id == ItemId(2205))
             .expect("판금 갑옷");
-        assert_eq!(plate.1.len(), 2, "판금 = 상의 + 망토 두 장");
+        // 상의 + 망토 — 4방향(grim)·8방향(grim_iso)판이 함께 있고 몸과 맞는 쪽이 그려진다.
+        assert_eq!(plate.1.len(), 4, "판금 = (상의 + 망토) × 두 시점");
     }
 
     /// 새 모양 스킬 (K1) — 조준·범위·효과 목록이 읽히고, 표 편집기를 지나도 그대로 남는다.

@@ -41,6 +41,10 @@ const EMBEDDED_LEVELS: &[(&str, &str)] = &[
     ("sample", include_str!("../../../levels/sample.level.ron")),
     ("house", include_str!("../../../levels/house.level.ron")),
     ("dungeon", include_str!("../../../levels/dungeon.level.ron")),
+    (
+        "iso_village",
+        include_str!("../../../levels/iso_village.level.ron"),
+    ),
 ];
 
 const FORMAT_VERSION: u32 = 1;
