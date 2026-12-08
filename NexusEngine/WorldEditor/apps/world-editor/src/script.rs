@@ -34,6 +34,7 @@
 //! place X Y [solid|platform|background]   그 칸에 가방의 블록을 놓는다 (E 와 같다)
 //! fuse 조합번호               스킬 조합 (플레이 패널의 "조합")
 //! weather 날씨번호            날씨를 바로 바꾼다 (0 = 없음) — 화면 확인용
+//! give 아이템번호 [개수]      플레이어 가방에 넣는다 — 블록 아이템(4001 흙 등)을 받아 놓아 보기
 //! time 시각                   월드 시각을 옮긴다 (0~24, 낮·밤이 흐르는 레벨에서) — 밤 화면 확인용
 //! hotbar 칸 스킬번호          단축키 배치 (R3, 칸 0 = 그 스킬 빼기) — 스킬 창의 칸 고르기와 같다
 //! trade tp 표 목적지 | trade craft 표 레시피   NPC 창의 텔레포트·제작 단추 (R4-2, 말을 건 뒤)
@@ -155,6 +156,11 @@ pub(crate) enum Step {
     Fuse(nexus_sim::FusionId),
     /// 날씨를 바로 바꾼다 — 화면 확인용 (`None` = 날씨 없음).
     Weather(Option<nexus_sim::WeatherId>),
+    /// 플레이어 가방에 아이템을 넣는다 — 확인용 설정 작업 (예: 블록 아이템을 받아 놓아 보기).
+    Give {
+        item: u32,
+        count: u32,
+    },
     /// 월드 시각을 옮긴다 (0~24) — 낮·밤 확인용.
     Time(f32),
     /// 단축키 배치 (R3) — `key` 1~9 칸에 `skill` 을 놓는다. `key` 가 0 이면 그 스킬을 뺀다.
@@ -359,6 +365,17 @@ fn parse_step(text: &str) -> Result<Step, String> {
                 .and_then(|w| w.parse().ok())
                 .map(|n| Step::Fuse(nexus_sim::FusionId(n)))
                 .ok_or_else(|| format!("'{text}': fuse 조합번호"));
+        }
+        "give" => {
+            let item = words.get(1).and_then(|w| w.parse().ok());
+            let count = match words.get(2) {
+                Some(w) => w.parse().ok(),
+                None => Some(1),
+            };
+            return match (item, count) {
+                (Some(item), Some(count)) if count > 0 => Ok(Step::Give { item, count }),
+                _ => Err(format!("'{text}': give 아이템번호 [개수]")),
+            };
         }
         "weather" => {
             return words

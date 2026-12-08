@@ -56,6 +56,55 @@ struct MapFile {
     height: u32,
     runs: Vec<RunFile>,
     art: Vec<ArtFile>,
+    /// 아이소 조각 — `terrain.ron` 지면 그림 번호 (존 파일 `art` 와 같은 모양). 횡스크롤 조각은 빈다.
+    #[serde(default)]
+    ground: Vec<IdRunFile>,
+    /// 아이소 조각 — `terrain.ron` 오브젝트 번호 (존 파일 `props` 와 같은 모양).
+    #[serde(default)]
+    props: Vec<IdRunFile>,
+    /// 칸에 세울 NPC·몬스터·포털 — 월드 생성이 조각을 놓을 때 세운다.
+    #[serde(default)]
+    markers: Vec<PieceMarker>,
+}
+
+/// 조각 마커 — 조각 안 칸 좌표 (y 0 = 맨 아래 행).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PieceMarker {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) kind: MarkerKind,
+    /// NPC·몬스터 액터 번호 (`rules.ron` actors).
+    #[serde(default)]
+    pub(crate) actor: u32,
+    /// 몬스터 무리 마리 수.
+    #[serde(default = "one")]
+    pub(crate) count: u32,
+    /// 포털 — 도착 레벨 (`levels/<이름>`)과 그 레벨의 월드 좌표 (m).
+    #[serde(default)]
+    pub(crate) level: String,
+    #[serde(default)]
+    pub(crate) to: (f32, f32),
+}
+
+fn one() -> u32 {
+    1
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) enum MarkerKind {
+    Npc,
+    Monster,
+    Portal,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdRunFile {
+    y: u32,
+    x: u32,
+    len: u32,
+    id: u16,
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,6 +138,11 @@ pub(crate) struct MapPiece {
     tiles: Vec<(TileCoord, Tile)>,
     /// 칸 그림 번호 — 조각 안 칸 좌표.
     art: Vec<(TileCoord, u16)>,
+    /// 지면·오브젝트 그림 층 (`terrain.ron` 번호) — 아이소 조각. 둘 다 비면 존 파일의 그림 층을 쓴다.
+    pub(crate) ground: crate::terrain::ArtLayer,
+    pub(crate) props: crate::terrain::ArtLayer,
+    /// 칸 마커 — 조각 안 칸 좌표.
+    pub(crate) markers: Vec<PieceMarker>,
     /// 타일셋 PNG 경로 (작업 디렉터리 기준으로 푼 것).
     tileset: PathBuf,
     cell: (u32, u32),
@@ -97,10 +151,38 @@ pub(crate) struct MapPiece {
 
 /// 파일에서 읽는다. 경로는 작업 디렉터리 기준이다 (`data/…`·`assets/…` 와 같은 규칙).
 pub(crate) fn load(path: &Path) -> Result<MapPiece, String> {
+    let resolved = resolve(path);
+    let path = resolved.as_path();
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("맵 조각을 열 수 없음 ({}): {e}", path.display()))?;
     let dir = path.parent().unwrap_or(Path::new(""));
     parse(&text, dir).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// 시험은 앱 폴더(`apps/world-editor`)에서 돈다 — 작업 디렉터리 기준 경로가 없으면 WorldEditor 폴더에서 찾는다
+/// (배포된 존 파일이 맵 조각을 링크하므로, 그 존을 여는 시험이 같은 조각을 읽게).
+#[cfg(test)]
+fn resolve(path: &Path) -> PathBuf {
+    if path.is_relative() && !path.exists() {
+        let alt = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path);
+        if alt.exists() {
+            return alt;
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(test))]
+fn resolve(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// 시험용 — 파일 없이 글에서 조각을 만든다 (잘못된 글이면 패닉).
+#[cfg(test)]
+pub(crate) fn parse_for_test(text: &str) -> MapPiece {
+    parse(text, Path::new("")).expect("시험 조각")
 }
 
 /// `dir` 은 타일셋 경로의 기준 — 맵 조각 파일이 있는 폴더.
@@ -147,11 +229,51 @@ fn parse(text: &str, dir: &Path) -> Result<MapPiece, String> {
             art.push((TileCoord::new(x as i32, a.y as i32), a.tile));
         }
     }
+    let layer = |runs: &[IdRunFile], what: &str| -> Result<crate::terrain::ArtLayer, String> {
+        let mut out = crate::terrain::ArtLayer::new();
+        for r in runs {
+            if r.id == 0 {
+                return Err(format!("{what} 행 (y {}, x {}) 의 번호가 0", r.y, r.x));
+            }
+            for x in span(r.y, r.x, r.len, what)? {
+                out.insert(
+                    TileCoord::new(x as i32, r.y as i32),
+                    crate::scene::ArtId::new(r.id),
+                );
+            }
+        }
+        Ok(out)
+    };
+    let ground = layer(&f.ground, "지면")?;
+    let props = layer(&f.props, "오브젝트")?;
+    for m in &f.markers {
+        span(m.y, m.x, 1, "마커")?;
+        match m.kind {
+            MarkerKind::Npc | MarkerKind::Monster if m.actor == 0 => {
+                return Err(format!("마커 (x {}, y {}) 에 액터 번호가 없음", m.x, m.y));
+            }
+            MarkerKind::Monster if m.count == 0 || m.count > 32 => {
+                return Err(format!("마커 (x {}, y {}) 마리 수는 1~32", m.x, m.y));
+            }
+            MarkerKind::Portal
+                if m.level.is_empty() || !(m.to.0.is_finite() && m.to.1.is_finite()) =>
+            {
+                return Err(format!(
+                    "포털 마커 (x {}, y {}) 에 레벨·도착 위치가 없음",
+                    m.x, m.y
+                ));
+            }
+            _ => {}
+        }
+    }
     Ok(MapPiece {
         width: f.width,
         height: f.height,
         tiles,
         art,
+        ground,
+        props,
+        markers: f.markers,
         tileset: dir.join(&f.tileset),
         cell: f.cell,
         columns: f.tileset_columns,
@@ -159,6 +281,11 @@ fn parse(text: &str, dir: &Path) -> Result<MapPiece, String> {
 }
 
 impl MapPiece {
+    /// 기본이 아닌 칸 — 조각 안 칸 좌표 (월드 생성이 조각을 큰 맵에 옮겨 놓을 때).
+    pub(crate) fn rules(&self) -> &[(TileCoord, Tile)] {
+        &self.tiles
+    }
+
     /// 조각의 칸으로 타일맵을 만든다. `origin` 은 칸 (0, 0) 의 왼쪽 아래 모서리 (m).
     pub(crate) fn tile_map(&self, origin: Vec2, tile_size: f32) -> TileMap {
         let mut map = TileMap::new(self.width, self.height, tile_size, origin, Tile::default());
@@ -179,6 +306,9 @@ pub(crate) struct MapLink {
     pub(crate) tile_size: f32,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    /// 조각이 지면·오브젝트 그림 층도 가졌는가 (아이소 조각) — 그러면 존 파일에 그림 층을 적지 않고,
+    /// 그림 칠하기도 받지 않는다.
+    pub(crate) owns_art: bool,
 }
 
 /// GPU 에 올린 칸 그림.
@@ -422,6 +552,57 @@ mod tests {
             crate::zone_file::from_ron(&both)
                 .unwrap_err()
                 .contains("runs")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 아이소 조각은 지면·오브젝트 그림 층도 가진다 — 씬 그림 층이 거기서 오고, 존 파일에는 적지 않는다.
+    #[test]
+    fn an_iso_piece_brings_its_ground_and_props_and_the_zone_does_not_copy_them() {
+        let iso = PIECE.replace(
+            "    ],\n)",
+            "    ],\n    ground: [(y: 0, x: 0, len: 5, id: 20), (y: 1, x: 1, len: 2, id: 24)],\n    \
+             props: [(y: 1, x: 4, len: 1, id: 120)],\n)",
+        );
+        let dir = std::env::temp_dir().join(format!("nexus-iso-piece-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let piece_path = dir.join("iso.map.ron");
+        std::fs::write(&piece_path, &iso).unwrap();
+        let link = piece_path.to_string_lossy().replace('\\', "/");
+        let zone = format!(
+            "(version: 1, bounds: (min: (-4.0, -4.0), max: (4.0, 4.0)), \
+             tiles: (origin: (0.0, 0.0), tile_size: 1.414214, width: 1, height: 1, runs: []), \
+             map: Some(\"{link}\"), markers: [])"
+        );
+        let scene = crate::zone_file::from_ron(&zone).unwrap();
+        assert!(scene.map.as_ref().unwrap().owns_art);
+        assert_eq!(scene.art.len(), 7);
+        assert_eq!(
+            scene.art.get(&TileCoord::new(2, 1)),
+            Some(&crate::scene::ArtId::new(24))
+        );
+        assert_eq!(
+            scene.props.get(&TileCoord::new(4, 1)),
+            Some(&crate::scene::ArtId::new(120))
+        );
+        let saved = crate::zone_file::to_ron(&scene);
+        assert!(
+            !saved.contains("id: 24") && !saved.contains("id: 120"),
+            "그림 층을 존 파일에 베끼지 않는다: {saved}"
+        );
+        let again = crate::zone_file::from_ron(&saved).unwrap();
+        assert_eq!(again.art, scene.art);
+        assert_eq!(again.props, scene.props);
+
+        // 조각이 그림을 가졌는데 존 파일에도 그림이 있으면 어느 쪽인지 모른다 — 거절
+        let both = zone.replace(
+            "markers: []",
+            "art: [(y: 0, x: 0, len: 1, id: 20)], markers: []",
+        );
+        assert!(
+            crate::zone_file::from_ron(&both)
+                .unwrap_err()
+                .contains("art")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

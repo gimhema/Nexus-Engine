@@ -404,8 +404,17 @@ impl ZoneFile {
             },
             tiles: tiles_file,
             map: scene.map.as_ref().map(|l| l.path.clone()),
-            art: art_runs(&scene.art, tiles),
-            props: art_runs(&scene.props, tiles),
+            // 그림 층을 가진 조각(아이소)이면 그림도 조각에 있다 — 적지 않는다.
+            art: if scene.map.as_ref().is_some_and(|m| m.owns_art) {
+                Vec::new()
+            } else {
+                art_runs(&scene.art, tiles)
+            },
+            props: if scene.map.as_ref().is_some_and(|m| m.owns_art) {
+                Vec::new()
+            } else {
+                art_runs(&scene.props, tiles)
+            },
             markers: scene
                 .items
                 .iter()
@@ -483,13 +492,22 @@ impl ZoneFile {
             Some((_, p)) => p.tile_map(origin, t.tile_size),
             None => TileMap::new(t.width, t.height, t.tile_size, origin, Tile::default()),
         };
-        let map = piece.map(|(path, p)| crate::map_piece::MapLink {
-            path,
-            origin,
-            tile_size: t.tile_size,
-            width: p.width,
-            height: p.height,
-        });
+        // 아이소 조각은 지면·오브젝트 그림 층도 가진다 — 그러면 그림 층도 조각에서.
+        let (map, piece_art) = match piece {
+            Some((path, p)) => {
+                let owns_art = !p.ground.is_empty() || !p.props.is_empty();
+                let link = crate::map_piece::MapLink {
+                    path,
+                    origin,
+                    tile_size: t.tile_size,
+                    width: p.width,
+                    height: p.height,
+                    owns_art,
+                };
+                (Some(link), owns_art.then_some((p.ground, p.props)))
+            }
+            None => (None, None),
+        };
         for r in &t.runs {
             let end = r.x.checked_add(r.len);
             if r.len == 0 || r.y >= t.height || end.is_none_or(|e| e > t.width) {
@@ -512,8 +530,20 @@ impl ZoneFile {
 
         // 지형 그림. 번호가 `data/terrain.ron` 에 없어도 **파일을 거부하지 않는다** —
         // 그림 데이터는 클라이언트 쪽이라 존 파일보다 자주 바뀌고, 없는 번호는 그리지 않을 뿐이다.
-        let art = art_layer(&self.art, &self.tiles, "그림")?;
-        let props = art_layer(&self.props, &self.tiles, "오브젝트")?;
+        let (art, props) = match piece_art {
+            Some(layers) => {
+                if !self.art.is_empty() || !self.props.is_empty() {
+                    return Err(String::from(
+                        "맵 조각이 그림 층을 가지면 존 파일에 art·props 를 적지 않는다 — 그림은 조각에서 온다",
+                    ));
+                }
+                layers
+            }
+            None => (
+                art_layer(&self.art, &self.tiles, "그림")?,
+                art_layer(&self.props, &self.tiles, "오브젝트")?,
+            ),
+        };
 
         let mut scene = Scene {
             world: World::default(),
@@ -968,6 +998,10 @@ mod tests {
         (
             "iso_village",
             include_str!("../../../zones/iso_village.zone.ron"),
+        ),
+        (
+            "iso_snowtown",
+            include_str!("../../../zones/iso_snowtown.zone.ron"),
         ),
     ];
 

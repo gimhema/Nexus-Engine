@@ -79,6 +79,8 @@ pub(crate) struct SaveData {
     pub(crate) traits: Vec<(TraitId, TraitState)>,
     /// 존(파일 이름)마다 플레이 중에 바뀐 칸 — 부수고 놓은 것. 존 파일은 건드리지 않는다.
     pub(crate) terrain: BTreeMap<String, TerrainDiff>,
+    /// 생성 월드 (`worldgen`) — 놓인 슬롯·월드·난수 상태. 생성 월드 레벨에서는 **명시적으로 저장할 때만** 저장한다.
+    pub(crate) world: Option<crate::worldgen::WorldSave>,
 }
 
 /// 한 존의 지형 차분 — 그 존의 **플레이용 맵** 좌표로 적는다. 맵의 원점·칸 크기를 함께 적어 두어,
@@ -251,6 +253,9 @@ struct SaveFile {
     /// 존마다 바뀐 지형 `"zones/village.zone.ron": (origin, tile_size, runs)`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     terrain: BTreeMap<String, TerrainFile>,
+    /// 생성 월드 — `(rng, worlds: [(바이옴, 리전 수)], slots: [((i, j), 조각, 월드)])`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    world: Option<crate::worldgen::WorldSave>,
 }
 
 /// 가진 스킬 — 지금은 목록, 스킬 레벨이 있던 예전 파일은 `번호: 레벨` 표 (K1).
@@ -361,6 +366,7 @@ pub(crate) fn to_ron(save: &SaveData) -> String {
             .filter(|(_, d)| !d.cells.is_empty())
             .map(|(z, d)| (z.clone(), terrain_file(d)))
             .collect(),
+        world: save.world.clone(),
     };
     let config = ron::ser::PrettyConfig::new()
         .new_line("\n")
@@ -414,6 +420,7 @@ pub(crate) fn from_ron(text: &str) -> Result<SaveData, String> {
             })
             .collect(),
         terrain,
+        world: file.world,
         actor: ActorId::new(file.actor),
         class: file.class.map(ClassId),
         skills: file.skills.map(|f| match f {
@@ -528,6 +535,15 @@ mod tests {
 
     fn sample() -> SaveData {
         SaveData {
+            world: Some(crate::worldgen::WorldSave {
+                rng: 99,
+                worlds: vec![(1, 3), (2, 1)],
+                slots: vec![
+                    ((0, 0), String::from("a.map.ron"), 0),
+                    ((1, 0), String::from("b.map.ron"), 1),
+                ],
+                ..Default::default()
+            }),
             time_of_day: Some(21.5),
             appearance: Some(crate::appearance::Appearance {
                 template: String::from("sd_elf"),

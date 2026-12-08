@@ -20,6 +20,7 @@
 mod actor_editor;
 mod appearance;
 mod asset_ops;
+mod backdrop;
 mod class_file;
 mod content;
 mod day_night;
@@ -60,6 +61,7 @@ mod trigger_editor;
 mod trigger_file;
 mod ui;
 mod ui_script;
+mod worldgen;
 mod zone_file;
 
 use std::path::PathBuf;
@@ -505,6 +507,11 @@ impl Editor {
 
     /// UI 를 한 프레임 실행한다. 결과 액션은 [`Self::apply_actions`] 로 반영한다.
     fn run_ui(&mut self) -> Option<(UiFrame, UiActions)> {
+        let elevated = self
+            .play
+            .as_ref()
+            .map_or_else(|| self.scene_view(), PlaySession::view)
+            .elevated();
         let (Some(ui), Some(target)) = (self.ui.as_mut(), self.target.as_ref()) else {
             return None;
         };
@@ -551,6 +558,7 @@ impl Editor {
             eyedropper: self.editing.eyedropper(),
             art_palette: self.terrain.list(),
             play: self.play.as_ref(),
+            elevated,
             hide_panels: self.hide_panels,
             game: self.game,
             levels: self.levels.list(),
@@ -692,7 +700,18 @@ impl Editor {
         self.open_level(level);
     }
 
-    fn save_game(&mut self, session: &PlaySession) {
+    /// 진행 상황을 저장한다. `explicit` = 플레이어가 저장 기능을 실행했다(저장 버튼·스크립트 `savegame`).
+    ///
+    /// **생성 월드 레벨은 명시적으로 저장할 때만** 저장한다 — 테스트 단계라 정지·종료·레벨 이동이 저장을 덮어쓰지 않게
+    /// (프로젝트 단위 관리·저장 시스템은 나중에 엔진에서 다시 설계한다).
+    fn save_game(&mut self, session: &PlaySession, explicit: bool) {
+        if session.is_generated() && !explicit {
+            self.notify(
+                String::from("생성 월드 — 저장하지 않았습니다 (저장 기능을 실행할 때만 저장)"),
+                false,
+            );
+            return;
+        }
         let mut data = session.save_data(self.zone_name());
         // 다른 레벨로 떠나는 중이면 도착지로 저장한다 (R4-2).
         if let Some((zone, pos)) = self.arrival.take() {
@@ -751,7 +770,7 @@ impl Editor {
         if let Some(session) = self.play.take() {
             self.camera = *session.editor_camera();
             println!("플레이 정지 — {} tick 진행", session.ticks());
-            self.save_game(&session);
+            self.save_game(&session, false);
         }
     }
 
@@ -859,6 +878,7 @@ impl Editor {
         let day_night = self.levels.day_night_of(&here);
         let biome = self.levels.biome_of(&here);
         let mode = self.levels.mode_of(&here);
+        let worldgen = self.levels.worldgen_of(&here);
         let options = PlayOptions {
             look,
             spawn: self.selected_player_spawn(),
@@ -871,7 +891,29 @@ impl Editor {
                 zone: self.zone_name(),
             },
         };
-        match PlaySession::start(&self.scene, self.camera, data, options) {
+        // 월드 생성 레벨 — 존 파일의 칸 대신 조각을 이어 붙인 큰 맵으로 (저장에 생성 월드가 있으면 그대로 다시 놓는다).
+        let mut generated = None;
+        let gen_scene;
+        let scene = if worldgen {
+            match generated_world(
+                self.scene.tiles.tile_size(),
+                options.save.as_ref(),
+                &options.links.zone,
+            ) {
+                Ok((world, scene)) => {
+                    generated = Some(world);
+                    gen_scene = scene;
+                    &gen_scene
+                }
+                Err(e) => {
+                    self.notify(format!("월드를 만들 수 없음: {e}"), true);
+                    return;
+                }
+            }
+        } else {
+            &self.scene
+        };
+        match PlaySession::start(scene, self.camera, data, options) {
             Ok(mut session) => {
                 println!("플레이 시작 — 유닛 {}명", session.world().unit_count());
                 self.hover = None;
@@ -881,6 +923,15 @@ impl Editor {
                 session.set_view(view);
                 session.set_day_night(day_night);
                 session.set_level_rules(biome, &mode);
+                if let Some(world) = generated {
+                    session.set_generated(world);
+                    self.notify(
+                        String::from(
+                            "생성 월드 — 저장 기능을 실행할 때만 저장됩니다 (정지·종료·레벨 이동은 저장하지 않음)",
+                        ),
+                        false,
+                    );
+                }
                 self.play = Some(session);
                 self.shell = Some(self.shell_for_zone());
             }
@@ -1142,7 +1193,15 @@ impl Editor {
             Err(e) => warnings.push(format!("스프라이트 시트 로드 실패: {e}")),
         }
         match Terrain::load(renderer) {
-            Ok(fresh) => old.extend(std::mem::replace(&mut self.terrain, fresh).textures()),
+            Ok(fresh) => {
+                warnings.extend(
+                    fresh
+                        .missing
+                        .iter()
+                        .map(|m| format!("지형 그림 일부를 빼고 읽었습니다 — {m}")),
+                );
+                old.extend(std::mem::replace(&mut self.terrain, fresh).textures());
+            }
             Err(e) => warnings.push(format!("지형 그림을 읽지 못했습니다 — {e}")),
         }
         old.extend(self.screens.forget_images());
@@ -1793,7 +1852,7 @@ impl Editor {
         if actions.save_game
             && let Some(session) = self.play.take()
         {
-            self.save_game(&session);
+            self.save_game(&session, true);
             self.play = Some(session);
         }
         if let Some(id) = actions.open_level.clone() {
@@ -2095,7 +2154,7 @@ impl Editor {
             }
             Step::SaveGame => {
                 if let Some(session) = self.play.take() {
-                    self.save_game(&session);
+                    self.save_game(&session, true);
                     self.play = Some(session);
                 }
             }
@@ -2149,6 +2208,11 @@ impl Editor {
             Step::Weather(w) => {
                 if let Some(play) = self.play.as_mut() {
                     play.set_weather(w);
+                }
+            }
+            Step::Give { item, count } => {
+                if let Some(play) = self.play.as_mut() {
+                    play.give(item, count);
                 }
             }
             Step::Trade(action) => {
@@ -2342,6 +2406,9 @@ impl Editor {
             return;
         }
 
+        // 아이소는 칸의 높이 레벨을 실제 높이로 그린다 (terrain.rs 「높이」).
+        let elevate = self.scene_view().elevated();
+
         // ── 지면 층 ──────────────────────────────────────────────────────────
         // 여기 있는 것은 오브젝트를 절대 가리지 않는다.
         self.commands
@@ -2354,6 +2421,7 @@ impl Editor {
             &self.terrain,
             &self.camera,
             BIAS_ART,
+            elevate,
             &mut self.commands,
         );
         // WorldCanvas 맵 조각의 칸 그림 — 규칙 도형보다 먼저(도형은 그림이 덮지 않는 칸만 그린다).
@@ -2409,24 +2477,42 @@ impl Editor {
         // 같은 텍스처를 연달아 제출하므로 드로우 콜 하나로 묶인다.
         self.commands
             .push(RenderCommand::SetLayer(DrawLayer::Object));
+        if elevate {
+            terrain::build_raised(
+                &self.scene.art,
+                &self.scene.tiles,
+                &self.terrain,
+                &self.camera,
+                BIAS_ART,
+                BIAS_PROP,
+                &mut self.commands,
+            );
+        }
         terrain::build_props(
             &self.scene.props,
             &self.scene.tiles,
             &self.terrain,
             &self.camera,
             BIAS_PROP,
+            elevate,
             &mut self.commands,
         );
         if let Some(sprites) = &self.sprites {
             for item in self.scene.items.iter().filter(|i| i.kind.spawns_actor()) {
                 // 그림은 마커 종류가 아니라 **액터 타입**이 정한다 (P1).
                 let (actor, tint) = self.actor_look_of(item);
+                let z = if elevate {
+                    terrain::height_at(&self.scene.tiles, item.pos)
+                } else {
+                    0.0
+                };
                 sprites.build(
                     item,
                     actor,
                     tint,
                     px,
                     self.camera.yaw,
+                    z,
                     BIAS_SPRITE,
                     &mut self.commands,
                 );
@@ -2506,6 +2592,7 @@ impl Editor {
             self.commands.extend(play.day_night_commands(alpha));
         }
         let side = play.view().platformer();
+        let elevate = play.view().elevated();
         if side {
             // 횡스크롤 — 하늘은 배경 층(조명을 받지 않는다 — 밤에 플레이어 둘레 빛이 하늘에 비치지 않게)에
             // 깔고, 밤의 어둠은 주변광 색을 직접 곱한다. 존 경계는 벽이라 따로 그리지 않는다.
@@ -2513,14 +2600,46 @@ impl Editor {
                 .push(RenderCommand::SetLayer(DrawLayer::Backdrop));
             tiles::build_side_sky(&self.camera, 0.0, play.sky_tint(), &mut self.commands);
         }
+        // 아이소는 높이를 그리므로 **시뮬레이션의 맵**(부수고 놓은 칸이 든)으로 그린다. 그림 층은 씬 맵 좌표라
+        // 두 맵의 칸 좌표가 같을 때만 — 플레이 맵이 존 전체로 늘면서 칸이 밀렸으면 씬 맵으로(놓은 칸은 안 보인다).
+        let height_map = play.render_tiles().unwrap_or(&self.scene.tiles);
+        // 생성 월드는 그림 층도 플레이가 든다(씬은 바꾸지 않는다). 부순 칸의 오브젝트는 빠진다.
+        let generated = play.is_generated();
+        let art_layer = play.generated_art().unwrap_or(&self.scene.art);
+        let generated_props = play.generated_props();
+        let props_layer = generated_props.as_ref().unwrap_or(&self.scene.props);
+        // 맵 밖 배경 (`backdrop`) — 고정 크기 맵의 가장자리 너머를 바다·산·안개로. 생성 월드는 끝이 없어 쓰지 않는다.
+        let backdrop = (!side && !generated)
+            .then(|| {
+                self.levels
+                    .find_by_zone(self.zone_path.as_deref())
+                    .and_then(|id| self.levels.backdrop_of(id))
+            })
+            .flatten()
+            .cloned();
+        let backdrop_layers = backdrop
+            .as_ref()
+            .map(|b| backdrop::layers(height_map, &self.camera, b));
         self.commands
             .push(RenderCommand::SetLayer(DrawLayer::Ground));
+        if let Some((ground, _)) = &backdrop_layers {
+            terrain::build_ground(
+                ground,
+                height_map,
+                &self.terrain,
+                &self.camera,
+                BIAS_ART,
+                elevate,
+                &mut self.commands,
+            );
+        }
         terrain::build_ground(
-            &self.scene.art,
-            &self.scene.tiles,
+            art_layer,
+            height_map,
             &self.terrain,
             &self.camera,
             BIAS_ART,
+            elevate,
             &mut self.commands,
         );
         if side {
@@ -2542,9 +2661,10 @@ impl Editor {
                 self.map_art.get(),
                 &mut self.commands,
             );
-        } else {
+        } else if !generated {
             // 그림이 있는 칸은 규칙 색을 덮지 않는다 — 플레이 중에는 게임 화면이어야 한다.
             // 그림 층은 씬 맵 좌표라, 시뮬레이션 맵이 같은 좌표일 때만 그쪽을 그린다.
+            // (생성 월드는 칸마다 그림이 있고, 아직 없는 곳은 막힌 빈 땅이라 그리지 않는다 — 어둠으로 보인다.)
             tiles::build(
                 play.render_tiles().unwrap_or(&self.scene.tiles),
                 &self.camera,
@@ -2553,35 +2673,77 @@ impl Editor {
                 &mut self.commands,
             );
             let zone = self.scene.zone;
-            grid::build_outline(
-                &self.camera,
-                zone.min,
-                zone.max,
-                2.0,
-                BIAS_ZONE,
-                ZONE_BOUNDS_COLOR,
-                &mut self.commands,
-            );
+            // 배경이 있으면 존 경계선을 긋지 않는다 — 게임 화면에 편집 표시가 남지 않게.
+            if backdrop.is_none() {
+                grid::build_outline(
+                    &self.camera,
+                    zone.min,
+                    zone.max,
+                    2.0,
+                    BIAS_ZONE,
+                    ZONE_BOUNDS_COLOR,
+                    &mut self.commands,
+                );
+            }
         }
         play.build_blocks(&self.camera, px, &mut self.commands);
         play.build_ground(&self.camera, alpha, px, &mut self.commands);
 
         self.commands
             .push(RenderCommand::SetLayer(DrawLayer::Object));
+        if elevate {
+            terrain::build_raised(
+                art_layer,
+                height_map,
+                &self.terrain,
+                &self.camera,
+                BIAS_ART,
+                BIAS_PROP,
+                &mut self.commands,
+            );
+            // 놓은 막힌 블록 — 한 레벨 높이의 상자, 부수는 중이면 윗면에 금.
+            terrain::build_blocks_iso(
+                height_map,
+                &play.iso_blocks(),
+                &play.dig_marks(),
+                &self.terrain,
+                &self.camera,
+                BIAS_ART,
+                BIAS_PROP,
+                &mut self.commands,
+            );
+        }
         terrain::build_props(
-            &self.scene.props,
-            &self.scene.tiles,
+            props_layer,
+            height_map,
             &self.terrain,
             &self.camera,
             BIAS_PROP,
+            elevate,
             &mut self.commands,
         );
+        if let Some((_, props)) = &backdrop_layers {
+            terrain::build_props(
+                props,
+                height_map,
+                &self.terrain,
+                &self.camera,
+                BIAS_PROP,
+                elevate,
+                &mut self.commands,
+            );
+        }
+        play.build_raised_items(px, &mut self.commands);
         if let Some(sprites) = &self.sprites {
             play.build_objects(alpha, px, sprites, &mut self.commands);
         }
 
         self.commands
             .push(RenderCommand::SetLayer(DrawLayer::Overlay));
+        // 맵 밖 안개 — 배경의 지면·나무 위에 (체력 막대·UI 보다는 아래).
+        if let Some(b) = &backdrop {
+            backdrop::fog(height_map, &self.camera, b, 0.0, &mut self.commands);
+        }
         // 시트가 없으면(로드 실패) 기본 칸 높이 48px 를 기준으로 막대를 띄운다.
         play.build_overlay(alpha, px, self.sprites.as_ref(), &mut self.commands);
 
@@ -2894,7 +3056,14 @@ impl App for Editor {
         }
         // 지형 그림(타일 아트·건물). 실패하면 그림 없이 돈다 — 규칙 색만 보인다.
         match Terrain::load(&mut renderer) {
-            Ok(t) => self.terrain = t,
+            Ok(t) => {
+                warnings.extend(
+                    t.missing
+                        .iter()
+                        .map(|m| format!("지형 그림 일부를 빼고 읽었습니다 — {m}")),
+                );
+                self.terrain = t;
+            }
             Err(e) => warnings.push(format!("지형 그림을 읽지 못했습니다 — {e}")),
         }
         // UI 테마·화면 파일. 실패하면 화면 없이 돈다 (에디터 패널은 그대로 보인다).
@@ -3000,6 +3169,11 @@ impl App for Editor {
         // 뷰포트가 확정된 뒤여야 배율이 맞는다.
         if viewport.is_some() {
             self.follow_player(alpha);
+            // 생성 월드 — 카메라에 보이지 않는 슬롯만 붙인다(생기는 순간이 화면에 나오지 않게).
+            let view = self.camera.visible_bounds();
+            if let Some(play) = self.play.as_mut() {
+                play.grow_world(view);
+            }
         }
 
         // 값에서 오는 글(NPC 창·직업 이름)의 글자도 굽는다 (R4b).
@@ -3062,9 +3236,9 @@ impl App for Editor {
     }
 
     fn shutdown(&mut self) {
-        // 창을 닫는 것도 정상 종료다 — 플레이 중이면 진행 상황을 저장한다 (P3-4).
+        // 창을 닫는 것도 정상 종료다 — 플레이 중이면 진행 상황을 저장한다 (P3-4). 생성 월드는 저장하지 않는다.
         if let Some(session) = self.play.take() {
-            self.save_game(&session);
+            self.save_game(&session, false);
         }
         println!(
             "종료 — 총 {} tick, 마커 {}, 선택 {}, 마지막 프레임 쿼드 {}",
@@ -3253,6 +3427,27 @@ pub(crate) fn push_segment(
         uv: UvRect::FULL,
         texture: TextureId::WHITE,
     });
+}
+
+/// 월드 생성 레벨의 플레이 씬 — `data/worldgen.ron` 의 규칙으로 처음 슬롯을 놓거나, 같은 존의 저장이
+/// 생성 월드를 가졌으면 그 슬롯들을 그대로 다시 놓는다. 칸 크기는 레벨의 존 파일을 따른다.
+fn generated_world(
+    tile_size: f32,
+    save: Option<&save_file::SaveData>,
+    zone: &str,
+) -> Result<(worldgen::GenWorld, Scene), String> {
+    let rules = worldgen::load()?;
+    let mut world = worldgen::GenWorld::new(rules, tile_size);
+    let mut map = world.empty_map();
+    match save
+        .filter(|s| s.zone == zone)
+        .and_then(|s| s.world.as_ref())
+    {
+        Some(saved) => world.restore(saved, &mut map)?,
+        None => world.start(&mut map),
+    }
+    let scene = worldgen::scene(&world, map);
+    Ok((world, scene))
 }
 
 /// 한 프레임을 그린다. 프레임 생명주기를 한 곳에 모아 중간 반환 시에도

@@ -2555,6 +2555,11 @@ impl GameData {
         self.platformer
     }
 
+    /// 번호 없는 막힌 칸을 무슨 블록으로 보나 (`rules.ron` 의 `natural_block`).
+    pub(crate) fn natural_block(&self) -> Option<nexus_sim::BlockId> {
+        self.sandbox.natural_block
+    }
+
     /// 월드 시계 (`rules.ron` 의 `day_cycle`).
     pub(crate) fn day_cycle(&self) -> crate::day_night::DayCycleFile {
         self.day_cycle

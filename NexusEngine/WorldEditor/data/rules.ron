@@ -109,12 +109,22 @@
         4001: Block(block: 1, max_stack: 99, value: 1),   // 흙 블록
         4002: Block(block: 2, max_stack: 99, value: 3),   // 나무 판자
         910: Material(max_stack: 99, value: 2),   // 돌 조각 — 흙을 파면 가끔 나온다
+        // 노드 채집 재료 — 들판(920·921)·설원(922·923).
+        920: Material(max_stack: 99, value: 3),   // 통나무
+        921: Material(max_stack: 99, value: 2),   // 풀
+        922: Material(max_stack: 99, value: 3),   // 가문비 통나무
+        923: Material(max_stack: 99, value: 4),   // 얼음 결정
     },
 
     // 드롭 테이블 — 줄마다 따로 굴린다.
     loot: {
         // 흙을 팔 때 더 굴리는 표 (blocks 1, 번호는 몬스터 표와 떨어뜨려 둔다).
         20: [(item: 910, count: 1, chance_per_mille: 200)],
+        // 노드 채집물 표 (blocks 3~6).
+        21: [(item: 920, count: 2, chance_per_mille: 1000)],
+        22: [(item: 921, count: 1, chance_per_mille: 1000)],
+        23: [(item: 922, count: 2, chance_per_mille: 1000)],
+        24: [(item: 923, count: 1, chance_per_mille: 1000), (item: 910, count: 1, chance_per_mille: 300)],
         1: [
             (item: 909, count: 1, chance_per_mille: 800),
             (item: 501, count: 1, chance_per_mille: 250),
@@ -520,6 +530,11 @@
     blocks: {
         1: (allowed: [Solid, Platform, Background], hits: 2, item: Some(4001), loot: Some(20)),   // 흙
         2: (allowed: [Solid, Platform, Background], hits: 3, item: Some(4002)),   // 나무 판자
+        // 노드 채집물 (worldgen.ron content) — 오브젝트 그림과 함께 놓이고, 부수면 loot 의 재료가 나온다.
+        3: (hits: 4, loot: Some(21)),   // 참나무 — 들판
+        4: (hits: 1, loot: Some(22)),   // 덤불 — 들판
+        5: (hits: 4, loot: Some(23)),   // 눈 소나무 — 설원
+        6: (hits: 3, loot: Some(24)),   // 눈 바위 — 설원
         9: (breakable: false),   // 기반암
     },
     // 번호 없이 칠한 막힌 칸(저작한 땅)은 흙으로 본다 — 존을 다시 칠하지 않아도 팔 수 있다.
@@ -537,6 +552,7 @@
     // 바이옴 — 레벨 파일의 biome 이 고른다. weathers 는 첫 날씨 가중치.
     biomes: {
         1: (weathers: [(1, 3), (2, 1), (3, 1)]),   // 들판
+        2: (weathers: [(1, 2), (3, 2)]),           // 설원 — 월드 생성(worldgen.ron)이 초원 옆 월드에 쓴다
     },
     // 스폰 규칙 — period_ms 마다 when 이 참이면(대상 = 첫 플레이어) 한 마리씩, max_alive 까지.
     // anchor: Area(center, radius) · AroundPlayer(min, max). unique 면 한 마리, 쓰러진 뒤 cooldown_ms 를 기다린다.

@@ -711,6 +711,10 @@ impl Editing {
     /// 타일 **규칙은 건드리지 않는다.** 건물을 놓아도 막히는 칸은 저작자가 따로 칠한다
     /// (`crate::terrain` 머리 주석 참고).
     pub(crate) fn paint_art_pointer(&mut self, scene: &mut Scene, p: &PointerInput) {
+        // 그림 층을 가진 맵 조각(아이소) — 그림은 WorldCanvas 원본이 정한다. 칠해도 저장되지 않으므로 받지 않는다.
+        if scene.map.as_ref().is_some_and(|m| m.owns_art) {
+            return;
+        }
         // 스포이드: 오브젝트가 있으면 오브젝트를, 없으면 지면을 집는다 (보이는 쪽 우선).
         if let Some(at) = self.take_eyedropper(scene, p) {
             if let Some(&id) = scene.props.get(&at) {

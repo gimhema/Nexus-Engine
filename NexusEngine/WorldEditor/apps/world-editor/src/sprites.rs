@@ -512,7 +512,7 @@ impl Sheet {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push(
         &self,
-        pos: Vec2,
+        pos: Vec3,
         look: Look,
         parts: &[Part<'_>],
         animator: &SpriteAnimator,
@@ -534,8 +534,8 @@ impl Sheet {
         let (uv, layers) = self.stack(look, parts, animator);
         for (i, (texture, tint)) in layers.into_iter().enumerate() {
             out.push(RenderCommand::DrawSprite {
-                // 앵커가 BottomCenter 라 발밑에서 위로 선다.
-                pos: Vec3::new(pos.x, pos.y, 0.0),
+                // 앵커가 BottomCenter 라 발밑에서 위로 선다. z 는 발이 딛은 땅의 높이 (아이소 언덕).
+                pos,
                 size: Vec2::new(width, height),
                 anchor: SpriteAnchor::BottomCenter,
                 depth_bias: depth_bias + i as f32 * PART_DEPTH_STEP,
@@ -552,7 +552,7 @@ impl Sheet {
     /// 왼쪽을 보는 방향(서쪽 행은 반전 그림)이면 좌우를 뒤집는다. 짝수 프레임은 `flicker` 만큼 어둡다.
     pub(crate) fn lights_at(
         &self,
-        pos: Vec2,
+        pos: Vec3,
         heading: f32,
         frame: u32,
         width: f32,
@@ -563,7 +563,7 @@ impl Sheet {
         self.lights.iter().map(move |l| {
             let fx = l.at.0 / cw - 0.5;
             let dx = if mirror { -fx } else { fx } * width;
-            let z = (1.0 - l.at.1 / ch) * height;
+            let z = pos.z + (1.0 - l.at.1 / ch) * height;
             let dim = if frame.is_multiple_of(2) {
                 1.0 - l.flicker
             } else {
@@ -1082,6 +1082,7 @@ impl SpriteLibrary {
         tint: [f32; 4],
         px: f32,
         yaw: f32,
+        z: f32,
         depth_bias: f32,
         out: &mut Vec<RenderCommand>,
     ) {
@@ -1091,8 +1092,15 @@ impl SpriteLibrary {
             fallback: item.kind.color(),
         };
         let parts = self.parts(actor, &[], None);
-        self.sheet(actor)
-            .push(item.pos, look, &parts, &self.animator, px, depth_bias, out);
+        self.sheet(actor).push(
+            item.pos.extend(z),
+            look,
+            &parts,
+            &self.animator,
+            px,
+            depth_bias,
+            out,
+        );
     }
 }
 
@@ -1227,7 +1235,7 @@ mod tests {
             clips: [(state: Idle, row: 0, frames: 2, frame_ms: 200, looping: true)])"#;
         let sheet = sheet_with(def, 1);
         let east: Vec<_> = sheet
-            .lights_at(Vec2::new(10.0, 5.0), 0.0, 1, 1.0, 1.0)
+            .lights_at(Vec3::new(10.0, 5.0, 0.0), 0.0, 1, 1.0, 1.0)
             .collect();
         assert_eq!(east.len(), 1);
         assert!(
@@ -1241,7 +1249,13 @@ mod tests {
             "홀수 프레임은 그대로"
         );
         let west: Vec<_> = sheet
-            .lights_at(Vec2::new(10.0, 5.0), core::f32::consts::PI, 0, 1.0, 1.0)
+            .lights_at(
+                Vec3::new(10.0, 5.0, 0.0),
+                core::f32::consts::PI,
+                0,
+                1.0,
+                1.0,
+            )
             .collect();
         assert!((west[0].pos.x - 9.75).abs() < 1e-5, "서쪽은 좌우 반전");
         assert!(
@@ -1280,7 +1294,7 @@ mod tests {
         };
         let mut out = Vec::new();
         body.push(
-            Vec2::ZERO,
+            Vec3::ZERO,
             look,
             parts,
             &SpriteAnimator::default(),

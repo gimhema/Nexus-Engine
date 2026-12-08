@@ -65,6 +65,29 @@ fn pos(auth: &LocalAuthority, e: Entity) -> Vec2 {
     auth.world().unit(e).unwrap().pos()
 }
 
+/// 플레이 중에 생긴 유닛 — 호스트를 넘긴 뒤에도 이름으로 붙일 수 있다(월드 생성 마커).
+#[test]
+fn units_spawned_mid_play_get_scripts_by_name() {
+    let (mut auth, _, _) = arena(
+        r#"fn on_spawn(me) { print("spawn"); }"#,
+        1,
+        Vec2::new(10.0, 0.0),
+    );
+    run(&mut auth, 1);
+    log(&mut auth);
+    let late = auth
+        .world_mut()
+        .spawn_unit(Vec2::new(5.0, 5.0), 0.0, fighter(GOBLINS));
+    let host = auth.script_host_mut().unwrap();
+    assert!(host.attach_named(late, "goblin.rhai"));
+    assert!(!host.attach_named(late, "nope.rhai"), "없는 스크립트");
+    run(&mut auth, 1);
+    assert_eq!(
+        log(&mut auth),
+        vec![(false, String::from("goblin.rhai: spawn"))]
+    );
+}
+
 #[test]
 fn spawn_runs_once_before_tick_and_state_survives_between_ticks() {
     let src = r#"

@@ -196,6 +196,11 @@ fn fs_blend(in: VsOut) -> @location(0) vec4<f32> {
     let c = textureSample(t_color, s_color, in.uv) * in.color;
     let e = emissive_at(in.uv, in.lit);
     let l = scene_light(in.world, in.uv, in.lit, dwx, dwy, dux, duy);
+    // 완전 투명한 픽셀은 깊이도 쓰지 않는다 — 색에 기여가 없는데 깊이만 써서, 같은 평면에 겹친
+    // 이웃 그림(아이소 마름모의 투명 모서리 밑 타일)을 깊이 반올림 차이로 가리는 일을 막는다.
+    if (c.a <= 0.0) {
+        discard;
+    }
     return vec4<f32>(max(c.rgb * l, e), c.a);
 }
 

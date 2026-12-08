@@ -825,7 +825,11 @@ mod tests {
     }
 
     /// 위험한 곳이 더 벌어야 한다 (T3) — 사냥만 하는 봇 기준.
+    ///
+    /// 잠시 꺼 둔다 (2026-12-08, 사용자 결정) — 마을을 아이소로 옮긴 뒤 사다리 없이 몬스터에 닿아 마을이 더 번다.
+    /// 경제 균형은 게임 전체 시스템을 갖춘 뒤에 다시 맞춘다. 그때 `#[ignore]` 를 지운다.
     #[test]
+    #[ignore = "경제 균형은 게임 시스템을 갖춘 뒤 다시 맞춘다 (2026-12-08)"]
     fn the_dungeon_pays_more_than_the_village() {
         let (levels, _) = Levels::load();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

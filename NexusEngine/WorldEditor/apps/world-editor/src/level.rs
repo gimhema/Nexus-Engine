@@ -45,6 +45,10 @@ const EMBEDDED_LEVELS: &[(&str, &str)] = &[
         "iso_village",
         include_str!("../../../levels/iso_village.level.ron"),
     ),
+    (
+        "iso_snowtown",
+        include_str!("../../../levels/iso_snowtown.level.ron"),
+    ),
 ];
 
 const FORMAT_VERSION: u32 = 1;
@@ -129,6 +133,11 @@ pub(crate) enum ViewMode {
 
 impl ViewMode {
     pub(crate) const ALL: [Self; 4] = [Self::Quarter, Self::Belt, Self::Iso, Self::Side];
+
+    /// 칸의 높이 레벨을 실제 높이로 그리는가 — 아이소만 (terrain.rs 「높이」).
+    pub(crate) fn elevated(self) -> bool {
+        matches!(self, Self::Iso)
+    }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -242,6 +251,60 @@ pub(crate) struct LevelFile {
         skip_serializing_if = "crate::sandbox_file::ModeFile::is_free"
     )]
     pub(crate) mode: crate::sandbox_file::ModeFile,
+    /// 월드 생성 — 존 파일의 칸 대신 `data/worldgen.ron` 의 리전·노드 조각을 플레이어 둘레에 이어 붙인다
+    /// (`worldgen` 모듈). 존 파일은 칸 크기만 준다. **명시적으로 저장할 때만** 저장된다(테스트 단계).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) worldgen: bool,
+    /// 맵 밖 배경 — 카메라가 맵 가장자리에 가도 검은 바깥이 보이지 않게, 맵 밖 칸을 바다·산·숲 그림으로 채우고
+    /// 멀어질수록 안개로 덮는다 (`backdrop` 모듈). 없으면 맵 밖은 검다. 아이소·쿼터뷰 같은 평면 시점에서 쓴다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) backdrop: Option<BackdropFile>,
+}
+
+/// 맵 밖 배경 — 그림은 칸마다 고정된 난수로 고른다(카메라가 움직여도 깜빡이지 않는다).
+///
+/// ```ron
+/// backdrop: Some((ground: [27], fog: Some((color: (0.62, 0.74, 0.86), near: 0.0, depth: 14.0)))),   // 바다
+/// backdrop: Some((ground: [21], props: [121, 125], density: 0.7, fog: Some((color: (0.7, 0.74, 0.78), depth: 10.0)))),  // 산·숲
+/// backdrop: Some((fog: Some((color: (0.78, 0.8, 0.84), near: 1.0)))),   // 안개만
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BackdropFile {
+    /// 맵 밖 칸의 지면 그림 (`terrain.ron` 번호) — 여럿이면 칸마다 하나를 고른다. 비면 지면 없음(안개만).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) ground: Vec<u16>,
+    /// 맵 밖 칸에 세울 오브젝트 (나무·바위) — 여럿이면 칸마다 하나.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) props: Vec<u16>,
+    /// 오브젝트를 세울 칸의 비율 (0~1). 산·숲은 0.6~0.9.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub(crate) density: f32,
+    /// 안개 — 맵 가장자리에서 멀어질수록 짙어진다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fog: Option<FogFile>,
+}
+
+/// 맵 밖 안개. 색은 sRGB (0~1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FogFile {
+    pub(crate) color: (f32, f32, f32),
+    /// 맵 가장자리에서의 짙기 (0 = 투명 ~ 1 = 꽉 참).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub(crate) near: f32,
+    /// 이만큼(m) 멀어지면 꽉 찬다.
+    #[serde(default = "default_fog_depth")]
+    pub(crate) depth: f32,
+}
+
+fn default_fog_depth() -> f32 {
+    12.0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_f32(n: &f32) -> bool {
+    *n == 0.0
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -549,6 +612,16 @@ impl Levels {
             .is_some_and(|l| l.day_night && l.lighting.is_none())
     }
 
+    /// 그 레벨의 맵 밖 배경 (`backdrop`).
+    pub(crate) fn backdrop_of(&self, id: &str) -> Option<&BackdropFile> {
+        self.levels.get(id).and_then(|l| l.backdrop.as_ref())
+    }
+
+    /// 월드를 생성하는 레벨인가 (`worldgen`).
+    pub(crate) fn worldgen_of(&self, id: &str) -> bool {
+        self.levels.get(id).is_some_and(|l| l.worldgen)
+    }
+
     /// 그 레벨의 바이옴 (0 이면 없음).
     pub(crate) fn biome_of(&self, id: &str) -> Option<nexus_sim::BiomeId> {
         self.levels
@@ -639,6 +712,31 @@ pub(crate) fn read_level(text: &str) -> Result<LevelFile, String> {
     }
     if file.loading.as_deref().is_some_and(|s| s.trim().is_empty()) {
         return Err(String::from("loading 화면 번호가 비어 있음"));
+    }
+    if let Some(b) = &file.backdrop {
+        if !(0.0..=1.0).contains(&b.density) {
+            return Err(format!("backdrop.density 는 0~1 (지금 {})", b.density));
+        }
+        if b.ground.is_empty() && b.fog.is_none() {
+            return Err(String::from(
+                "backdrop 에는 ground 나 fog 중 하나는 있어야 함 — 둘 다 없으면 바깥이 그대로 검다",
+            ));
+        }
+        if let Some(fog) = &b.fog {
+            let unit = |v: f32| (0.0..=1.0).contains(&v);
+            let (r, g, bl) = fog.color;
+            let ok = unit(r)
+                && unit(g)
+                && unit(bl)
+                && unit(fog.near)
+                && fog.depth.is_finite()
+                && fog.depth > 0.0;
+            if !ok {
+                return Err(String::from(
+                    "backdrop.fog — color·near 는 0~1, depth 는 양수(m)",
+                ));
+            }
+        }
     }
     if let Some(clear) = &file.clear {
         if file.zone.is_none() {

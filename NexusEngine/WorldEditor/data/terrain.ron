@@ -4,8 +4,9 @@
 // 이동·전투 판정은 달라지지 않는다 — 라그나로크의 지형 파일과 걷기 맵(GAT)이 나뉜 것과 같다.
 //
 // 번호는 지면·오브젝트가 **한 공간을 나눠 쓴다** (존 파일에 이 번호가 실린다).
-//   1~99   지면 그림
-//   100~   정적 오브젝트
+//   1~99 · 1000~9999      지면 그림 (1000~ 은 2026-12-08 에 늘린 자리 — 새 지형은 여기부터)
+//   100~999 · 10000~      정적 오브젝트
+// 표(ground / props)와 번호 구간이 어긋나면 읽을 때 알린다.
 //
 // px 는 그림 안의 픽셀 사각형 (x, y, 폭, 높이) — 좌상단 원점. 칸 번호가 아니라 픽셀인 이유는
 // 받아온 타일셋의 건물이 칸 경계에 딱 맞지 않기 때문이다.
@@ -28,6 +29,15 @@
             image: "assets/worldcanvas/props.png",
             pixels_per_meter: 16.0,
         ),
+        // 아이소메트릭 지형 — 원본 WorldCanvas/tools/iso_terrain.py (32px/m, 칸 √2 m = 64×32 마름모).
+        "iso_ground": (
+            image: "assets/worldcanvas/iso_ground.png",
+            pixels_per_meter: 32.0,
+        ),
+        "iso_props": (
+            image: "assets/worldcanvas/iso_props.png",
+            pixels_per_meter: 32.0,
+        ),
     },
 
     // 지면에 눕는 그림. 칸 크기(기본 1m)에 맞춰 늘어난다.
@@ -35,6 +45,91 @@
         1: (name: "풀", tileset: "overworld", px: (80, 144, 16, 16)),
         2: (name: "물", tileset: "overworld", px: (64, 48, 16, 16)),
         3: (name: "돌 바닥", tileset: "overworld", px: (352, 16, 16, 16)),
+        // 아이소 마름모 — 화면에서 그림 크기로 보이는 땅 위 사각형에 붙인다 (diamond). 아이소 존(칸 √2 m) 전용.
+        // 34~ 는 가장자리 — 마스크 1 = -X · 2 = +X · 4 = -Y · 8 = +Y 쪽 이웃이 다른 바닥 (1~15 순).
+        20: (name: "풀", tileset: "iso_ground", px: (0, 0, 64, 32), diamond: true),
+        21: (name: "풀 2", tileset: "iso_ground", px: (64, 0, 64, 32), diamond: true),
+        22: (name: "풀 3", tileset: "iso_ground", px: (128, 0, 64, 32), diamond: true),
+        23: (name: "꽃밭", tileset: "iso_ground", px: (192, 0, 64, 32), diamond: true),
+        24: (name: "흙길", tileset: "iso_ground", px: (256, 0, 64, 32), diamond: true),
+        25: (name: "흙길 2", tileset: "iso_ground", px: (320, 0, 64, 32), diamond: true),
+        26: (name: "돌바닥", tileset: "iso_ground", px: (384, 0, 64, 32), diamond: true),
+        27: (name: "물", tileset: "iso_ground", px: (448, 0, 64, 32), diamond: true),
+        28: (name: "눈", tileset: "iso_ground", px: (0, 32, 64, 32), diamond: true, cliff: Some("snow")),
+        29: (name: "눈 2", tileset: "iso_ground", px: (64, 32, 64, 32), diamond: true, cliff: Some("snow")),
+        30: (name: "눈 발자국", tileset: "iso_ground", px: (128, 32, 64, 32), diamond: true, cliff: Some("snow")),
+        31: (name: "벽돌", tileset: "iso_ground", px: (192, 32, 64, 32), diamond: true),
+        32: (name: "벽돌 (이끼)", tileset: "iso_ground", px: (256, 32, 64, 32), diamond: true),
+        33: (name: "눈길", tileset: "iso_ground", px: (320, 32, 64, 32), diamond: true, cliff: Some("snow")),
+        34: (name: "흙길 가장자리 1", tileset: "iso_ground", px: (384, 32, 64, 32), diamond: true),
+        35: (name: "흙길 가장자리 2", tileset: "iso_ground", px: (448, 32, 64, 32), diamond: true),
+        36: (name: "흙길 가장자리 3", tileset: "iso_ground", px: (0, 64, 64, 32), diamond: true),
+        37: (name: "흙길 가장자리 4", tileset: "iso_ground", px: (64, 64, 64, 32), diamond: true),
+        38: (name: "흙길 가장자리 5", tileset: "iso_ground", px: (128, 64, 64, 32), diamond: true),
+        39: (name: "흙길 가장자리 6", tileset: "iso_ground", px: (192, 64, 64, 32), diamond: true),
+        40: (name: "흙길 가장자리 7", tileset: "iso_ground", px: (256, 64, 64, 32), diamond: true),
+        41: (name: "흙길 가장자리 8", tileset: "iso_ground", px: (320, 64, 64, 32), diamond: true),
+        42: (name: "흙길 가장자리 9", tileset: "iso_ground", px: (384, 64, 64, 32), diamond: true),
+        43: (name: "흙길 가장자리 10", tileset: "iso_ground", px: (448, 64, 64, 32), diamond: true),
+        44: (name: "흙길 가장자리 11", tileset: "iso_ground", px: (0, 96, 64, 32), diamond: true),
+        45: (name: "흙길 가장자리 12", tileset: "iso_ground", px: (64, 96, 64, 32), diamond: true),
+        46: (name: "흙길 가장자리 13", tileset: "iso_ground", px: (128, 96, 64, 32), diamond: true),
+        47: (name: "흙길 가장자리 14", tileset: "iso_ground", px: (192, 96, 64, 32), diamond: true),
+        48: (name: "흙길 가장자리 15", tileset: "iso_ground", px: (256, 96, 64, 32), diamond: true),
+        49: (name: "눈길 가장자리 1", tileset: "iso_ground", px: (320, 96, 64, 32), diamond: true, cliff: Some("snow")),
+        50: (name: "눈길 가장자리 2", tileset: "iso_ground", px: (384, 96, 64, 32), diamond: true, cliff: Some("snow")),
+        51: (name: "눈길 가장자리 3", tileset: "iso_ground", px: (448, 96, 64, 32), diamond: true, cliff: Some("snow")),
+        52: (name: "눈길 가장자리 4", tileset: "iso_ground", px: (0, 128, 64, 32), diamond: true, cliff: Some("snow")),
+        53: (name: "눈길 가장자리 5", tileset: "iso_ground", px: (64, 128, 64, 32), diamond: true, cliff: Some("snow")),
+        54: (name: "눈길 가장자리 6", tileset: "iso_ground", px: (128, 128, 64, 32), diamond: true, cliff: Some("snow")),
+        55: (name: "눈길 가장자리 7", tileset: "iso_ground", px: (192, 128, 64, 32), diamond: true, cliff: Some("snow")),
+        56: (name: "눈길 가장자리 8", tileset: "iso_ground", px: (256, 128, 64, 32), diamond: true, cliff: Some("snow")),
+        57: (name: "눈길 가장자리 9", tileset: "iso_ground", px: (320, 128, 64, 32), diamond: true, cliff: Some("snow")),
+        58: (name: "눈길 가장자리 10", tileset: "iso_ground", px: (384, 128, 64, 32), diamond: true, cliff: Some("snow")),
+        59: (name: "눈길 가장자리 11", tileset: "iso_ground", px: (448, 128, 64, 32), diamond: true, cliff: Some("snow")),
+        60: (name: "눈길 가장자리 12", tileset: "iso_ground", px: (0, 160, 64, 32), diamond: true, cliff: Some("snow")),
+        61: (name: "눈길 가장자리 13", tileset: "iso_ground", px: (64, 160, 64, 32), diamond: true, cliff: Some("snow")),
+        62: (name: "눈길 가장자리 14", tileset: "iso_ground", px: (128, 160, 64, 32), diamond: true, cliff: Some("snow")),
+        63: (name: "눈길 가장자리 15", tileset: "iso_ground", px: (192, 160, 64, 32), diamond: true, cliff: Some("snow")),
+        64: (name: "벽돌 연석 1", tileset: "iso_ground", px: (256, 160, 64, 32), diamond: true),
+        65: (name: "벽돌 연석 2", tileset: "iso_ground", px: (320, 160, 64, 32), diamond: true),
+        66: (name: "벽돌 연석 3", tileset: "iso_ground", px: (384, 160, 64, 32), diamond: true),
+        67: (name: "벽돌 연석 4", tileset: "iso_ground", px: (448, 160, 64, 32), diamond: true),
+        68: (name: "벽돌 연석 5", tileset: "iso_ground", px: (0, 192, 64, 32), diamond: true),
+        69: (name: "벽돌 연석 6", tileset: "iso_ground", px: (64, 192, 64, 32), diamond: true),
+        70: (name: "벽돌 연석 7", tileset: "iso_ground", px: (128, 192, 64, 32), diamond: true),
+        71: (name: "벽돌 연석 8", tileset: "iso_ground", px: (192, 192, 64, 32), diamond: true),
+        72: (name: "벽돌 연석 9", tileset: "iso_ground", px: (256, 192, 64, 32), diamond: true),
+        73: (name: "벽돌 연석 10", tileset: "iso_ground", px: (320, 192, 64, 32), diamond: true),
+        74: (name: "벽돌 연석 11", tileset: "iso_ground", px: (384, 192, 64, 32), diamond: true),
+        75: (name: "벽돌 연석 12", tileset: "iso_ground", px: (448, 192, 64, 32), diamond: true),
+        76: (name: "벽돌 연석 13", tileset: "iso_ground", px: (0, 224, 64, 32), diamond: true),
+        77: (name: "벽돌 연석 14", tileset: "iso_ground", px: (64, 224, 64, 32), diamond: true),
+        78: (name: "벽돌 연석 15", tileset: "iso_ground", px: (128, 224, 64, 32), diamond: true),
+        // 79~ 풀 눈 경계 — 월드 생성에서 초원 슬롯과 설원 슬롯이 맞닿은 풀 칸 (worldgen.ron seams, 마스크 1~15 순).
+        79: (name: "풀 눈 경계 1", tileset: "iso_ground", px: (192, 224, 64, 32), diamond: true),
+        80: (name: "풀 눈 경계 2", tileset: "iso_ground", px: (256, 224, 64, 32), diamond: true),
+        81: (name: "풀 눈 경계 3", tileset: "iso_ground", px: (320, 224, 64, 32), diamond: true),
+        82: (name: "풀 눈 경계 4", tileset: "iso_ground", px: (384, 224, 64, 32), diamond: true),
+        83: (name: "풀 눈 경계 5", tileset: "iso_ground", px: (448, 224, 64, 32), diamond: true),
+        84: (name: "풀 눈 경계 6", tileset: "iso_ground", px: (0, 256, 64, 32), diamond: true),
+        85: (name: "풀 눈 경계 7", tileset: "iso_ground", px: (64, 256, 64, 32), diamond: true),
+        86: (name: "풀 눈 경계 8", tileset: "iso_ground", px: (128, 256, 64, 32), diamond: true),
+        87: (name: "풀 눈 경계 9", tileset: "iso_ground", px: (192, 256, 64, 32), diamond: true),
+        88: (name: "풀 눈 경계 10", tileset: "iso_ground", px: (256, 256, 64, 32), diamond: true),
+        89: (name: "풀 눈 경계 11", tileset: "iso_ground", px: (320, 256, 64, 32), diamond: true),
+        90: (name: "풀 눈 경계 12", tileset: "iso_ground", px: (384, 256, 64, 32), diamond: true),
+        91: (name: "풀 눈 경계 13", tileset: "iso_ground", px: (448, 256, 64, 32), diamond: true),
+        92: (name: "풀 눈 경계 14", tileset: "iso_ground", px: (0, 288, 64, 32), diamond: true),
+        93: (name: "풀 눈 경계 15", tileset: "iso_ground", px: (64, 288, 64, 32), diamond: true),
+        // 1000~ 넓힌 지면 구간 — 동굴 (iso_terrain.py WIDE_GROUNDS, levels/dungeon).
+        1000: (name: "동굴 바닥", tileset: "iso_ground", px: (128, 288, 64, 32), diamond: true, cliff: Some("cave")),
+        1001: (name: "동굴 바닥 2", tileset: "iso_ground", px: (192, 288, 64, 32), diamond: true, cliff: Some("cave")),
+        1002: (name: "동굴 이끼", tileset: "iso_ground", px: (256, 288, 64, 32), diamond: true, cliff: Some("cave")),
+        1003: (name: "동굴 결정", tileset: "iso_ground", px: (320, 288, 64, 32), diamond: true, cliff: Some("cave")),
+        // 아이소 마름모 — 화면에서 그림 크기로 보이는 땅 위 사각형에 붙인다 (diamond). 아이소 존(칸 √2 m) 전용.
+        // 아이소 마름모 — 화면에서 그림 크기로 보이는 땅 위 사각형에 붙인다 (diamond). 아이소 존(칸 √2 m) 전용.
+        // 아이소 마름모 — 화면에서 그림 크기로 보이는 땅 위 사각형에 붙인다 (diamond). 아이소 존(칸 √2 m) 전용.
     },
 
     // 서서 그려지는 정적 오브젝트. 칸 중심에 발을 딛는다.
@@ -48,5 +143,40 @@
         106: (name: "소나무", tileset: "worldcanvas", px: (96, 0, 24, 48)),
         107: (name: "바위", tileset: "worldcanvas", px: (0, 64, 16, 12)),
         108: (name: "덤불", tileset: "worldcanvas", px: (16, 64, 20, 13)),
+        // 아이소 소품 — 3D 모형 (foot = 그림 아래끝에서 발 위치까지 px, light = 그림 속 광원).
+        120: (name: "참나무", tileset: "iso_props", px: (0, 0, 66, 109), foot: 13),
+        121: (name: "소나무", tileset: "iso_props", px: (66, 0, 80, 106), foot: 14),
+        122: (name: "목조 집", tileset: "iso_props", px: (146, 0, 186, 199), foot: 62),
+        123: (name: "울타리 (X)", tileset: "iso_props", px: (332, 0, 59, 63), foot: 18),
+        124: (name: "울타리 (Y)", tileset: "iso_props", px: (391, 0, 59, 63), foot: 18),
+        125: (name: "바위", tileset: "iso_props", px: (450, 0, 43, 39), foot: 13),
+        126: (name: "덤불", tileset: "iso_props", px: (0, 199, 38, 42), foot: 11),
+        127: (name: "가로등", tileset: "iso_props", px: (38, 199, 78, 80), foot: 10, light: Some((at: (47, 25), color: (1.0, 0.78, 0.45), radius: 4.8, intensity: 1.5))),
+        128: (name: "나무 상자", tileset: "iso_props", px: (116, 199, 54, 47), foot: 14),
+        129: (name: "통", tileset: "iso_props", px: (170, 199, 40, 51), foot: 15),
+        130: (name: "눈 소나무", tileset: "iso_props", px: (210, 199, 80, 106), foot: 14),
+        131: (name: "눈 바위", tileset: "iso_props", px: (290, 199, 43, 41), foot: 13),
+        132: (name: "눈 덮인 집", tileset: "iso_props", px: (0, 305, 186, 199), foot: 62, light: Some((at: (72, 128), color: (1.0, 0.72, 0.42), radius: 2.6, intensity: 0.9))),
+        133: (name: "벽돌 집", tileset: "iso_props", px: (186, 305, 168, 222), foot: 66, light: Some((at: (115, 137), color: (1.0, 0.72, 0.42), radius: 3.4, intensity: 1.0))),
+        134: (name: "눈사람", tileset: "iso_props", px: (354, 305, 34, 58), foot: 6),
+        135: (name: "분수", tileset: "iso_props", px: (388, 305, 78, 78), foot: 35),
+        136: (name: "벤치", tileset: "iso_props", px: (466, 305, 50, 54), foot: 15),
+        137: (name: "절벽 위 (+X)", tileset: "iso_props", px: (516, 305, 69, 80), foot: 17),
+        138: (name: "절벽 위 (-Y)", tileset: "iso_props", px: (0, 527, 69, 80), foot: 17),
+        139: (name: "절벽 (+X)", tileset: "iso_props", px: (69, 527, 69, 69), foot: 17),
+        140: (name: "절벽 (-Y)", tileset: "iso_props", px: (138, 527, 69, 69), foot: 17),
+        141: (name: "계단 (+X)", tileset: "iso_props", px: (207, 527, 84, 75), foot: 23),
+        142: (name: "계단 (+Y)", tileset: "iso_props", px: (291, 527, 84, 93), foot: 29),
+        143: (name: "계단 (-X)", tileset: "iso_props", px: (375, 527, 84, 93), foot: 29),
+        144: (name: "계단 (-Y)", tileset: "iso_props", px: (0, 620, 84, 75), foot: 23),
+        145: (name: "눈 절벽 위 (+X)", tileset: "iso_props", px: (84, 620, 69, 80), foot: 17),
+        146: (name: "눈 절벽 위 (-Y)", tileset: "iso_props", px: (153, 620, 69, 80), foot: 17),
+    },
+    // 절벽 묶음 (아이소 높이) — 면 (+X 를 보는 면, -Y 를 보는 면) · 계단 (오르는 방향 +X, +Y, -X, -Y). 지면 그림의 cliff 로 고른다.
+    cliffs: {
+        "default": (top: (137, 138), rock: (139, 140), stairs: (141, 142, 143, 144)),
+        "snow": (top: (145, 146), rock: (139, 140), stairs: (141, 142, 143, 144)),
+        // 동굴 — 위 칸도 맨 바위 (풀·눈 덮개 없음). 지면 1000~1003 이 쓴다.
+        "cave": (top: (139, 140), rock: (139, 140), stairs: (141, 142, 143, 144)),
     },
 )

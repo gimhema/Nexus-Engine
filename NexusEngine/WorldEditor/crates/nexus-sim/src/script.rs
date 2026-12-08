@@ -17,6 +17,8 @@
 use std::fmt::Debug;
 use std::time::Duration;
 
+use nexus_core::Entity;
+
 use crate::authority::{Event, Intent};
 use crate::world::SimWorld;
 
@@ -28,6 +30,13 @@ pub trait ScriptHost: Debug {
     /// 쌓인 스크립트 메시지(`print`·오류)를 꺼낸다. 화면에 띄우는 것은 호출한 쪽의 일이다.
     fn drain_log(&mut self) -> Vec<ScriptLog> {
         Vec::new()
+    }
+
+    /// 플레이 중에 생긴 유닛(월드 생성 마커 등)에 스크립트를 붙인다 — `script` 는 호스트가 읽은 스크립트
+    /// 이름(데이터의 경로). 그런 스크립트가 없으면 `false`. 시뮬레이션은 이름만 넘긴다(언어를 모른다).
+    fn attach_named(&mut self, unit: Entity, script: &str) -> bool {
+        let _ = (unit, script);
+        false
     }
 }
 

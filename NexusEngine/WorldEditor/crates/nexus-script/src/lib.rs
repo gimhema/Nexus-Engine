@@ -389,6 +389,16 @@ impl RhaiHost {
 }
 
 impl ScriptHost for RhaiHost {
+    fn attach_named(&mut self, unit: Entity, script: &str) -> bool {
+        match self.scripts.iter().position(|s| s.name == script) {
+            Some(i) => {
+                self.attach(unit, ScriptId(i));
+                true
+            }
+            None => false,
+        }
+    }
+
     fn run(&mut self, world: &SimWorld, dt: Duration, events: &[Event], out: &mut Vec<Intent>) {
         if self.attached.is_empty() && self.calls.is_empty() {
             return;

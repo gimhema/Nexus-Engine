@@ -108,6 +108,8 @@ pub(crate) struct UiModel<'a> {
     pub(crate) stats: FrameStats,
     /// 플레이 중이면 `Some` — 패널이 편집 대신 게임 상태를 보여 준다.
     pub(crate) play: Option<&'a PlaySession>,
+    /// 칸 높이를 실제 높이로 그리는 시점(아이소) — 포인터가 언덕 위 칸을 집도록 높이를 따라 찾는다.
+    pub(crate) elevated: bool,
     /// 에디터 패널을 숨기고 있다 (F9) — HUD 만 남는다 (P5).
     pub(crate) hide_panels: bool,
     /// 게임 실행 파일 (T7) — 메뉴와 편집 단축키가 없다.
@@ -1572,6 +1574,11 @@ fn play_sandbox(ui: &mut egui::Ui, play: &PlaySession, actions: &mut UiActions) 
         }
     }
     ui.monospace(world.join("  ·  "));
+    // 생성 월드 — 지금 선 슬롯(리전 종류·월드)과 지금까지 놓인 슬롯 수.
+    let generated = play.generated_text();
+    if !generated.is_empty() {
+        ui.monospace(format!("생성 월드 {generated}"));
+    }
     ui.weak(format!(
         "Q 부수기 · E 놓기 ({}) · R 통과 속성 바꾸기",
         crate::play::collision_name(play.collision())
@@ -2553,6 +2560,7 @@ fn viewport(
         let rect = ui.max_rect();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let ppp = ui.ctx().pixels_per_point();
+        let (scene, elevated) = (model.scene, model.elevated);
         let camera = &mut *model.camera;
 
         // 논리 포인트 → 물리 픽셀. 씬 렌더러와 카메라는 물리 픽셀 기준이다.
@@ -2566,10 +2574,12 @@ fn viewport(
         camera.viewport = (px[2], px[3]);
 
         let to_world = |camera: &Camera2d, pos: egui::Pos2| {
-            camera.screen_to_world(Vec2::new(
-                (pos.x - rect.min.x) * ppp,
-                (pos.y - rect.min.y) * ppp,
-            ))
+            let screen = Vec2::new((pos.x - rect.min.x) * ppp, (pos.y - rect.min.y) * ppp);
+            if elevated {
+                crate::terrain::pick(camera, &scene.tiles, screen)
+            } else {
+                camera.screen_to_world(screen)
+            }
         };
 
         // ── 카메라 ──────────────────────────────────────────────────────

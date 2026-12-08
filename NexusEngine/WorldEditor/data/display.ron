@@ -39,10 +39,13 @@
         100: (
             name: "슬라임",
             sheet: "assets/third_party/slime-garakh/monster.sheet.ron",
+            // 아이소 — 3D 모형 8방향 (WorldCanvas/tools/iso_slime.py → sprites/iso_slime.canvas).
+            views: {"Iso": "assets/worldcanvas/iso_slime.sheet.ron"},
         ),
         101: (
             name: "늪 슬라임",
             sheet: "assets/third_party/slime-garakh/monster.sheet.ron",
+            views: {"Iso": "assets/worldcanvas/iso_slime.sheet.ron"},
             // 시트를 공유하되 색만 달리한다 (명시한 색은 컬러 시트에도 곱해진다).
             //
             // ⚠ 곱하기라 **어둡게·탁하게만** 된다 — 초록 그림에 빨강을 곱해도 빨개지지 않고
@@ -61,11 +64,13 @@
         106: (
             name: "동굴 슬라임",
             sheet: "assets/third_party/slime-garakh/monster.sheet.ron",
+            views: {"Iso": "assets/worldcanvas/iso_slime.sheet.ron"},
             tint: (0.7, 0.8, 1.0),
         ),
         104: (
             name: "슬라임 왕",
             sheet: "assets/third_party/slime-garakh/monster.sheet.ron",
+            views: {"Iso": "assets/worldcanvas/iso_slime.sheet.ron"},
             tint: (1.0, 0.8, 0.45),
             profile: "동굴 깊은 곳의 우두머리. 쓰러뜨리면 나가는 문이 열린다.",
         ),
@@ -110,6 +115,10 @@
         4001: (name: "흙 블록", color: (0.55, 0.38, 0.22)),
         4002: (name: "나무 판자", color: (0.78, 0.58, 0.34)),
         910: (name: "돌 조각", color: (0.6, 0.6, 0.62)),
+        920: (name: "통나무", color: (0.55, 0.38, 0.20)),
+        921: (name: "풀", color: (0.40, 0.70, 0.30)),
+        922: (name: "가문비 통나무", color: (0.48, 0.40, 0.30)),
+        923: (name: "얼음 결정", color: (0.70, 0.88, 1.0)),
     },
 
     // 낮과 밤 — 색은 sRGB (0~1). 한낮에는 조명을 켜지 않는다(그림 색 그대로). 해 질 녘·새벽 twilight_hours 동안
@@ -200,6 +209,10 @@
     blocks: {
         1: (name: "흙", color: (0.55, 0.38, 0.22)),
         2: (name: "나무 판자", color: (0.78, 0.58, 0.34)),
+        3: (name: "참나무", color: (0.45, 0.32, 0.18)),
+        4: (name: "덤불", color: (0.30, 0.55, 0.25)),
+        5: (name: "눈 소나무", color: (0.35, 0.45, 0.40)),
+        6: (name: "눈 바위", color: (0.80, 0.85, 0.92)),
         9: (name: "기반암", color: (0.25, 0.25, 0.28)),
     },
     // 날씨 이름과 하늘에 곱할 색 (sRGB, 낮·밤 색에 더 곱해진다).
@@ -210,6 +223,7 @@
     },
     biomes: {
         1: (name: "들판"),
+        2: (name: "설원"),
     },
     traits: {
         1: (name: "사냥꾼", description: "무엇이든 쓰러뜨릴 때마다 손이 익는다 — 레벨마다 공격 +1."),

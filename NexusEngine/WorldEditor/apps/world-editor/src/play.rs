@@ -648,6 +648,10 @@ pub(crate) struct PlaySession {
     collision: nexus_sim::Collision,
     /// 저장 파일의 존별 지형 차분 — 다른 존의 것은 그대로 들고 있다가 다시 저장한다.
     terrain: std::collections::BTreeMap<String, crate::save_file::TerrainDiff>,
+    /// 생성 중인 월드 (`worldgen` 레벨) — 플레이어 둘레에 시야 밖에서 슬롯을 붙인다. 그림 층도 여기에.
+    generated: Option<crate::worldgen::GenWorld>,
+    /// 저장 파일의 생성 월드 — 다른 레벨에서 저장해도 잃지 않게 들고 있다.
+    saved_world: Option<crate::worldgen::WorldSave>,
     /// 플레이용 맵이 씬 맵에서 밀린 칸 수 — 0 이면 그림 층과 같은 좌표라 시뮬레이션 맵을 그대로 그린다.
     tile_shift: (i32, i32),
     /// 레벨의 게임 모드 이름 (자유·보스레이드·생존).
@@ -898,7 +902,9 @@ impl PlaySession {
             editor_camera,
             data,
             collision: nexus_sim::Collision::Solid,
+            saved_world: options.save.as_ref().and_then(|s| s.world.clone()),
             terrain,
+            generated: None,
             tile_shift,
             mode: "자유",
         };
@@ -962,6 +968,20 @@ impl PlaySession {
         };
         let line = format!("놓을 통과 속성: {}", collision_name(self.collision));
         self.note(line);
+    }
+
+    /// 플레이어 가방에 아이템을 넣는다 — 에디터 스크립트 `give` (확인용 설정 작업).
+    pub(crate) fn give(&mut self, item: u32, count: u32) {
+        let player = self.player;
+        if !self
+            .auth
+            .world_mut()
+            .give_item(player, nexus_sim::ItemId(item), count)
+        {
+            self.note(format!(
+                "아이템 {item} 을(를) 넣지 못했습니다 (없는 번호이거나 가방이 가득)"
+            ));
+        }
     }
 
     /// `at`(월드 m) 칸을 친다.
@@ -1125,10 +1145,19 @@ impl PlaySession {
     }
 
     /// 플레이 시점을 정한다 — 레벨 파일의 `view`. 횡스크롤이면 중력도 켠다 (설정 작업).
+    ///
+    /// 아이소에서는 번호 없는 막힌 칸을 부술 수 없다 — 그 칸은 흙이 아니라 물·집·나무가 선 자리다
+    /// (그림 층의 오브젝트가 막는다). 아이소에서 부술 수 있는 것은 블록 번호가 적힌 칸과 플레이어가 놓은 칸뿐.
     pub(crate) fn set_view(&mut self, view: ViewMode) {
         self.view = view;
         let physics = view.platformer().then(|| self.data.platformer());
         self.auth.world_mut().set_platformer(physics);
+        let natural = if view.elevated() {
+            None
+        } else {
+            self.data.natural_block()
+        };
+        self.auth.world_mut().set_natural_block(natural);
     }
 
     /// 이 레벨에서 낮·밤이 흐르게 한다 — 레벨 파일의 `day_night` (설정 작업). 끄면 시각은 멈춰 있고 저장에 그대로 실린다.
@@ -1813,6 +1842,183 @@ impl PlaySession {
             time_of_day: Some(self.hour()),
             traits: u.map(|u| u.trait_states().collect()).unwrap_or_default(),
             terrain,
+            world: self
+                .generated
+                .as_ref()
+                .map(crate::worldgen::GenWorld::save)
+                .or_else(|| self.saved_world.clone()),
+        }
+    }
+
+    // ── 생성 월드 (`worldgen`) ───────────────────────────────────────────────
+
+    /// 생성 월드를 맡긴다 (설정 작업 — `PlaySession::start` 바로 뒤). 시작 슬롯의 바이옴으로 맞춘다.
+    pub(crate) fn set_generated(&mut self, gen_world: crate::worldgen::GenWorld) {
+        self.generated = Some(gen_world);
+        self.spawn_generated_markers();
+        self.follow_biome();
+    }
+
+    /// 새로 놓인 슬롯의 마커를 세운다 — NPC·몬스터 무리는 액터로, 포털은 구역으로 (존 마커와 같은 규칙).
+    /// 액터 스크립트도 존 마커처럼 붙인다(`ScriptHost::attach_named`).
+    fn spawn_generated_markers(&mut self) {
+        use crate::map_piece::MarkerKind;
+        let Some(markers) = self
+            .generated
+            .as_mut()
+            .map(crate::worldgen::GenWorld::take_markers)
+        else {
+            return;
+        };
+        for (pos, m) in markers {
+            match m.kind {
+                MarkerKind::Portal => {
+                    let i = self
+                        .portal_levels
+                        .iter()
+                        .position(|l| *l == m.level)
+                        .unwrap_or_else(|| {
+                            self.portal_levels.push(m.level.clone());
+                            self.portal_levels.len() - 1
+                        });
+                    let tile = self.world().tiles().tile_size();
+                    self.auth.world_mut().add_portal(PortalDef {
+                        center: pos,
+                        radius: tile * 0.5,
+                        travel: PORTAL_TRAVEL_BASE + u32::try_from(i).unwrap_or(0),
+                        pos: Vec2::new(m.to.0, m.to.1),
+                        requires: Condition::Always,
+                    });
+                }
+                MarkerKind::Npc | MarkerKind::Monster => {
+                    let kind = if m.kind == MarkerKind::Npc {
+                        ItemKind::Npc
+                    } else {
+                        ItemKind::Monster
+                    };
+                    let actor = self.data.resolve_actor(ActorId::new(m.actor), kind);
+                    let area = crate::scene::SpawnArea {
+                        count: m.count.clamp(1, crate::scene::MAX_SPAWN_COUNT),
+                        radius: if m.count > 1 { 2.0 } else { 0.0 },
+                    };
+                    for p in area.points(pos) {
+                        let tiles = self.world().tiles();
+                        let p = if tiles
+                            .get(tiles.world_to_tile(p))
+                            .is_some_and(|t| t.walkable)
+                        {
+                            p
+                        } else {
+                            pos
+                        };
+                        let def = self.data.unit_def(actor);
+                        let unit = self.auth.world_mut().spawn_unit(p, 0.0, def);
+                        // 액터 스크립트 — 존 마커와 같이 (다음 tick 에 on_spawn).
+                        if let Some(path) = self.data.actor_script(actor)
+                            && let Some(host) = self.auth.script_host_mut()
+                            && !host.attach_named(unit, path)
+                        {
+                            self.alerts
+                                .push(format!("생성 마커 액터의 스크립트 {path} 를 붙일 수 없음"));
+                        }
+                        self.labels.insert(
+                            unit,
+                            Label {
+                                name: self.data.actor_type_name(nexus_sim::ActorType(actor.raw())),
+                                actor,
+                                tint: self.data.actor_look(actor).map_or(NO_TINT, ActorLook::tint),
+                                fallback: kind.color(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// 생성 월드 레벨인가 — 그러면 명시적으로 저장할 때만 저장한다.
+    pub(crate) fn is_generated(&self) -> bool {
+        self.generated.is_some()
+    }
+
+    /// 한 프레임의 일 — 화면에 보이는 빈 슬롯은 지금 다 채우고(검은 월드 끝이 보이지 않게), 시야(`view`) 밖
+    /// 슬롯을 하나 미리 깐다. 새 슬롯의 마커를 세우고 선 자리의 바이옴을 따른다.
+    pub(crate) fn grow_world(&mut self, view: (Vec2, Vec2)) {
+        let Some(player) = self.world().unit(self.player).map(Unit::pos) else {
+            return;
+        };
+        let Some(gen_world) = self.generated.as_mut() else {
+            return;
+        };
+        if gen_world.grow(self.auth.world_mut().tiles_mut(), player, view) > 0 {
+            self.spawn_generated_markers();
+        }
+        self.follow_biome();
+    }
+
+    /// 플레이어가 선 슬롯의 바이옴으로 — 월드가 바뀌면 날씨도 그 바이옴에서 다시 굴린다.
+    fn follow_biome(&mut self) {
+        let Some(player) = self.world().unit(self.player).map(Unit::pos) else {
+            return;
+        };
+        let Some(biome) = self
+            .generated
+            .as_ref()
+            .and_then(|g| g.biome_at(self.world().tiles(), player))
+        else {
+            return;
+        };
+        if self.world().biome() != Some(biome) {
+            self.auth.world_mut().set_biome(Some(biome));
+        }
+    }
+
+    /// 생성 월드의 지면 그림 — 씬 대신 이것을 그린다.
+    pub(crate) fn generated_art(&self) -> Option<&crate::terrain::ArtLayer> {
+        self.generated.as_ref().map(|g| &g.art)
+    }
+
+    /// 생성 월드의 오브젝트 — **바뀐 칸(부순 바위·광석)의 것은 뺀다**.
+    pub(crate) fn generated_props(&self) -> Option<crate::terrain::ArtLayer> {
+        let g = self.generated.as_ref()?;
+        let changed: std::collections::BTreeSet<_> =
+            self.world().tile_changes().map(|(c, _)| c).collect();
+        Some(
+            g.props
+                .iter()
+                .filter(|(c, _)| !changed.contains(c))
+                .map(|(c, id)| (*c, *id))
+                .collect(),
+        )
+    }
+
+    /// 플레이 패널 한 줄 — `"사냥터 · 월드 2 (슬롯 14 · 월드 2개)"`. 생성 월드가 아니면 빈 글.
+    pub(crate) fn generated_text(&self) -> String {
+        let (Some(g), Some(me)) = (
+            self.generated.as_ref(),
+            self.world().unit(self.player).map(Unit::pos),
+        ) else {
+            return String::new();
+        };
+        // 노드는 두 속성(출발 ↔ 도착 바이옴)을 함께 적는다.
+        let bridge = g
+            .bridge_at(self.world().tiles(), me)
+            .map(|(from, to)| {
+                let name = |b| self.data.biome_name(nexus_sim::BiomeId(b));
+                if from == to {
+                    format!(" {}", name(from))
+                } else {
+                    format!(" {}↔{}", name(from), name(to))
+                }
+            })
+            .unwrap_or_default();
+        match g.describe(self.world().tiles(), me) {
+            Some((kind, world)) => format!(
+                "{kind}{bridge} · 월드 {world} (슬롯 {} · 월드 {}개)",
+                g.slot_count(),
+                g.world_count()
+            ),
+            None => String::new(),
         }
     }
 
@@ -2990,9 +3196,15 @@ impl PlaySession {
             uv: UvRect::FULL,
             texture: TextureId::WHITE,
         };
+        // 아이소는 막힌 블록을 상자로(`terrain::build_blocks_iso`), 발판은 높은 칸으로(`build_raised`) 그린다 —
+        // 여기서는 땅에 깔리는 배경 블록만.
+        let elevated = self.view.elevated();
         for (c, t) in world.tile_changes() {
             let center = tiles.tile_center(c);
             if center.cmplt(lo - pad).any() || center.cmpgt(hi + pad).any() || t.block.is_none() {
+                continue;
+            }
+            if elevated && (!t.walkable || t.level >= 1) {
                 continue;
             }
             let Some(mut color) = self.data.block_color(t.block) else {
@@ -3013,7 +3225,10 @@ impl PlaySession {
             };
             out.push(rect(at, sz, BIAS_ITEM - DEPTH_LAYER, color));
         }
-        // 부수는 중 — 남은 만큼 어두운 띠가 칸을 덮는다.
+        // 부수는 중 — 남은 만큼 어두운 띠가 칸을 덮는다. 아이소는 칸 윗면에 (`dig_marks`).
+        if elevated {
+            return;
+        }
         let me = world.unit(self.player);
         if let Some(me) = me {
             let reach = world.reach() + size;
@@ -3036,6 +3251,37 @@ impl PlaySession {
         }
     }
 
+    /// 아이소 — 처음과 달라진 **막힌 블록** 칸과 그 블록 색 (`terrain::build_blocks_iso` 가 상자로 그린다).
+    pub(crate) fn iso_blocks(&self) -> Vec<(nexus_sim::TileCoord, [f32; 4])> {
+        self.world()
+            .tile_changes()
+            .filter(|(_, t)| !t.walkable && !t.block.is_none())
+            .filter_map(|(c, t)| Some((c, self.data.block_color(t.block)?)))
+            .collect()
+    }
+
+    /// 플레이어 손이 닿는 범위에서 부수는 중인 칸과 진행도 (0~1).
+    pub(crate) fn dig_marks(&self) -> Vec<(nexus_sim::TileCoord, f32)> {
+        let world = self.world();
+        let tiles = world.tiles();
+        let Some(me) = world.unit(self.player) else {
+            return Vec::new();
+        };
+        let reach = world.reach() + tiles.tile_size();
+        let c0 = tiles.world_to_tile(me.pos() - Vec2::splat(reach));
+        let c1 = tiles.world_to_tile(me.pos() + Vec2::splat(reach));
+        let mut out = Vec::new();
+        for y in c0.y..=c1.y {
+            for x in c0.x..=c1.x {
+                let c = nexus_sim::TileCoord::new(x, y);
+                if let Some((hits, needed)) = world.dig_progress(c) {
+                    out.push((c, hits as f32 / needed.max(1) as f32));
+                }
+            }
+        }
+        out
+    }
+
     /// 지면 층 — 땅의 아이템, 이동 경로, 공격 대상 표시.
     pub(crate) fn build_ground(
         &self,
@@ -3045,8 +3291,43 @@ impl PlaySession {
         out: &mut Vec<RenderCommand>,
     ) {
         let world = self.world();
+        self.push_items(px, false, out);
 
+        // 포털 (R6) — 들어갈 수 있으면 보라, 입장 조건이 맞지 않으면 회색.
+        for p in world.portals() {
+            let color = if world.check(&p.requires, self.player) {
+                PORTAL_COLOR
+            } else {
+                PORTAL_LOCKED_COLOR
+            };
+            crate::push_ring(p.center, p.radius, 3.0 * px, BIAS_PATH, color, out);
+            crate::push_ring(
+                p.center,
+                (p.radius - 4.0 * px).max(0.0),
+                px,
+                BIAS_PATH,
+                color,
+                out,
+            );
+        }
+        self.build_ground_marks(camera, alpha, px, out);
+    }
+
+    /// 높은 칸(아이소 언덕) 위의 땅 아이템 — 오브젝트 층에서 그 높이로. 지면 층에 두면 언덕에 가린다.
+    pub(crate) fn build_raised_items(&self, px: f32, out: &mut Vec<RenderCommand>) {
+        if self.view.elevated() {
+            self.push_items(px, true, out);
+        }
+    }
+
+    /// 땅의 아이템 마름모 — `raised` 면 높은 칸 위의 것만, 아니면 나머지만.
+    fn push_items(&self, px: f32, raised: bool, out: &mut Vec<RenderCommand>) {
+        let world = self.world();
         for (_, g) in world.ground_items() {
+            let z = self.ground_z(g.pos);
+            if (z > 0.0) != raised {
+                continue;
+            }
             // 사라지기 전 마지막 몇 초는 깜빡인다 — 시뮬레이션 시계 기준이라 fps 와 무관하다.
             if let Some(left) = world.ground_item_time_left(g)
                 && left < ITEM_BLINK_BEFORE
@@ -3068,7 +3349,7 @@ impl PlaySession {
                     center: g.pos,
                     size: Vec2::splat(size + grow),
                     rotation: diamond,
-                    z: 0.0,
+                    z,
                     depth_bias: bias,
                     color,
                     uv: UvRect::FULL,
@@ -3076,25 +3357,17 @@ impl PlaySession {
                 });
             }
         }
+    }
 
-        // 포털 (R6) — 들어갈 수 있으면 보라, 입장 조건이 맞지 않으면 회색.
-        for p in world.portals() {
-            let color = if world.check(&p.requires, self.player) {
-                PORTAL_COLOR
-            } else {
-                PORTAL_LOCKED_COLOR
-            };
-            crate::push_ring(p.center, p.radius, 3.0 * px, BIAS_PATH, color, out);
-            crate::push_ring(
-                p.center,
-                (p.radius - 4.0 * px).max(0.0),
-                px,
-                BIAS_PATH,
-                color,
-                out,
-            );
-        }
-
+    /// 경로 미리보기·공격 대상 표시 (지면).
+    fn build_ground_marks(
+        &self,
+        camera: &Camera2d,
+        alpha: f32,
+        px: f32,
+        out: &mut Vec<RenderCommand>,
+    ) {
+        let world = self.world();
         if let Some(me) = world.unit(self.player) {
             // 남은 경로 — 지금 그려지는 위치에서 시작한다.
             let mut from = me.render_pos(alpha);
@@ -3118,6 +3391,15 @@ impl PlaySession {
                 TARGET_COLOR,
                 out,
             );
+        }
+    }
+
+    /// 발이 딛는 땅의 높이 (m) — 아이소는 칸 높이 레벨을 실제 높이로 그린다 (terrain.rs 「높이」).
+    pub(crate) fn ground_z(&self, at: Vec2) -> f32 {
+        if self.view.elevated() {
+            crate::terrain::height_at(self.world().tiles(), at)
+        } else {
+            0.0
         }
     }
 
@@ -3179,8 +3461,9 @@ impl PlaySession {
                 (None, Some(skin)) => Look { tint: skin, ..look },
                 _ => look,
             };
+            let at = u.render_pos(alpha);
             body.push(
-                u.render_pos(alpha),
+                at.extend(self.ground_z(at)),
                 look,
                 &parts,
                 animator,
@@ -3194,7 +3477,7 @@ impl PlaySession {
             let at = p.prev_pos().lerp(p.pos(), alpha);
             let side = (8.0 * px).max(0.25);
             out.push(RenderCommand::DrawSprite {
-                pos: at.extend(0.8),
+                pos: at.extend(0.8 + self.ground_z(at)),
                 size: Vec2::splat(side),
                 anchor: nexus_render::SpriteAnchor::Center,
                 depth_bias: BIAS_SPRITE,
@@ -3231,8 +3514,8 @@ impl PlaySession {
             let height = sprites.map_or(NO_SHEET_HEIGHT, |s| {
                 self.body_and_parts(unit, &[], None, s).0.height(px)
             });
-            let above = height + GAP_PX * px;
             let at = u.render_pos(alpha);
+            let above = height + GAP_PX * px + self.ground_z(at);
             let ratio = u.hp() as f32 / u.max_hp() as f32;
             let full = WIDTH_PX * px;
             let color = if ratio <= 0.3 { BAR_HP_LOW } else { BAR_HP };
@@ -4998,8 +5281,8 @@ mod tests {
             PlayOptions::default(),
         )
         .unwrap();
-        // 마을은 횡스크롤 레벨이다 (levels/village.level.ron).
-        s.set_view(ViewMode::Side);
+        // 마을의 시점은 레벨 파일대로 (levels/village.level.ron — 2026-12-08 부터 아이소).
+        s.set_view(crate::level::Levels::load().0.view_of("village"));
         s
     }
 
@@ -5034,9 +5317,10 @@ mod tests {
         let RenderCommand::AddLight(light) = cmds[1] else {
             panic!("{cmds:?}")
         };
+        // 횡스크롤은 몸 한가운데(발보다 위), 다른 시점은 발 자리 — `DayNightLook::light_center`.
         assert!(
-            (light.pos.x - feet.x).abs() < 1e-4 && light.pos.y > feet.y,
-            "몸 한가운데"
+            (light.pos.x - feet.x).abs() < 1e-4 && light.pos.y >= feet.y,
+            "플레이어를 따라간다"
         );
 
         // 저장 → 집 안(시계 없음)에서는 멈춰 있다가 그대로 저장된다.
@@ -5116,7 +5400,7 @@ mod tests {
     // ── 포털 (R6) ─────────────────────────────────────────────────────────
 
     /// 이 존 파일로 새 게임 — 지금 레벨과 레벨별 입장 조건을 함께 준다.
-    /// 마을·집 안은 횡스크롤 레벨이라 그 시점(중력)으로 연다.
+    /// 시점은 그 레벨 파일대로 연다 (마을은 아이소, 집 안은 횡스크롤).
     fn in_level(zone: &str, here: &str, requires: &[(&str, Condition)]) -> PlaySession {
         let scene = crate::zone_file::from_ron(zone).expect("존");
         let mut s = PlaySession::start(
@@ -5138,7 +5422,7 @@ mod tests {
             },
         )
         .unwrap();
-        s.set_view(ViewMode::Side);
+        s.set_view(crate::level::Levels::load().0.view_of(here));
         s
     }
 
@@ -5194,6 +5478,7 @@ mod tests {
     fn a_portal_to_the_level_you_are_in_moves_you_inside_it() {
         // 지금 레벨을 가리키는 포털은 레벨을 다시 열지 않고 그 자리로 옮긴다.
         let mut s = in_level(VILLAGE, "house", &[]);
+        s.set_view(ViewMode::Iso); // 마을 존이므로 마을 시점 (지금 레벨 이름만 집이라고 속인다)
         assert_eq!(walk_until_travel(&mut s, HOUSE_DOOR), None);
         let pos = s.world().unit(s.player()).unwrap().pos();
         assert!(pos.distance(Vec2::new(-4.0, 0.0)) < 0.01, "{pos}");
@@ -5551,9 +5836,22 @@ mod tests {
     const VILLAGE_ZONE: &str = "zones/village.zone.ron";
 
     fn village_with(save: Option<SaveData>) -> PlaySession {
-        let scene = crate::zone_file::from_ron(include_str!("../../../zones/village.zone.ron"))
-            .expect("마을 존");
-        let mut s = PlaySession::start(
+        let mut s = village_from(include_str!("../../../zones/village.zone.ron"), save);
+        s.set_view(crate::level::Levels::load().0.view_of("village"));
+        s
+    }
+
+    /// 아이소로 옮기기 전의 횡스크롤 마을 (`testdata/`) — 중력·땅 파기 같은 횡스크롤 규칙 시험용.
+    /// 저장 키는 마을 존 그대로다(같은 존의 차분이 오가는지가 시험의 요점).
+    fn side_village_with(save: Option<SaveData>) -> PlaySession {
+        let mut s = village_from(include_str!("testdata/village_side.zone.ron"), save);
+        s.set_view(ViewMode::Side);
+        s
+    }
+
+    fn village_from(zone: &str, save: Option<SaveData>) -> PlaySession {
+        let scene = crate::zone_file::from_ron(zone).expect("마을 존");
+        PlaySession::start(
             &scene,
             Camera2d::default(),
             GameData::embedded(),
@@ -5566,9 +5864,7 @@ mod tests {
                 ..PlayOptions::default()
             },
         )
-        .unwrap();
-        s.set_view(ViewMode::Side);
-        s
+        .unwrap()
     }
 
     fn settle(s: &mut PlaySession, ticks: u32) {
@@ -5580,7 +5876,7 @@ mod tests {
     /// 땅을 파고 블록을 놓으면 그 존의 차분으로 저장되고, 같은 존을 다시 열면 그대로다 (존 파일은 그대로).
     #[test]
     fn digging_and_building_in_the_village_are_saved_per_zone_and_come_back() {
-        let mut s = village_with(None);
+        let mut s = side_village_with(None);
         settle(&mut s, 40);
         let me = s.player();
         let p = s.world().unit(me).unwrap().pos();
@@ -5622,7 +5918,7 @@ mod tests {
         // 저장 파일을 거쳐도 같다.
         let save = crate::save_file::from_ron(&crate::save_file::to_ron(&save)).unwrap();
 
-        let back = village_with(Some(save.clone()));
+        let back = side_village_with(Some(save.clone()));
         let tiles = back.world().tiles();
         assert!(tiles.get(below).unwrap().is_empty());
         assert_eq!(tiles.get(placed), Some(t));
@@ -5695,5 +5991,64 @@ mod tests {
                 .any(|(id, _, known)| id.0 == 11 && *known)
         );
         assert!(!s.fusion_lines()[0].2, "이미 가진 결과는 다시 못 만든다");
+    }
+
+    /// 8×8 존 — (6, 6) 칸(월드 2.5, 2.5)이 번호 없이 저작한 막힌 칸, 플레이어는 (0.5, 0.5).
+    const SMALL_ZONE: &str = "(version: 1, bounds: (min: (-4.0, -4.0), max: (4.0, 4.0)), \
+        tiles: (origin: (-4.0, -4.0), tile_size: 1.0, width: 8, height: 8, \
+        runs: [(y: 6, x: 6, len: 1, walkable: false, level: 0, ramp: false)]), \
+        markers: [(name: \"플레이어\", kind: Player, actor: 0, pos: (0.5, 0.5), size: 0.8, orientation: 0.0)])";
+
+    fn small(view: ViewMode) -> PlaySession {
+        let scene = crate::zone_file::from_ron(SMALL_ZONE).expect("존");
+        let mut s = PlaySession::start(
+            &scene,
+            Camera2d::default(),
+            GameData::embedded(),
+            PlayOptions::default(),
+        )
+        .unwrap();
+        s.set_view(view);
+        s
+    }
+
+    /// 아이소에서 번호 없는 막힌 칸은 땅이 아니라 물·집·나무 자리라 부술 수 없다. 다른 시점은 그대로 흙.
+    #[test]
+    fn iso_does_not_treat_unnumbered_walls_as_diggable_ground() {
+        let wall = nexus_sim::TileCoord::new(6, 6);
+        assert!(small(ViewMode::Quarter).world().block_at(wall).is_some());
+        assert!(small(ViewMode::Side).world().block_at(wall).is_some());
+        assert_eq!(small(ViewMode::Iso).world().block_at(wall), None);
+    }
+
+    /// 아이소에서 놓은 막힌 블록은 상자로 그릴 목록에 오르고, 발판은 한 레벨 높은 칸이 된다.
+    #[test]
+    fn iso_placed_blocks_become_boxes_and_raised_cells() {
+        let mut s = small(ViewMode::Iso);
+        s.give(4001, 5);
+        s.set_collision(nexus_sim::Collision::Solid);
+        s.place_at(Vec2::new(1.5, 0.5));
+        for _ in 0..10 {
+            s.tick(DT, None);
+        }
+        s.set_collision(nexus_sim::Collision::Platform);
+        s.place_at(Vec2::new(0.5, 1.5));
+        for _ in 0..10 {
+            s.tick(DT, None);
+        }
+        let solid = nexus_sim::TileCoord::new(5, 4);
+        assert_eq!(
+            s.iso_blocks().iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            [solid],
+            "{:?}",
+            s.log
+        );
+        let platform = s
+            .render_tiles()
+            .and_then(|m| m.get(nexus_sim::TileCoord::new(4, 5)))
+            .unwrap();
+        assert_eq!((platform.walkable, platform.level), (true, 1));
+        // 놓은 블록은 다시 부술 수 있다 (번호가 적혀 있다)
+        assert_eq!(s.world().block_at(solid), Some(nexus_sim::BlockId(1)));
     }
 }
