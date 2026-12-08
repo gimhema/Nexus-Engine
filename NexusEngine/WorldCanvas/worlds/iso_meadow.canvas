@@ -1,0 +1,45 @@
+canvas 1
+cell 1 1
+
+// 아이소 초원 조각 — 견본. 그림은 WorldEditor terrain.ron 의 아이소 번호를 쓰고(여기서 그리지 않는다),
+// 이 원본은 칸 규칙·높이·지면·오브젝트 배치를 정한다. 문법은 src/world.rs 머리말.
+// 지면 20 풀 · 21 풀 2 · 22 풀 3 · 23 꽃밭 · 24 흙길(가장자리 34~48) · 27 물
+// 오브젝트 120 참나무 · 121 소나무 · 122 목조 집 · 125 바위 · 126 덤불 · 127 가로등
+
+tiles
+    , -  back   ground 20
+    ' -  back   ground 21
+    * -  back   ground 23
+    : -  back   ground 24 edge 34
+    ~ -  solid  ground 27
+    T -  solid  ground 20 prop 120
+    P -  solid  ground 22 prop 121
+    b -  back   ground 20 prop 126
+    r -  solid  ground 21 prop 125
+    L -  solid  ground 20 prop 127
+    h -  solid  ground 20 prop 122
+    x -  solid  ground 20
+    ^ -  back   ground 20 level 1
+    S -  ramp   ground 24
+end
+
+// 북쪽에 언덕(한 레벨) — 흙길에서 계단 두 칸으로 오른다. 서쪽에 집, 남동쪽에 연못.
+map iso_meadow_a
+    ,,,,P,,,,,,,P,,,
+    ,T,,,,,,^^^^,,,,
+    ,,,,,,,,^^^^,P,,
+    ,,hx,,,,^^^^,,,,
+    ,,xx,,,,,SS,,,,,
+    ::::::::::::::::
+    ,,,L,,,,,,,,L,,,
+    ,*,*,,b,,,,~~~,,
+    ,,*,,,,,,,~~~~,,
+    ,,,,r,,,,,,~~,,,
+    ,,T,,,,,b,,,,,T,
+    ,,,,,,,,,,,,,,,,
+end
+
+output
+    image ../../WorldEditor/assets/worldcanvas/world/iso_meadow.png
+    maps  ../../WorldEditor/assets/worldcanvas/world
+end

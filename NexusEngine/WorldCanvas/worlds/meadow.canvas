@@ -1,0 +1,154 @@
+canvas 1
+cell 16 16
+
+// 초원 바이옴 — 월드 원본 견본. 타일 그림 + 맵 조각(한 글자가 한 칸).
+// 문법과 결과물(타일셋 PNG · <맵>.map.ron)은 src/world.rs 머리말.
+// 블록 번호는 WorldEditor rules.ron 의 blocks — 1 흙 · 2 나무 판자 · 9 기반암.
+
+palette
+    D #6b4a2f
+    d #4f3522
+    e #8a6240
+    G #5fa83e
+    g #3f7f2c
+    h #8fd062
+    S #7d7f86
+    s #5a5c63
+    T #a3a6ad
+    W #b8874f
+    w #8a6235
+    X #d9a86c
+    L #9c7246
+    l #6e4e2e
+    B #3d7a3a
+    b #2b5a2a
+    c #5c9e4c
+    F #e8d84a
+    R #d95a6a
+    y #fff2a0
+end
+
+// ── 땅 ──
+
+frame dirt
+    rect 0 0 16 16 D
+    speckle D d 20 1
+    speckle D e 8 2
+end
+
+// 흙 위에 잔디 — 윗면 네 줄만 덮는다 (`~` 는 아래 그대로)
+frame grass = dirt
+    patch 0 0
+        hhGhhGGhhhGhhGGh
+        GGGgGGGGgGGGGgGG
+        gGgggGgGggGgggGg
+        ~g~g~~~g~~g~g~~g
+    end
+end
+
+frame stone
+    rect 0 0 16 16 S
+    speckle S s 22 3
+    speckle S T 10 5
+    line 3 4 6 7 s
+    line 10 9 12 12 s
+end
+
+// ── 발판·사다리 ──
+
+frame plank
+    rect 0 0 16 4 W
+    line 0 0 15 0 X
+    line 0 3 15 3 w
+    px 7 1 w
+    px 7 2 w
+end
+
+frame ladder
+    rect 2 0 2 16 L
+    line 3 0 3 15 l
+    rect 12 0 2 16 L
+    line 13 0 13 15 l
+    rect 4 2 8 1 L
+    line 4 3 11 3 l
+    rect 4 6 8 1 L
+    line 4 7 11 7 l
+    rect 4 10 8 1 L
+    line 4 11 11 11 l
+    rect 4 14 8 1 L
+    line 4 15 11 15 l
+end
+
+// ── 배경 (지나감) ──
+
+frame bush
+    grid
+        ................
+        ................
+        ................
+        ................
+        ................
+        ................
+        ................
+        ................
+        .....ccBc.......
+        ...cBBBBBBc.....
+        ..cBBcBBBBBBc...
+        .cBBBBBBbBBBBc..
+        .BBbBBBBBBbBBBb.
+        .bBBBbBBBBBBbBb.
+        ..bbBBBbbBBBbb..
+        ...bbbbbbbbbb...
+    end
+end
+
+frame flowers
+    grid
+        ................
+        ................
+        ................
+        ................
+        ................
+        ................
+        ................
+        ................
+        ................
+        ....R...........
+        ...RyR.....F....
+        ....R.....FyF...
+        ....g......F....
+        ..g.g..g...g.g..
+        .gGgGg.gG.gGgG.g
+        gGgGGgGgGGgGgGgG
+    end
+end
+
+tiles
+    . -        empty
+    # dirt     solid    block 1
+    g grass    solid    block 1
+    S stone    solid    block 9
+    = plank    platform block 2
+    H ladder   ladder
+    b bush     back
+    f flowers  back
+end
+
+// 언덕 하나 · 발판과 사다리 · 덤불과 꽃. 32×10칸.
+map meadow_a
+    ................................
+    ................................
+    ...................====.........
+    ...................H............
+    ...........ggg.....H............
+    ..b..f....g###g....H...f..b.....
+    gggggggggg#####ggggggggggggggggg
+    ################################
+    ######SSSS#######S##########SSS#
+    SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS
+end
+
+output
+    image ../../WorldEditor/assets/worldcanvas/world/meadow.png
+    maps  ../../WorldEditor/assets/worldcanvas/world
+end

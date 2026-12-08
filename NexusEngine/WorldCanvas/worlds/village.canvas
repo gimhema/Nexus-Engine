@@ -1,0 +1,62 @@
+canvas 1
+cell 1 1
+
+// 마을 (levels/village) — 아이소 맵 조각. 횡스크롤판(git 기록)의 자리를 그대로 옮겼다:
+// 동서 큰길(아래에서 12·13번째 행)이 예전 바닥 y = 0 선이고, 마커·도착 좌표(집 문 -38, 상인 -24, 동굴 입구 38 …)가 그 위에 있다.
+// 존 파일 zones/village.zone.ron 이 이 조각을 원점 (-41, -17), 칸 √2 m 로 놓는다. 서쪽 광장 · 동쪽 들판 · 북동 언덕 · 동쪽 끝 동굴 입구.
+// 지면 20 풀 · 21 풀 2 · 23 꽃밭 · 24 흙길(가장자리 34~) · 26 돌바닥 · 27 물 · 1000 동굴 바닥
+// 오브젝트 120 참나무 · 121 소나무 · 122 집 · 125 바위 · 126 덤불 · 127 가로등 · 135 분수 · 136 벤치
+
+tiles
+    , -  back   ground 20
+    * -  back   ground 23
+    : -  back   ground 24 edge 34
+    # -  back   ground 26
+    G -  solid  ground 26
+    F -  solid  ground 26 prop 135
+    B -  back   ground 26 prop 136
+    L -  solid  ground 26 prop 127
+    T -  solid  ground 20 prop 120
+    P -  solid  ground 21 prop 121
+    b -  back   ground 20 prop 126
+    r -  solid  ground 21 level 1 prop 125
+    h -  solid  ground 20 prop 122
+    x -  solid  ground 20
+    ^ -  back   ground 20 level 1
+    R -  solid  ground 20 level 1 prop 125
+    S -  ramp   ground 24
+    ~ -  solid  ground 27
+    D -  back   ground 1000
+end
+
+map village
+    PTPPTPPTPPTPPTPPTPPTPPTPPTPPTPPTPPTPPTPPTPPbPPTPPTPPTPPTPP
+    T,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,T,,,,,,,,,,,,,,,,,,,,,,,
+    T,,,,,,,,,,,,,,,,,,,,,,,,,,P,,,,,,,,,,,,,,^R^^^^^^^,,,,,,,
+    T,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,^^^^^^^R^,,,,,,,
+    T,,,xxx,,xxx,,,xxx,,,,,,,b,,,,,,P,,,,,,,,,^^^^^^^^^,,,,,,,
+    T,,,hxx,,hxx,,,hxx,,,,,,,,,,,,,PT,,,,,,,,,^^R^^^^^^,,,,,,,
+    T,,,,,,:,,,,,,,,,,,,,,,,,b,,,,,,,,,,,,,,,,^^^^^^^^^,,,,,,,
+    T,,L,,,:L,,,,L,,,,,,L,,,,,,,,,b,,,,,,,,,,,,,,SS,,,P,,rrrrr
+    xx,######GF##########,,,,,,,,,b,,,,,T,,,,,,,,,,,,,,,,rrrrr
+    xx,##B###GG######B###,,,P,,,,,,,,,,,,,,,,,,,,,,,,,,b,rrrrr
+    hx,##################,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,rrrrr
+    :::##################::::::::::::::::::::::::::::::::::Drr
+    :::##################::::::::::::::::::::::::::::::::::Drr
+    T,,##################,,,,,~~~,,,,,,,,,,,,,,,,,,,,,,,,rrrrr
+    T,,##B###########B###,,b,,~~~,T,,,,,,,,,T,*,,,,,,,,b,rrrrr
+    T,,##################,,,,,,*,,,PT,,,,,,,,,,*,,,,P,,,,rrrrr
+    T,,L,,,:L,,,,L,,,,,,L,,,,,,,,*,,,,,,,*,P,b,,,,,,,,,,,rrrrr
+    T,,,,,,:,,,,,,,,,,,,,,,,,,,,,,,T,,,,,*,,,,,*,,,,,*,,*,,,,,
+    T,,,,,,:,,,,,,,,,,,,,,,,,,,,,,,T,,,,,P,,,,b,,,,,,,,,b,,,,,
+    T,,,xxx,,xxx,,,xxx,,,,,,,,,,,,,,,,,,,,T,,,,,,,,,,,,,,*,,,,
+    T,,,hxx,,hxx,,,hxx,,,,,,b,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+    T,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+    T,,,,,,,,,,,,,,,,,,,,,,,P*P,,T,,,,,,,,,,,,*,,,,,,,,,,,,,,,
+    TPPTPPTPPTPPTPPTPPTPPTPPT*PTPPTPPTPPTTPTPbTPPTPPTPPTPPTPPT
+end
+
+output
+    image ../../WorldEditor/assets/worldcanvas/world/village.png
+    maps  ../../WorldEditor/assets/worldcanvas/world
+end

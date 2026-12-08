@@ -1,0 +1,106 @@
+canvas 1
+cell 1 1
+
+// 월드 생성 조각 — 설원 (바이옴 2). WorldEditor data/worldgen.ron 이 이 조각들을 이어 붙인다.
+// 모든 조각은 슬롯 크기 16×12칸. 가운데 열(7·8)과 가운데 행(5·6)에 눈길을 두어 이웃 조각과 길이 이어진다.
+// 초원판은 gen_meadow.canvas — 맵은 같고 tiles 만 다르다(같이 고칠 것).
+// 지면 28 눈 · 29 눈 2 · 30 눈 발자국 · 33 눈길(가장자리 49~) · 31 벽돌 · 27 물
+// 오브젝트 130 눈 소나무 · 131 눈 바위 · 132 눈 덮인 집 · 134 눈사람 · 127 가로등 · 135 분수 · 136 벤치
+
+tiles
+    , -  back   ground 28
+    ' -  back   ground 29
+    * -  back   ground 30
+    : -  back   ground 33 edge 49
+    # -  back   ground 31
+    G -  solid  ground 31
+    F -  solid  ground 31 prop 135
+    B -  back   ground 31 prop 136
+    T -  solid  ground 28 prop 130
+    P -  solid  ground 29 prop 130
+    b -  back   ground 28 prop 134
+    r -  solid  ground 29 prop 131
+    o -  solid  ground 28 prop 131 block 1
+    L -  solid  ground 28 prop 127
+    h -  solid  ground 28 prop 132
+    x -  solid  ground 28
+    ^ -  back   ground 28 level 1
+    R -  solid  ground 28 level 1 prop 131
+    S -  ramp   ground 33
+    ~ -  solid  ground 27
+    // 마커 — 1 상인 · 2 대장장이 · 3 마을 사람 · m 늪 슬라임 무리 · D 던전 포털 (WorldEditor 액터 번호)
+    1 -  back   ground 31 npc 11
+    2 -  back   ground 31 npc 12
+    3 -  back   ground 28 npc 10
+    m -  back   ground 28 monster 101 count 3
+    D -  back   ground 28 level 1 portal dungeon -15 0
+end
+
+// 도시 — 벽돌 광장(분수·벤치), 네 귀퉁이에 눈 덮인 집, 가로등.
+map snow_city
+    ,,,,,,,::,,,,,,,
+    ,hx,3,,::,,,,hx,
+    ,xx,L,,::,,L,xx,
+    ,,,,##1####2##,,
+    ,,,,#B######B#,,
+    ::::####FG####::
+    ::::####GG####::
+    ,,,,#B######B#,,
+    ,,,,##########,,
+    ,hx,L,,::,,L,hx,
+    ,xx,,,,::,,,,xx,
+    ,,,,,,,::,,,,,,,
+end
+
+// 사냥터 — 눈 소나무·눈사람·눈 바위가 흩어진 설원.
+map snow_hunt
+    ,,T,,,,::,,,P,,,
+    ,,,,b,,::,,,,,T,
+    ,P,,m,,::,,b,,,,
+    ,,,,,r,::,,,,P,,
+    ,T,,,,,::,,,,,,,
+    ::::::::::::::::
+    ::::::::::::::::
+    ,,,,,,,::,,T,,,,
+    ,,P,,,,::,,,,,r,
+    ,,,,b,,::,,,m,,,
+    ,T,,,,,::,,P,,b,
+    ,,,,,,,::,,,,,,,
+end
+
+// 던전 입구 — 눈 바위 박힌 언덕, 눈길에서 계단 두 칸으로 오른다.
+map snow_dungeon
+    ,,,,,,,::,,,,,,,
+    ,,r,,^^^^^^^,,,,
+    ,,,,^^^^^^^^^,,,
+    ,,,^^^RR^D^^^,,,
+    ,,,^^^^^^^^^^,r,
+    ::::::::SS::::::
+    ::::::::::::::::
+    ,,r,,,,::,,,,r,,
+    ,,,,,,,::,,,,,,,
+    ,P,,,,,::,,,,,P,
+    ,,,,r,,::,,r,,,,
+    ,,,,,,,::,,,,,,,
+end
+
+// 노드 — 눈 발자국과 캘 수 있는 눈 바위(광석, 블록 1).
+map snow_node
+    ,,,,*,,::,,,,,,,
+    ,*,,,,,::,,,*,,,
+    ,,,,,,,::,*,,,o,
+    ,,b,,*,::,,,,,,,
+    ,,,,,,,::,,,,*,,
+    ::::::::::::::::
+    ::::::::::::::::
+    ,,*,,,,::,,,,,,,
+    ,,,,,o,::,,*,,,,
+    ,*,,,,,::,,,,,*,
+    ,,,,*,,::,,b,,,,
+    ,,,,,,,::,,,,,,,
+end
+
+output
+    image ../../WorldEditor/assets/worldcanvas/world/gen_snow.png
+    maps  ../../WorldEditor/assets/worldcanvas/world
+end

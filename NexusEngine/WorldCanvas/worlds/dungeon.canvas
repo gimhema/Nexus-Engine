@@ -1,0 +1,40 @@
+canvas 1
+cell 1 1
+
+// 슬라임 동굴 (levels/dungeon) — 아이소 맵 조각. 횡스크롤판의 자리를 옮겼다: 스폰 -15 · 동굴 슬라임 -2 · 슬라임 왕 14 ·
+// 나가는 문 -18.5 (모두 예전 바닥 y = 0 선). 존 파일 zones/dungeon.zone.ron 이 원점 (-21, -10.6), 칸 √2 m 로 놓는다.
+// 지면 1000 동굴 바닥 · 1001 동굴 바닥 2 · 1002 동굴 이끼 · 1003 동굴 결정 (넓힌 지면 번호 구간), 바위 125.
+
+tiles
+    . -  back   ground 1000
+    e -  back   ground 1001
+    , -  back   ground 1002
+    * -  back   ground 1003
+    o -  solid  ground 1001 prop 125
+    w -  solid  ground 1001 level 2
+    W -  solid  ground 1000 level 1
+end
+
+map dungeon
+    wwwwwwwwwwwwwwwwwwwwwwwwwwwwww
+    wwwwwwwwwwwwwwwwwwwwwwwwwwwwww
+    wwwwwwwwwwwwwwwwwwwwww,,,,,,,w
+    wwwwwwwwwwwwwwwwwwwwww,o,*,o,w
+    wwwwwwwwwwwwwwww.....w,,,,,,,w
+    w.........wwwwww..o..w*,,,,,,w
+    w..o..................,,,,,,,w
+    ......................,,,,,,*w
+    .e....................,,,,,,,w
+    w.....................,,,,,,,w
+    w......o..ww.......*.w,,,,,,,w
+    wwwwwwwwwwww..o..o...w,,,,,,,w
+    WWWWWWWWWWww....wwwwww,,o,,*,w
+    WWWWWWWWWWWwwwwwwwwwww,,,,,,,w
+    WWWWWWWWWWWWWWWWWWWWWwwwwwwwww
+    WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW
+end
+
+output
+    image ../../WorldEditor/assets/worldcanvas/world/dungeon.png
+    maps  ../../WorldEditor/assets/worldcanvas/world
+end
