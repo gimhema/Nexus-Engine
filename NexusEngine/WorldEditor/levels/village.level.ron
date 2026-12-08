@@ -21,7 +21,24 @@
     pause: Some("pause"),
     loading: Some("loading"),
     loading_ms: 800,
-    view: Side,
+    view: Iso,
     day_night: true,
     biome: 1,
+    backdrop: Some((
+        ground: [
+            21,
+            20,
+        ],
+        props: [
+            121,
+            120,
+            121,
+            125,
+        ],
+        density: 0.8,
+        fog: Some((
+            color: (0.72, 0.78, 0.82),
+            depth: 14.0,
+        )),
+    )),
 )

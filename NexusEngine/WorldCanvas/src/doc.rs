@@ -556,7 +556,8 @@ impl Collision {
         Some(match s {
             "solid" => Self::Solid,
             "platform" => Self::Platform,
-            "ladder" => Self::Ladder,
+            // 아이소에서는 계단 — 같은 칸 뜻(`ramp`)이다.
+            "ladder" | "ramp" => Self::Ladder,
             "back" => Self::Back,
             "empty" => Self::Empty,
             _ => return None,
@@ -576,7 +577,7 @@ impl Collision {
 }
 
 /// `tiles` 블록의 한 줄 — `<문자> <그림|-> <충돌> [block <번호>]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TileKey {
     pub key: u8,
     /// 칸 크기 그림 이름. `None` 이면 그림 없음(`-`).
@@ -584,7 +585,29 @@ pub struct TileKey {
     pub collision: Collision,
     /// WorldEditor `rules.ron` 의 블록 번호 — 부술 수 있는 재료. 0 은 정하지 않음.
     pub block: u16,
+    /// 높이 레벨 (아이소는 실제 높이로 그린다). 0 이면 충돌이 정한다(발판 = 1, 나머지 = 0).
+    pub level: u8,
+    /// WorldEditor `terrain.ron` 의 지면 그림 번호 (아이소 마름모 등). 0 은 없음.
+    pub ground: u16,
+    /// 가장자리 묶음의 첫 번호 — 이웃 바닥이 다른 변이 있으면 `edge + 마스크 - 1` 을 쓴다
+    /// (마스크 1 = -X · 2 = +X · 4 = -Y · 8 = +Y, `terrain.ron` 의 가장자리 번호와 같은 규칙). 0 은 없음.
+    pub edge: u16,
+    /// WorldEditor `terrain.ron` 의 오브젝트 번호 (나무·집 등). 0 은 없음.
+    pub prop: u16,
+    /// 이 칸에 세울 마커 — NPC·몬스터·포털 (월드 생성 조각이 슬롯에 놓일 때 세워진다).
+    pub marker: Option<MarkerDef>,
     pub line: usize,
+}
+
+/// 칸 마커 — `npc N` · `monster N [count N]` · `portal <레벨> <x> <y>`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MarkerDef {
+    /// WorldEditor 액터 번호의 NPC.
+    Npc(u32),
+    /// 몬스터 무리 — 액터 번호와 마리 수.
+    Monster { actor: u32, count: u32 },
+    /// 다른 레벨로 가는 포털 — 도착 위치는 그 레벨의 월드 좌표 (m).
+    Portal { level: String, to: (f32, f32) },
 }
 
 #[derive(Clone, Debug, Default)]

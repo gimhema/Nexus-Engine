@@ -22,7 +22,7 @@
     loading: Some("loading"),
     loading_ms: 600,
     instance: Personal,
-    view: Side,
+    view: Iso,
     clear: Some((
         objectives: [
             Kill(
@@ -39,4 +39,19 @@
         ],
     )),
     mode: Raid,
+    backdrop: Some((
+        ground: [
+            1000,
+            1001,
+        ],
+        props: [
+            125,
+        ],
+        density: 0.5,
+        fog: Some((
+            color: (0.06, 0.05, 0.08),
+            near: 0.3,
+            depth: 6.0,
+        )),
+    )),
 )

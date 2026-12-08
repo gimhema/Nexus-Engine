@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use crate::color::{KEEP, Palette, Rgba, generate_ramp};
 use crate::doc::{
-    AtlasDef, ClipDef, Collision, Document, ImageDef, ImageKind, LightDef, MapDef, Op, OpAt,
-    OutputDef, Ramp, STATES, SheetDef, TileKey, TilesDef, VERSION,
+    AtlasDef, ClipDef, Collision, Document, ImageDef, ImageKind, LightDef, MapDef, MarkerDef, Op,
+    OpAt, OutputDef, Ramp, STATES, SheetDef, TileKey, TilesDef, VERSION,
 };
 use crate::error::{Error, Result};
 
@@ -1034,21 +1034,74 @@ fn parse_atlas(p: &mut Parser<'_>, opened: Line<'_>) -> Result<AtlasDef> {
 fn parse_tiles(p: &mut Parser<'_>, opened: Line<'_>) -> Result<TilesDef> {
     let usage = || {
         format!(
-            "tiles 안에는 `<문자> <그림|-> <충돌> [block <번호>]` — 충돌: {}",
+            "tiles 안에는 `<문자> <그림|-> <충돌> [block N] [level N] [ground N] [edge N] [prop N] \
+             [npc N | monster N [count N] | portal <레벨> <x> <y>]` — 충돌: {} (ramp = ladder)",
             Collision::NAMES.join(" / ")
         )
     };
     let mut keys = Vec::new();
     while let Some(l) = p.block_line(opened, "tiles")? {
         let w = l.words();
-        let block = match w.as_slice() {
-            [_, _, _] => 0,
-            [_, _, _, "block", n] => match uint(&l, n)? {
-                0 => return Err(l.err("block 번호는 1 부터")),
-                n => u16::try_from(n).map_err(|_| l.err(format!("block 번호가 너무 큼: {n}")))?,
-            },
-            _ => return Err(l.err(usage())),
-        };
+        if w.len() < 3 {
+            return Err(l.err(usage()));
+        }
+        // 뒤의 `<이름> <값…>` 들 — 번호 0 은 "없음" 이라 적지 않는다.
+        let (mut block, mut level, mut ground, mut edge, mut prop) = (0u16, 0u8, 0u16, 0u16, 0u16);
+        let (mut marker, mut count) = (None, None);
+        let mut i = 3;
+        while i < w.len() {
+            let key = w[i];
+            let arg = |k: usize| w.get(i + k).copied().ok_or_else(|| l.err(usage()));
+            let positive = |s: &str| -> Result<u32> {
+                match uint(&l, s)? {
+                    0 => Err(l.err(format!("{key} 번호는 1 부터"))),
+                    n => Ok(n),
+                }
+            };
+            let as_u16 =
+                |n: u32| u16::try_from(n).map_err(|_| l.err(format!("{key} 번호가 너무 큼: {n}")));
+            if key == "portal" {
+                let num = |s: &str| -> Result<f32> {
+                    s.parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| l.err(format!("수가 아님: {s}")))
+                };
+                let level = arg(1)?;
+                if !is_name(level) {
+                    return Err(l.err(format!("포털 레벨 이름이 아님: {level}")));
+                }
+                marker = Some(MarkerDef::Portal {
+                    level: level.to_owned(),
+                    to: (num(arg(2)?)?, num(arg(3)?)?),
+                });
+                i += 4;
+                continue;
+            }
+            let n = positive(arg(1)?)?;
+            match key {
+                "block" => block = as_u16(n)?,
+                "ground" => ground = as_u16(n)?,
+                "edge" => edge = as_u16(n)?,
+                "prop" => prop = as_u16(n)?,
+                "level" => {
+                    level = u8::try_from(n)
+                        .ok()
+                        .filter(|v| *v <= 8)
+                        .ok_or_else(|| l.err(format!("level 은 1~8: {n}")))?;
+                }
+                "npc" => marker = Some(MarkerDef::Npc(n)),
+                "monster" => marker = Some(MarkerDef::Monster { actor: n, count: 1 }),
+                "count" => count = Some(n),
+                _ => return Err(l.err(usage())),
+            }
+            i += 2;
+        }
+        match (&mut marker, count) {
+            (Some(MarkerDef::Monster { count: c, .. }), Some(n)) => *c = n,
+            (_, Some(_)) => return Err(l.err("count 는 monster 와 함께")),
+            _ => {}
+        }
         let key = match w[0].as_bytes() {
             [c] if !c.is_ascii_whitespace() => *c,
             _ => return Err(l.err(format!("타일 문자는 한 글자: {}", w[0]))),
@@ -1064,6 +1117,11 @@ fn parse_tiles(p: &mut Parser<'_>, opened: Line<'_>) -> Result<TilesDef> {
             picture,
             collision,
             block,
+            level,
+            ground,
+            edge,
+            prop,
+            marker,
             line: l.no,
         });
     }
@@ -1278,6 +1336,21 @@ fn check_world(doc: &Document) -> Result<()> {
         match (k.collision, &k.picture, k.block) {
             (Collision::Empty, Some(_), _) => {
                 return Err(err(String::from("empty 칸에는 그림을 둘 수 없음 — `-`")));
+            }
+            (Collision::Empty, _, _) if k.ground != 0 || k.prop != 0 || k.level != 0 => {
+                return Err(err(String::from(
+                    "empty 칸에는 ground·prop·level 을 둘 수 없음 — 바닥만 있는 칸은 back",
+                )));
+            }
+            (Collision::Solid, _, _) if k.marker.is_some() => {
+                return Err(err(String::from(
+                    "마커(npc·monster·portal)는 막힌 칸에 둘 수 없음 — 서 있을 자리가 필요",
+                )));
+            }
+            _ if k.edge != 0 && k.ground == 0 => {
+                return Err(err(String::from(
+                    "edge 는 ground 와 함께 — 이웃이 같은 바닥이면 ground 를 쓴다",
+                )));
             }
             (Collision::Empty | Collision::Ladder, _, b) if b != 0 => {
                 return Err(err(format!(
