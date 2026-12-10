@@ -111,7 +111,12 @@ impl<'a> Resolver<'a> {
                         self.ramp(&p.ramp).map_err(|e| Error::at(p.line, e.msg))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                crate::model::render(bm, m, &ramps);
+                let decal_maps = m
+                    .decals
+                    .iter()
+                    .map(|d| self.get(&d.part).map_err(|e| Error::at(d.line, e.msg)))
+                    .collect::<Result<Vec<_>>>()?;
+                crate::model::render_with_decals(bm, m, &ramps, &decal_maps);
             }
             Op::Mirror => bm.mirror(),
             Op::Ellipse { x, y, w, h, c } => bm.ellipse(*x, *y, *w, *h, *c),

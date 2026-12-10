@@ -523,11 +523,10 @@ fn per_frame(text: &str, i: usize, count: usize) -> std::result::Result<String, 
     Ok(out)
 }
 
-/// `model <yaw> <pitch> <ox> <oy> [scale S] [smooth K] [contour D]` … `end` — [`crate::model`].
+/// `model <yaw> <pitch> <ox> <oy> [scale S] [smooth K] [contour D] [blend all|material] [style classic|anime] [ao A] [crease C]` … `end` — [`crate::model`].
 fn parse_model(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::model::Model> {
-    use crate::model::{Kind, Model, Prim, tenths};
-    let usage =
-        "형식: model <방향°> <고도°> <원점x> <원점y> [scale 배율] [smooth 폭] [contour 깊이]";
+    use crate::model::{BlendMode, Decal, DecalKind, Gloss, Kind, Model, Prim, ShadeStyle, tenths};
+    let usage = "형식: model <방향°> <고도°> <원점x> <원점y> [scale 배율] [smooth 폭] [contour 깊이] [blend all|material] [style classic|anime] [ao 강도] [crease 깊이]";
     if w.len() < 5 || !(w.len() - 5).is_multiple_of(2) {
         return Err(l.err(usage));
     }
@@ -540,25 +539,129 @@ fn parse_model(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::mod
         scale: 10,
         smooth: 0,
         contour: 0,
+        blend: BlendMode::All,
+        style: ShadeStyle::Classic,
+        ao: 0,
+        crease: 0,
         prims: Vec::new(),
+        gloss: Vec::new(),
+        decals: Vec::new(),
     };
     if !(0..=90).contains(&m.pitch) {
         return Err(l.err("고도는 0~90"));
     }
     for kv in w[5..].chunks(2) {
-        let v = num(kv[1])?;
         match kv[0] {
-            "scale" if v > 0 => m.scale = v,
-            "smooth" if v >= 0 => m.smooth = v,
-            "contour" if v >= 0 => m.contour = v,
+            "blend" => match kv[1] {
+                "all" => m.blend = BlendMode::All,
+                "material" => m.blend = BlendMode::Material,
+                _ => return Err(l.err(format!("blend 는 all·material 중 하나: {}", kv[1]))),
+            },
+            "style" => match kv[1] {
+                "classic" => m.style = ShadeStyle::Classic,
+                "anime" => m.style = ShadeStyle::Anime,
+                _ => return Err(l.err(format!("style 은 classic·anime 중 하나: {}", kv[1]))),
+            },
+            "scale" => {
+                let v = num(kv[1])?;
+                if v <= 0 {
+                    return Err(l.err("scale 은 0 보다 커야 함"));
+                }
+                m.scale = v;
+            }
+            "smooth" => {
+                let v = num(kv[1])?;
+                if v < 0 {
+                    return Err(l.err("smooth 는 0 이상"));
+                }
+                m.smooth = v;
+            }
+            "contour" => {
+                let v = num(kv[1])?;
+                if v < 0 {
+                    return Err(l.err("contour 는 0 이상"));
+                }
+                m.contour = v;
+            }
+            "ao" => {
+                let v = num(kv[1])?;
+                if v < 0 {
+                    return Err(l.err("ao 는 0 이상"));
+                }
+                m.ao = v;
+            }
+            "crease" => {
+                let v = num(kv[1])?;
+                if v < 0 {
+                    return Err(l.err("crease 는 0 이상"));
+                }
+                m.crease = v;
+            }
             _ => return Err(l.err(format!("{usage} — 받은 값: {} {}", kv[0], kv[1]))),
         }
     }
     while let Some(inner) = p.block_line(l, "model")? {
         let iw = inner.words();
+        let inum = |s: &str| tenths(s).ok_or_else(|| inner.err(format!("수가 아님: {s}")));
+        match iw[0] {
+            "gloss" => {
+                if iw.len() != 4 {
+                    return Err(inner.err("형식: gloss <램프> <높이z> <반폭>"));
+                }
+                m.gloss.push(Gloss {
+                    ramp: iw[1].to_owned(),
+                    z_center: inum(iw[2])?,
+                    z_half: inum(iw[3])?,
+                    line: inner.no,
+                });
+                continue;
+            }
+            "decal" => {
+                if iw.len() != 8 && iw.len() != 9 {
+                    return Err(inner.err(
+                        "형식: decal <램프> <부품> <cx> <cy> <cz> <경도폭°> <위도폭°> [위도중심°]",
+                    ));
+                }
+                m.decals.push(Decal {
+                    ramp: iw[1].to_owned(),
+                    part: iw[2].to_owned(),
+                    kind: DecalKind::Spherical {
+                        cx: inum(iw[3])?,
+                        cy: inum(iw[4])?,
+                        cz: inum(iw[5])?,
+                        lon_span: inum(iw[6])?,
+                        lat_span: inum(iw[7])?,
+                        lat_off: if iw.len() == 9 { inum(iw[8])? } else { 0 },
+                    },
+                    line: inner.no,
+                });
+                continue;
+            }
+            "cyl_decal" => {
+                if iw.len() != 7 && iw.len() != 8 {
+                    return Err(inner.err(
+                        "형식: cyl_decal <램프> <부품> <cx> <cy> <z0> <z1> [반복수]",
+                    ));
+                }
+                m.decals.push(Decal {
+                    ramp: iw[1].to_owned(),
+                    part: iw[2].to_owned(),
+                    kind: DecalKind::Cylindrical {
+                        cx: inum(iw[3])?,
+                        cy: inum(iw[4])?,
+                        z0: inum(iw[5])?,
+                        z1: inum(iw[6])?,
+                        repeats: if iw.len() == 8 { inum(iw[7])? } else { 10 },
+                    },
+                    line: inner.no,
+                });
+                continue;
+            }
+            _ => {}
+        }
         let kind = Kind::from_name(iw[0]).ok_or_else(|| {
             inner.err(format!(
-                "모형 도형은 {} 중 하나: {}",
+                "모형 도형은 {}·gloss·decal·cyl_decal 중 하나: {}",
                 Kind::NAMES.join("·"),
                 iw[0]
             ))
@@ -1428,6 +1531,16 @@ fn check_op(doc: &Document, img: &ImageDef, at: &OpAt) -> Result<()> {
         }
         Op::Shade { ramp, .. } | Op::Light { ramp, .. } if doc.ramp(ramp).is_none() => {
             return Err(err(format!("램프 `{ramp}` 이(가) 없음")));
+        }
+        Op::Model(m) => {
+            for d in &m.decals {
+                if doc.image(&d.part).is_none() {
+                    return Err(Error::at(
+                        d.line,
+                        format!("decal 부품 `{}` 이(가) 없음", d.part),
+                    ));
+                }
+            }
         }
         Op::Swap { to, .. } if *to == KEEP => {
             return Err(err(String::from("swap 의 결과로 `~` 는 쓸 수 없음")));

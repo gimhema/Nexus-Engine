@@ -36,10 +36,12 @@ pub enum Kind {
     /// `x y z hx hy hz [rot] [round] [tilt]` — 반 크기, Z축 회전(도), 모서리 반지름,
     /// 기울기(도, 양수 = 윗변이 상자의 -X 쪽으로 눕는다 — 등 뒤로 늘어진 망토).
     Box,
+    /// `x0 y0 z0 x1 y1 z1 x2 y2 z2 r0 r1` — 3D 2차 베지어 테이퍼 리본 (뾰족한 애니 머리카락·흩날리는 리본).
+    Ribbon,
 }
 
 impl Kind {
-    pub const NAMES: [&str; 5] = ["sphere", "ellipsoid", "capsule", "cone", "box"];
+    pub const NAMES: [&str; 6] = ["sphere", "ellipsoid", "capsule", "cone", "box", "ribbon"];
 
     #[must_use]
     pub fn from_name(s: &str) -> Option<Self> {
@@ -49,6 +51,7 @@ impl Kind {
             "capsule" => Self::Capsule,
             "cone" => Self::Cone,
             "box" => Self::Box,
+            "ribbon" => Self::Ribbon,
             _ => return None,
         })
     }
@@ -61,6 +64,7 @@ impl Kind {
             Self::Capsule => "capsule",
             Self::Cone => "cone",
             Self::Box => "box",
+            Self::Ribbon => "ribbon",
         }
     }
 
@@ -73,8 +77,70 @@ impl Kind {
             Self::Capsule => (7, 8),
             Self::Cone => (8, 8),
             Self::Box => (6, 9),
+            Self::Ribbon => (11, 11),
         }
     }
+}
+
+/// 3D 도형끼리의 블렌딩 모드.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlendMode {
+    /// 기본: 모든 도형을 전역 `smin` 으로 합침 (기존 에셋과 100% 동일).
+    #[default]
+    All,
+    /// 재질별 분리: 같은 램프끼리만 부드럽게 합치고, 다른 재질 경계는 칼같이 선명하게 유지.
+    Material,
+}
+
+/// 3D 셰이딩 화풍.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShadeStyle {
+    /// 기본: 선형 half-Lambert 5단 양자화 (기존 에셋과 100% 동일).
+    #[default]
+    Classic,
+    /// 서브컬처 애니 셀셰이딩: 밝고 맑은 전면부 + 선명한 음영 단절.
+    Anime,
+}
+
+/// 머리카락 엔젤링(이방성 가로 광택 띠) 설정.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gloss {
+    pub ramp: String,
+    /// ×10 — 광택 띠 중심 높이 z.
+    pub z_center: i32,
+    /// ×10 — 광택 띠 반폭.
+    pub z_half: i32,
+    pub line: usize,
+}
+
+/// 3D 표면 투영 데칼 (2D `part` 픽셀아트를 3D 구면 또는 원통 곡면에 UV 투영).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecalKind {
+    /// 구면 투영 (`decal <ramp> <part> cx cy cz lon_deg lat_deg [lat_off_deg]`).
+    Spherical {
+        cx: i32,
+        cy: i32,
+        cz: i32,
+        lon_span: i32,
+        lat_span: i32,
+        lat_off: i32,
+    },
+    /// 원통 360° 래핑 (`cyl_decal <ramp> <part> cx cy z0 z1 [repeats]`).
+    Cylindrical {
+        cx: i32,
+        cy: i32,
+        z0: i32,
+        z1: i32,
+        repeats: i32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decal {
+    pub ramp: String,
+    pub part: String,
+    pub kind: DecalKind,
+    pub line: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +166,17 @@ pub struct Model {
     pub smooth: i32,
     /// ×10 — 겹침 윤곽 깊이 차. 0 이면 긋지 않는다.
     pub contour: i32,
+    /// 블렌딩 모드 (기본 `All`).
+    pub blend: BlendMode,
+    /// 셰이딩 화풍 (기본 `Classic`).
+    pub style: ShadeStyle,
+    /// ×10 — SDF 접촉 음영·셀프 섀도우 강도 (0 이면 끔).
+    pub ao: i32,
+    /// ×10 — 재질 경계 내부 선화(크리즈) 깊이 차 (0 이면 끔).
+    pub crease: i32,
     pub prims: Vec<Prim>,
+    pub gloss: Vec<Gloss>,
+    pub decals: Vec<Decal>,
 }
 
 /// `12.5` → 125. 소수 둘째 자리부터는 반올림.
@@ -138,10 +214,71 @@ impl fmt::Display for Model {
         if self.contour != 0 {
             write!(f, " contour {}", show(self.contour))?;
         }
+        if self.blend == BlendMode::Material {
+            write!(f, " blend material")?;
+        }
+        if self.style == ShadeStyle::Anime {
+            write!(f, " style anime")?;
+        }
+        if self.ao != 0 {
+            write!(f, " ao {}", show(self.ao))?;
+        }
+        if self.crease != 0 {
+            write!(f, " crease {}", show(self.crease))?;
+        }
         writeln!(f)?;
         for p in &self.prims {
             let args: Vec<String> = p.args.iter().map(|&v| show(v)).collect();
             writeln!(f, "    {} {} {}", p.kind.name(), p.ramp, args.join(" "))?;
+        }
+        for g in &self.gloss {
+            writeln!(
+                f,
+                "    gloss {} {} {}",
+                g.ramp,
+                show(g.z_center),
+                show(g.z_half)
+            )?;
+        }
+        for d in &self.decals {
+            match d.kind {
+                DecalKind::Spherical {
+                    cx,
+                    cy,
+                    cz,
+                    lon_span,
+                    lat_span,
+                    lat_off,
+                } => writeln!(
+                    f,
+                    "    decal {} {} {} {} {} {} {} {}",
+                    d.ramp,
+                    d.part,
+                    show(cx),
+                    show(cy),
+                    show(cz),
+                    show(lon_span),
+                    show(lat_span),
+                    show(lat_off)
+                )?,
+                DecalKind::Cylindrical {
+                    cx,
+                    cy,
+                    z0,
+                    z1,
+                    repeats,
+                } => writeln!(
+                    f,
+                    "    cyl_decal {} {} {} {} {} {} {}",
+                    d.ramp,
+                    d.part,
+                    show(cx),
+                    show(cy),
+                    show(z0),
+                    show(z1),
+                    show(repeats)
+                )?,
+            }
         }
         write!(f, "end")
     }
@@ -170,7 +307,7 @@ fn norm(a: V3) -> V3 {
 }
 
 /// 계산용 도형 — 수를 f32 로 풀어 둔 것.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Sdf {
     Sphere(V3, f32),
     Ellipsoid(V3, V3),
@@ -184,6 +321,12 @@ enum Sdf {
         round: f32,
         tcos: f32,
         tsin: f32,
+    },
+    Ribbon {
+        pts: [V3; 7],
+        rads: [f32; 7],
+        bc: V3,
+        br: f32,
     },
 }
 
@@ -220,6 +363,34 @@ impl Sdf {
                     tcos: t.cos(),
                     tsin: t.sin(),
                 }
+            }
+            Kind::Ribbon => {
+                let p0 = [at(0), at(1), at(2)];
+                let p1 = [at(3), at(4), at(5)];
+                let p2 = [at(6), at(7), at(8)];
+                let r0 = at(9).max(0.05);
+                let r1 = at(10).max(0.05);
+                let mut pts = [[0.0; 3]; 7];
+                let mut rads = [0.0; 7];
+                for i in 0..7 {
+                    let t = i as f32 / 6.0;
+                    let mt = 1.0 - t;
+                    pts[i] = [
+                        mt * mt * p0[0] + 2.0 * mt * t * p1[0] + t * t * p2[0],
+                        mt * mt * p0[1] + 2.0 * mt * t * p1[1] + t * t * p2[1],
+                        mt * mt * p0[2] + 2.0 * mt * t * p1[2] + t * t * p2[2],
+                    ];
+                    rads[i] = r0 * mt + r1 * t;
+                }
+                let mut bc = [0.0; 3];
+                for pt in &pts {
+                    bc = add(bc, scale(*pt, 1.0 / 7.0));
+                }
+                let mut br = 0.0_f32;
+                for (pt, &rd) in pts.iter().zip(&rads) {
+                    br = br.max(len(sub(*pt, bc)) + rd);
+                }
+                Self::Ribbon { pts, rads, bc, br }
             }
         }
     }
@@ -265,6 +436,17 @@ impl Sdf {
                     + e[0].max(e[1]).max(e[2]).min(0.0)
                     - round
             }
+            Self::Ribbon { pts, rads, bc, br } => {
+                let bd = len(sub(p, bc)) - br;
+                if bd > 3.0 {
+                    return bd;
+                }
+                let mut d = f32::MAX;
+                for i in 0..6 {
+                    d = d.min(round_cone(p, pts[i], pts[i + 1], rads[i], rads[i + 1]));
+                }
+                d
+            }
         }
     }
 
@@ -277,6 +459,7 @@ impl Sdf {
                 (scale(add(a, b), 0.5), len(sub(b, a)) * 0.5 + r1.max(r2))
             }
             Self::Box { c, h, .. } => (c, len(h)),
+            Self::Ribbon { bc, br, .. } => (bc, br),
         }
     }
 }
@@ -342,23 +525,69 @@ fn smin(a: f32, b: f32, k: f32) -> f32 {
 
 struct Scene {
     sdfs: Vec<Sdf>,
+    /// 같은 재질(램프)끼리 묶은 그룹. `BlendMode::Material` 에서 그룹 내부만 `smin` 으로 합친다.
+    groups: Vec<Vec<usize>>,
+    /// 각 도형의 재질 ID.
+    mat_ids: Vec<usize>,
     smooth: f32,
+    blend: BlendMode,
 }
 
 impl Scene {
     fn dist(&self, p: V3) -> f32 {
-        self.sdfs
-            .iter()
-            .fold(f32::MAX, |acc, s| smin(acc, s.dist(p), self.smooth))
+        match self.blend {
+            BlendMode::All => self
+                .sdfs
+                .iter()
+                .fold(f32::MAX, |acc, s| smin(acc, s.dist(p), self.smooth)),
+            BlendMode::Material => {
+                let mut best = f32::MAX;
+                for grp in &self.groups {
+                    let mut gd = f32::MAX;
+                    for &idx in grp {
+                        gd = smin(gd, self.sdfs[idx].dist(p), self.smooth);
+                    }
+                    if gd < best {
+                        best = gd;
+                    }
+                }
+                best
+            }
+        }
     }
 
     /// 그 자리에서 가장 가까운 도형 — 재질.
     fn nearest(&self, p: V3) -> usize {
-        self.sdfs
-            .iter()
-            .enumerate()
-            .min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p)))
-            .map_or(0, |(i, _)| i)
+        match self.blend {
+            BlendMode::All => self
+                .sdfs
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p)))
+                .map_or(0, |(i, _)| i),
+            BlendMode::Material => {
+                let mut best_d = f32::MAX;
+                let mut best_idx = 0;
+                for grp in &self.groups {
+                    let mut gd = f32::MAX;
+                    let mut rep = grp[0];
+                    let mut rep_d = f32::MAX;
+                    for &idx in grp {
+                        let d = self.sdfs[idx].dist(p);
+                        if d < rep_d {
+                            rep_d = d;
+                            rep = idx;
+                        }
+                        gd = smin(gd, d, self.smooth);
+                    }
+                    if gd < best_d {
+                        best_d = gd;
+                        best_idx = rep;
+                    }
+                }
+                best_idx
+            }
+        }
     }
 
     fn normal(&self, p: V3) -> V3 {
@@ -369,19 +598,62 @@ impl Scene {
             self.dist([p[0], p[1], p[2] + e]) - self.dist([p[0], p[1], p[2] - e]),
         ])
     }
+
+    /// SDF 접촉 음영(AO) + 광원 방향 셀프 섀도우(앞머리 그림자·턱 아래 그림자 등).
+    fn occlusion(&self, p: V3, n: V3, light: V3) -> f32 {
+        let mut ao = 0.0_f32;
+        for &(d, w) in &[(0.8, 0.35), (1.8, 0.35), (3.2, 0.20), (5.0, 0.10)] {
+            let sd = self.dist(add(p, scale(n, d)));
+            ao += ((d - sd) / d).clamp(0.0, 1.0) * w;
+        }
+        // 광원 방향 짧은 캐스트 섀도우 (앞머리→이마, 치마→다리, 턱→목)
+        let mut cast = 0.0_f32;
+        for &(d, w) in &[(1.4, 0.45), (2.8, 0.35), (4.6, 0.20)] {
+            let sd = self.dist(add(p, scale(light, d)));
+            if sd < 0.35 {
+                cast += ((0.35 - sd) / 0.9).clamp(0.0, 1.0) * w;
+            }
+        }
+        (ao * 0.65 + cast * 0.75).clamp(0.0, 1.0)
+    }
 }
 
 /// 화면 기준 빛 (오른쪽·위·보는 사람 쪽 성분) — 왼쪽 위 앞에서.
 const LIGHT: V3 = [-1.0, 1.0, 0.9];
 
-/// 모형을 그린다. `ramps[i]` 는 `m.prims[i]` 의 램프 문자들(밝은 것부터).
+/// 모형을 그린다 (기존 호출부 호환용 래퍼).
 pub fn render(bm: &mut Bitmap, m: &Model, ramps: &[Vec<u8>]) {
+    render_with_decals(bm, m, ramps, &[]);
+}
+
+/// 모형을 그린다 — 2D `part` 비트맵을 3D 표면에 투영하는 `decal_maps` 를 함께 받는다.
+pub fn render_with_decals(bm: &mut Bitmap, m: &Model, ramps: &[Vec<u8>], decal_maps: &[Bitmap]) {
     if m.prims.is_empty() {
         return;
     }
+    let mut mat_names: Vec<&str> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut mat_ids: Vec<usize> = Vec::with_capacity(m.prims.len());
+    for (idx, p) in m.prims.iter().enumerate() {
+        let mid = match mat_names.iter().position(|&n| n == p.ramp) {
+            Some(id) => id,
+            None => {
+                let id = mat_names.len();
+                mat_names.push(&p.ramp);
+                groups.push(Vec::new());
+                id
+            }
+        };
+        groups[mid].push(idx);
+        mat_ids.push(mid);
+    }
+
     let scene = Scene {
         sdfs: m.prims.iter().map(Sdf::of).collect(),
+        groups,
+        mat_ids,
         smooth: m.smooth as f32 / 10.0,
+        blend: m.blend,
     };
     let px_per_unit = (m.scale as f32 / 10.0).max(0.01);
     let (yaw, pitch) = ((m.yaw as f32).to_radians(), (m.pitch as f32).to_radians());
@@ -394,6 +666,7 @@ pub fn render(bm: &mut Bitmap, m: &Model, ramps: &[Vec<u8>]) {
     let (c, s) = (yaw.cos(), yaw.sin());
     let to_model = |v: V3| [c * v[0] + s * v[1], -s * v[0] + c * v[1], v[2]];
     let (r_m, u_m, f_m) = (to_model(right), to_model(up), to_model(fwd));
+    let view_dir = scale(f_m, -1.0);
     let light = norm(add(
         add(scale(r_m, LIGHT[0]), scale(u_m, LIGHT[1])),
         scale(f_m, -LIGHT[2]),
@@ -414,9 +687,18 @@ pub fn render(bm: &mut Bitmap, m: &Model, ramps: &[Vec<u8>]) {
         (c, r)
     };
 
+    let ao_strength = m.ao as f32 / 10.0;
     let (w, h) = (bm.width() as i32, bm.height() as i32);
-    // 픽셀마다 (깊이, 도형, 램프 단계)
-    let mut hits: Vec<Option<(f32, usize, usize)>> = vec![None; (w * h).max(0) as usize];
+    // 픽셀마다 (깊이, 도형, 램프 단계, 데칼 덮어쓰기 색)
+    #[derive(Clone, Copy)]
+    struct Hit {
+        t: f32,
+        i: usize,
+        step: usize,
+        decal: Option<u8>,
+    }
+    let mut hits: Vec<Option<Hit>> = vec![None; (w * h).max(0) as usize];
+
     for py in 0..h {
         for px in 0..w {
             let sx = (px as f32 + 0.5 - m.ox as f32) / px_per_unit;
@@ -445,45 +727,191 @@ pub fn render(bm: &mut Bitmap, m: &Model, ramps: &[Vec<u8>]) {
             }
             let Some((t, p)) = hit else { continue };
             let i = scene.nearest(p);
-            let n = ramps[i].len().max(1);
-            let lambert = dot(scene.normal(p), light);
-            let half = 0.5 + 0.5 * lambert;
-            let step = (((1.0 - half) * n as f32).floor() as usize).min(n - 1);
-            hits[(py * w + px) as usize] = Some((t, i, step));
+            let n_steps = ramps[i].len().max(1);
+            let normal = scene.normal(p);
+            let lambert = dot(normal, light);
+            let mut step = match m.style {
+                ShadeStyle::Classic => {
+                    let half = 0.5 + 0.5 * lambert;
+                    (((1.0 - half) * n_steps as f32).floor() as usize).min(n_steps - 1)
+                }
+                ShadeStyle::Anime => {
+                    let occ = if ao_strength > 0.0 {
+                        scene.occlusion(p, normal, light) * ao_strength
+                    } else {
+                        0.0
+                    };
+                    // 맑고 밝은 전면부 + 선명한 2~3단 셀 음영 커브
+                    let lit = (0.60 + 0.40 * lambert - occ * 0.44).clamp(0.0, 1.0);
+                    if n_steps >= 5 {
+                        if lit > 0.78 {
+                            0
+                        } else if lit > 0.46 {
+                            1
+                        } else if lit > 0.27 {
+                            2
+                        } else if lit > 0.13 {
+                            3
+                        } else {
+                            4
+                        }
+                    } else {
+                        (((1.0 - lit) * n_steps as f32).floor() as usize).min(n_steps - 1)
+                    }
+                }
+            };
+
+            // 머리카락 엔젤링(이방성 가로 광택 띠)
+            let prim_ramp = m.prims[i].ramp.as_str();
+            for g in &m.gloss {
+                if g.ramp == prim_ramp {
+                    let zc = g.z_center as f32 / 10.0;
+                    let zh = (g.z_half as f32 / 10.0).max(0.1);
+                    let dz = (p[2] - zc).abs();
+                    let nv = dot(normal, view_dir);
+                    if dz <= zh && nv > 0.25 && normal[2] > -0.15 && normal[2] < 0.78 {
+                        let ang = p[1].atan2(p[0]);
+                        // 자연스럽게 끊어지는 서브컬처 엔젤링 마디
+                        if (ang * 3.0).cos() > -0.25 {
+                            step = 0;
+                        }
+                    }
+                }
+            }
+
+            // 3D 구면·원통 표면 UV 투영 데칼 (2D part 를 3D 표면에 직접 매핑!)
+            let mut decal_key = None;
+            for (di, d) in m.decals.iter().enumerate() {
+                if d.ramp != prim_ramp {
+                    continue;
+                }
+                let Some(dmap) = decal_maps.get(di) else {
+                    continue;
+                };
+                let (dw, dh) = (dmap.width() as f32, dmap.height() as f32);
+                if dw <= 0.0 || dh <= 0.0 {
+                    continue;
+                }
+                let uv = match d.kind {
+                    DecalKind::Spherical {
+                        cx,
+                        cy,
+                        cz,
+                        lon_span,
+                        lat_span,
+                        lat_off,
+                    } => {
+                        let v = [
+                            p[0] - cx as f32 / 10.0,
+                            p[1] - cy as f32 / 10.0,
+                            p[2] - cz as f32 / 10.0,
+                        ];
+                        let lon = v[1].atan2(v[0]).to_degrees();
+                        let lat = v[2].atan2(v[0].hypot(v[1])).to_degrees();
+                        let ls = (lon_span as f32 / 10.0).max(1.0);
+                        let ts = (lat_span as f32 / 10.0).max(1.0);
+                        let lo = lat_off as f32 / 10.0;
+                        let u = 0.5 + lon / ls;
+                        let vv = 0.5 - (lat - lo) / ts;
+                        (u >= 0.0 && u < 1.0 && vv >= 0.0 && vv < 1.0).then_some((u, vv))
+                    }
+                    DecalKind::Cylindrical {
+                        cx,
+                        cy,
+                        z0,
+                        z1,
+                        repeats,
+                    } => {
+                        let vx = p[0] - cx as f32 / 10.0;
+                        let vy = p[1] - cy as f32 / 10.0;
+                        let za = z0 as f32 / 10.0;
+                        let zb = z1 as f32 / 10.0;
+                        if p[2] >= za && p[2] <= zb && zb > za {
+                            let rep = (repeats as f32 / 10.0).max(1.0);
+                            let ang = (vy.atan2(vx) / std::f32::consts::TAU + 1.0) % 1.0;
+                            let u = (ang * rep) % 1.0;
+                            let vv = ((zb - p[2]) / (zb - za)).clamp(0.0, 0.9999);
+                            Some((u, vv))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some((u, vv)) = uv {
+                    let tx = ((u * dw).floor() as i32).clamp(0, dmap.width() as i32 - 1);
+                    let ty = ((vv * dh).floor() as i32).clamp(0, dmap.height() as i32 - 1);
+                    if let Some(k) = dmap.get(tx, ty)
+                        && k != b'.'
+                        && k != b'~'
+                    {
+                        decal_key = Some(k);
+                    }
+                }
+            }
+
+            hits[(py * w + px) as usize] = Some(Hit {
+                t,
+                i,
+                step,
+                decal: decal_key,
+            });
         }
     }
 
     let contour = m.contour as f32 / 10.0;
-    let at = |x: i32, y: i32, hits: &[Option<(f32, usize, usize)>]| {
+    let crease = m.crease as f32 / 10.0;
+    let at = |x: i32, y: i32, hits: &[Option<Hit>]| {
         (x >= 0 && y >= 0 && x < w && y < h)
             .then(|| hits[(y * w + x) as usize])
             .flatten()
     };
-    if contour > 0.0 {
+    if contour > 0.0 || crease > 0.0 {
         let src = hits.clone();
         for py in 0..h {
             for px in 0..w {
-                let Some((t, i, _)) = src[(py * w + px) as usize] else {
+                let Some(mut cur) = src[(py * w + px) as usize] else {
                     continue;
                 };
-                let nearer = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dy)| {
-                    at(px + dx, py + dy, &src).is_some_and(|(tn, ..)| tn < t - contour)
-                });
-                if nearer {
-                    hits[(py * w + px) as usize] = Some((t, i, ramps[i].len().saturating_sub(1)));
+                if cur.decal.is_some() {
+                    continue;
+                }
+                let mut hit_contour = false;
+                let mut hit_crease = false;
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    if let Some(nb) = at(px + dx, py + dy, &src) {
+                        if contour > 0.0 && nb.t < cur.t - contour {
+                            hit_contour = true;
+                        } else if crease > 0.0
+                            && scene.mat_ids[nb.i] != scene.mat_ids[cur.i]
+                            && nb.t < cur.t - crease
+                        {
+                            hit_crease = true;
+                        }
+                    }
+                }
+                if hit_contour {
+                    cur.step = ramps[cur.i].len().saturating_sub(1);
+                    hits[(py * w + px) as usize] = Some(cur);
+                } else if hit_crease {
+                    let max_s = ramps[cur.i].len().saturating_sub(1);
+                    cur.step = (cur.step + 2).min(max_s);
+                    hits[(py * w + px) as usize] = Some(cur);
                 }
             }
         }
     }
     // 외톨이 명암 점 정리 — 8방향 이웃에 같은 재질·같은 단계가 없고 같은 재질 이웃은 있으면, 그 이웃들의
-    // 가장 흔한 단계로. 단계를 끊을 때 경계에 생기는 잡티다. 재질이 다른 1px(눈 등)은 건드리지 않는다.
+    // 가장 흔한 단계로. 데칼 픽셀(눈동자·속눈썹·체크무늬)은 그대로 보존한다.
     let src = hits.clone();
     for py in 0..h {
         for px in 0..w {
-            let Some((t, i, step)) = src[(py * w + px) as usize] else {
+            let Some(mut cur) = src[(py * w + px) as usize] else {
                 continue;
             };
-            let mut counts = vec![0u32; ramps[i].len().max(1)];
+            if cur.decal.is_some() {
+                continue;
+            }
+            let mut counts = vec![0u32; ramps[cur.i].len().max(1)];
             let mut alone = true;
             for (dx, dy) in [
                 (-1, -1),
@@ -495,26 +923,30 @@ pub fn render(bm: &mut Bitmap, m: &Model, ramps: &[Vec<u8>]) {
                 (0, 1),
                 (1, 1),
             ] {
-                if let Some((_, ni, ns)) = at(px + dx, py + dy, &src)
-                    && ni == i
+                if let Some(nb) = at(px + dx, py + dy, &src)
+                    && nb.i == cur.i
+                    && nb.decal.is_none()
                 {
-                    alone &= ns != step;
+                    alone &= nb.step != cur.step;
                     let last = counts.len() - 1;
-                    counts[ns.min(last)] += 1;
+                    counts[nb.step.min(last)] += 1;
                 }
             }
             let best = (0..counts.len()).max_by_key(|&k| (counts[k], std::cmp::Reverse(k)));
             if alone && let Some(k) = best.filter(|&k| counts[k] > 0) {
-                hits[(py * w + px) as usize] = Some((t, i, k));
+                cur.step = k;
+                hits[(py * w + px) as usize] = Some(cur);
             }
         }
     }
     for py in 0..h {
         for px in 0..w {
-            if let Some((_, i, step)) = hits[(py * w + px) as usize]
-                && let Some(&key) = ramps[i].get(step)
-            {
-                bm.set(px, py, key);
+            if let Some(cur) = hits[(py * w + px) as usize] {
+                if let Some(dk) = cur.decal {
+                    bm.set(px, py, dk);
+                } else if let Some(&key) = ramps[cur.i].get(cur.step) {
+                    bm.set(px, py, key);
+                }
             }
         }
     }
@@ -533,7 +965,13 @@ mod tests {
             scale: 10,
             smooth: 0,
             contour: 0,
+            blend: BlendMode::All,
+            style: ShadeStyle::Classic,
+            ao: 0,
+            crease: 0,
             prims,
+            gloss: Vec::new(),
+            decals: Vec::new(),
         }
     }
 
@@ -722,5 +1160,48 @@ mod tests {
         assert_eq!(show(-3), "-0.3");
         assert_eq!(show(125), "12.5");
         assert_eq!(show(-20), "-2");
+    }
+
+    #[test]
+    fn ribbon_curves_and_tapers_to_sharp_tip() {
+        let mut b = Bitmap::new(32, 32);
+        let r = prim(
+            Kind::Ribbon,
+            &[0.0, 0.0, 12.0, 0.0, 5.0, 6.0, 0.0, 0.0, 0.0, 3.0, 0.4],
+        );
+        let mut m = model(270, 0, vec![r]);
+        m.ox = 16;
+        m.oy = 26;
+        render(&mut b, &m, &[b"abcde".to_vec()]);
+        let top_w = (0..32).filter(|&x| b.get(x, 14) != Some(b'.')).count();
+        let bot_w = (0..32).filter(|&x| b.get(x, 26) != Some(b'.')).count();
+        assert!(top_w > bot_w, "리본은 끝으로 갈수록 가늘어진다: {top_w} vs {bot_w}");
+    }
+
+    #[test]
+    fn spherical_decal_paints_front_of_sphere() {
+        let mut b = Bitmap::new(24, 24);
+        let mut m = model(270, 0, vec![prim(Kind::Sphere, &[0.0, 0.0, 0.0, 8.0])]);
+        m.ox = 12;
+        m.oy = 12;
+        m.blend = BlendMode::Material;
+        m.style = ShadeStyle::Anime;
+        m.decals.push(Decal {
+            ramp: "r".into(),
+            part: "face".into(),
+            kind: DecalKind::Spherical {
+                cx: 0,
+                cy: 0,
+                cz: 0,
+                lon_span: 900,
+                lat_span: 900,
+                lat_off: 0,
+            },
+            line: 0,
+        });
+        let mut decal_bm = Bitmap::new(4, 4);
+        decal_bm.rect(1, 1, 2, 2, b'X');
+        render_with_decals(&mut b, &m, &[b"abcde".to_vec()], &[decal_bm]);
+        assert_eq!(b.get(12, 12), Some(b'X'), "구면 정중앙에 데칼 색 X 가 투영된다");
     }
 }
