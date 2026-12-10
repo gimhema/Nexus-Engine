@@ -4,13 +4,15 @@
 //! (`worldcanvas show`). 좌표는 `i32` 로 받고 **범위 밖은 조용히 잘라낸다** — `shift` 나
 //! 가장자리에 걸친 `patch` 처럼 일부가 밖으로 나가는 것은 정상적인 작업이다.
 
-use crate::color::{KEEP, TRANSPARENT};
+use crate::color::{KEEP, Palette, TRANSPARENT};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bitmap {
     w: u32,
     h: u32,
     px: Vec<u8>,
+    /// 선택적 32비트 RGBA 안티에일리어싱 레이어 (`vector` 블록 사용 시에만 할당).
+    rgba: Option<Vec<[u8; 4]>>,
 }
 
 impl Bitmap {
@@ -21,7 +23,42 @@ impl Bitmap {
             w,
             h,
             px: vec![TRANSPARENT; w as usize * h as usize],
+            rgba: None,
         }
+    }
+
+    /// 32비트 RGBA 레이어를 준비한다 (이미 그려진 팔레트 픽셀이 있으면 먼저 옮겨 담는다).
+    pub fn ensure_rgba(&mut self, pal: &Palette) -> &mut [[u8; 4]] {
+        if self.rgba.is_none() {
+            let mut buf = vec![[0u8; 4]; self.w as usize * self.h as usize];
+            for (i, &k) in self.px.iter().enumerate() {
+                if let Some(c) = pal.get(k) {
+                    buf[i] = c.normalized().0;
+                }
+            }
+            self.rgba = Some(buf);
+        }
+        self.rgba.as_mut().unwrap()
+    }
+
+    /// `(x, y)` 의 최종 RGBA 색 — 벡터 RGBA 레이어가 있으면 그것을, 없으면 팔레트 픽셀을 돌려준다.
+    #[must_use]
+    pub fn pixel_rgba(&self, x: u32, y: u32, pal: &Palette) -> Option<[u8; 4]> {
+        if x >= self.w || y >= self.h {
+            return None;
+        }
+        let idx = y as usize * self.w as usize + x as usize;
+        if let Some(buf) = &self.rgba {
+            let c = buf[idx];
+            return (c[3] > 0).then_some(c);
+        }
+        pal.get(self.px[idx]).map(|c| c.normalized().0)
+    }
+
+    /// 벡터 RGBA 레이어 보유 여부.
+    #[must_use]
+    pub fn has_rgba(&self) -> bool {
+        self.rgba.is_some()
     }
 
     #[must_use]
@@ -143,6 +180,11 @@ impl Bitmap {
         for row in self.px.chunks_mut(w.max(1)) {
             row.reverse();
         }
+        if let Some(buf) = &mut self.rgba {
+            for row in buf.chunks_mut(w.max(1)) {
+                row.reverse();
+            }
+        }
     }
 
     /// 상하 뒤집기.
@@ -150,6 +192,11 @@ impl Bitmap {
         let w = self.w as usize;
         let rows: Vec<Vec<u8>> = self.px.chunks(w.max(1)).rev().map(<[u8]>::to_vec).collect();
         self.px = rows.concat();
+        if let Some(buf) = &mut self.rgba {
+            let rrows: Vec<Vec<[u8; 4]>> =
+                buf.chunks(w.max(1)).rev().map(<[[u8; 4]]>::to_vec).collect();
+            *buf = rrows.concat();
+        }
     }
 
     /// 통째로 민다. 밖으로 나간 픽셀은 버리고 빈 자리는 투명이다.

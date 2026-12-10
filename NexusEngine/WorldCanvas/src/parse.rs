@@ -543,6 +543,8 @@ fn parse_model(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::mod
         style: ShadeStyle::Classic,
         ao: 0,
         crease: 0,
+        aa: 0,
+        ink: 0,
         prims: Vec::new(),
         gloss: Vec::new(),
         decals: Vec::new(),
@@ -596,6 +598,20 @@ fn parse_model(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::mod
                     return Err(l.err("crease 는 0 이상"));
                 }
                 m.crease = v;
+            }
+            "aa" => {
+                let v = int(&l, kv[1])?;
+                if !(0..=4).contains(&v) {
+                    return Err(l.err("aa 는 0~4 정수"));
+                }
+                m.aa = v as u8;
+            }
+            "ink" => {
+                let v = num(kv[1])?;
+                if v < 0 {
+                    return Err(l.err("ink 는 0 이상"));
+                }
+                m.ink = v;
             }
             _ => return Err(l.err(format!("{usage} — 받은 값: {} {}", kv[0], kv[1]))),
         }
@@ -694,6 +710,227 @@ fn parse_model(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::mod
         return Err(l.err("모형에 도형이 없음"));
     }
     Ok(m)
+}
+
+/// `vector` … `end` — 2D 안티에일리어싱 벡터 드로잉 ([`crate::vector`]).
+fn parse_vector(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::vector::VectorBlock> {
+    use crate::vector::{Fill, PathSeg, StrokeStyle, VCmd, VectorBlock, fixed};
+    arity(&l, w, 1, "vector")?;
+    let mut cmds = Vec::new();
+    while let Some(inner) = p.block_line(l, "vector")? {
+        let iw = inner.words();
+        let num = |s: &str| fixed(s).ok_or_else(|| inner.err(format!("수가 아님: {s}")));
+        let hex = |s: &str| Rgba::parse_hex(s).map_err(|e| inner.err(e));
+        let parse_segs = |toks: &[&str]| -> Result<Vec<PathSeg>> {
+            let mut segs = Vec::new();
+            let mut i = 0;
+            while i < toks.len() {
+                match toks[i] {
+                    "M" => {
+                        if i + 2 >= toks.len() {
+                            return Err(inner.err("M 뒤에 x y 가 필요함"));
+                        }
+                        segs.push(PathSeg::Move(num(toks[i + 1])?, num(toks[i + 2])?));
+                        i += 3;
+                    }
+                    "L" => {
+                        if i + 2 >= toks.len() {
+                            return Err(inner.err("L 뒤에 x y 가 필요함"));
+                        }
+                        segs.push(PathSeg::Line(num(toks[i + 1])?, num(toks[i + 2])?));
+                        i += 3;
+                    }
+                    "Q" => {
+                        if i + 4 >= toks.len() {
+                            return Err(inner.err("Q 뒤에 cx cy x y 가 필요함"));
+                        }
+                        segs.push(PathSeg::Quad(
+                            num(toks[i + 1])?,
+                            num(toks[i + 2])?,
+                            num(toks[i + 3])?,
+                            num(toks[i + 4])?,
+                        ));
+                        i += 5;
+                    }
+                    "C" => {
+                        if i + 6 >= toks.len() {
+                            return Err(inner.err("C 뒤에 c1x c1y c2x c2y x y 가 필요함"));
+                        }
+                        segs.push(PathSeg::Cubic(
+                            num(toks[i + 1])?,
+                            num(toks[i + 2])?,
+                            num(toks[i + 3])?,
+                            num(toks[i + 4])?,
+                            num(toks[i + 5])?,
+                            num(toks[i + 6])?,
+                        ));
+                        i += 7;
+                    }
+                    "Z" => {
+                        segs.push(PathSeg::Close);
+                        i += 1;
+                    }
+                    other => {
+                        return Err(inner.err(format!(
+                            "경로 명령은 M·L·Q·C·Z 중 하나: {other}"
+                        )));
+                    }
+                }
+            }
+            Ok(segs)
+        };
+
+        match iw[0] {
+            "glow" => {
+                if iw.len() != 6 {
+                    return Err(inner.err("형식: glow <cx> <cy> <rx> <ry> <#rrggbb[aa]>"));
+                }
+                cmds.push(VCmd::Glow {
+                    cx: num(iw[1])?,
+                    cy: num(iw[2])?,
+                    rx: num(iw[3])?,
+                    ry: num(iw[4])?,
+                    color: hex(iw[5])?,
+                });
+            }
+            "stroke" => {
+                let d_pos = iw.iter().position(|&t| t == "d").ok_or_else(|| {
+                    inner.err("형식: stroke <#rrggbb[aa]> <w0> <w1> d M ...")
+                })?;
+                if d_pos != 4 {
+                    return Err(inner.err("형식: stroke <#rrggbb[aa]> <w0> <w1> d M ..."));
+                }
+                cmds.push(VCmd::TaperStroke {
+                    color: hex(iw[1])?,
+                    w0: num(iw[2])?,
+                    w1: num(iw[3])?,
+                    segs: parse_segs(&iw[d_pos + 1..])?,
+                });
+            }
+            "ellipse" => {
+                if iw.len() < 7 {
+                    return Err(inner.err(
+                        "형식: ellipse <cx> <cy> <rx> <ry> [rot] [fill #색] [grad #끝 x0 y0 x1 y1] [rgrad #끝] [stroke #색 두께]",
+                    ));
+                }
+                let cx = num(iw[1])?;
+                let cy = num(iw[2])?;
+                let rx = num(iw[3])?;
+                let ry = num(iw[4])?;
+                let mut i = 5;
+                let rot = if i < iw.len() && fixed(iw[i]).is_some() {
+                    let r = num(iw[i])?;
+                    i += 1;
+                    r
+                } else {
+                    0
+                };
+                let mut fill = Fill::None;
+                let mut stroke = None;
+                while i < iw.len() {
+                    match iw[i] {
+                        "fill" if i + 1 < iw.len() => {
+                            fill = Fill::Solid(hex(iw[i + 1])?);
+                            i += 2;
+                        }
+                        "grad" if i + 5 < iw.len() => {
+                            let c0 = match fill {
+                                Fill::Solid(c) => c,
+                                _ => return Err(inner.err("grad 앞에 fill #시작색 필요")),
+                            };
+                            fill = Fill::Linear {
+                                c0,
+                                c1: hex(iw[i + 1])?,
+                                x0: num(iw[i + 2])?,
+                                y0: num(iw[i + 3])?,
+                                x1: num(iw[i + 4])?,
+                                y1: num(iw[i + 5])?,
+                            };
+                            i += 6;
+                        }
+                        "rgrad" if i + 1 < iw.len() => {
+                            let c0 = match fill {
+                                Fill::Solid(c) => c,
+                                _ => return Err(inner.err("rgrad 앞에 fill #중심색 필요")),
+                            };
+                            fill = Fill::Radial {
+                                c0,
+                                c1: hex(iw[i + 1])?,
+                            };
+                            i += 2;
+                        }
+                        "stroke" if i + 2 < iw.len() => {
+                            stroke = Some(StrokeStyle {
+                                color: hex(iw[i + 1])?,
+                                width: num(iw[i + 2])?,
+                            });
+                            i += 3;
+                        }
+                        other => return Err(inner.err(format!("ellipse 알 수 없는 옵션: {other}"))),
+                    }
+                }
+                cmds.push(VCmd::Ellipse {
+                    cx,
+                    cy,
+                    rx,
+                    ry,
+                    rot,
+                    fill,
+                    stroke,
+                });
+            }
+            "path" => {
+                let d_pos = iw.iter().position(|&t| t == "d").ok_or_else(|| {
+                    inner.err("형식: path [fill #색] [grad #끝 x0 y0 x1 y1] [stroke #색 두께] d M ...")
+                })?;
+                let mut fill = Fill::None;
+                let mut stroke = None;
+                let mut i = 1;
+                while i < d_pos {
+                    match iw[i] {
+                        "fill" if i + 1 < d_pos => {
+                            fill = Fill::Solid(hex(iw[i + 1])?);
+                            i += 2;
+                        }
+                        "grad" if i + 5 < d_pos => {
+                            let c0 = match fill {
+                                Fill::Solid(c) => c,
+                                _ => return Err(inner.err("grad 앞에 fill #시작색 필요")),
+                            };
+                            fill = Fill::Linear {
+                                c0,
+                                c1: hex(iw[i + 1])?,
+                                x0: num(iw[i + 2])?,
+                                y0: num(iw[i + 3])?,
+                                x1: num(iw[i + 4])?,
+                                y1: num(iw[i + 5])?,
+                            };
+                            i += 6;
+                        }
+                        "stroke" if i + 2 < d_pos => {
+                            stroke = Some(StrokeStyle {
+                                color: hex(iw[i + 1])?,
+                                width: num(iw[i + 2])?,
+                            });
+                            i += 3;
+                        }
+                        other => return Err(inner.err(format!("path 알 수 없는 옵션: {other}"))),
+                    }
+                }
+                cmds.push(VCmd::Path {
+                    segs: parse_segs(&iw[d_pos + 1..])?,
+                    fill,
+                    stroke,
+                });
+            }
+            other => {
+                return Err(inner.err(format!(
+                    "vector 명령은 ellipse·path·stroke·glow 중 하나: {other}"
+                )));
+            }
+        }
+    }
+    Ok(VectorBlock { cmds })
 }
 
 fn parse_op(p: &mut Parser<'_>, l: Line<'_>) -> Result<Op> {
@@ -878,6 +1115,7 @@ fn parse_op(p: &mut Parser<'_>, l: Line<'_>) -> Result<Op> {
             }
         }
         "model" => Op::Model(parse_model(p, l, &w)?),
+        "vector" => Op::Vector(parse_vector(p, l, &w)?),
         "mask" => {
             if w.len() != 2 {
                 return Err(l.err("형식: mask <색들> … end"));

@@ -19,6 +19,7 @@
 use std::fmt;
 
 use crate::bitmap::Bitmap;
+use crate::color::Palette;
 
 /// 그리지 않고 가리기만 하는 도형의 램프 이름.
 pub const OCCLUDER: &str = "-";
@@ -174,6 +175,10 @@ pub struct Model {
     pub ao: i32,
     /// ×10 — 재질 경계 내부 선화(크리즈) 깊이 차 (0 이면 끔).
     pub crease: i32,
+    /// 안티에일리어싱 32비트 RGBA 벡터-2.5D 모드 (0 = 기존 도트 팔레트, 2~4 = 적응형 N×N 서브픽셀 MSAA!).
+    pub aa: u8,
+    /// ×10 — RGBA 모드에서 부드러운 재질별 컬러 잉크 외곽선 두께 (0 이면 끔).
+    pub ink: i32,
     pub prims: Vec<Prim>,
     pub gloss: Vec<Gloss>,
     pub decals: Vec<Decal>,
@@ -225,6 +230,12 @@ impl fmt::Display for Model {
         }
         if self.crease != 0 {
             write!(f, " crease {}", show(self.crease))?;
+        }
+        if self.aa != 0 {
+            write!(f, " aa {}", self.aa)?;
+        }
+        if self.ink != 0 {
+            write!(f, " ink {}", show(self.ink))?;
         }
         writeln!(f)?;
         for p in &self.prims {
@@ -623,11 +634,18 @@ const LIGHT: V3 = [-1.0, 1.0, 0.9];
 
 /// 모형을 그린다 (기존 호출부 호환용 래퍼).
 pub fn render(bm: &mut Bitmap, m: &Model, ramps: &[Vec<u8>]) {
-    render_with_decals(bm, m, ramps, &[]);
+    let pal = Palette::default();
+    render_with_decals(bm, &pal, m, ramps, &[]);
 }
 
-/// 모형을 그린다 — 2D `part` 비트맵을 3D 표면에 투영하는 `decal_maps` 를 함께 받는다.
-pub fn render_with_decals(bm: &mut Bitmap, m: &Model, ramps: &[Vec<u8>], decal_maps: &[Bitmap]) {
+/// 모형을 그린다 — 2D `part` 비트맵(도트 또는 32비트 벡터 RGBA)을 3D 표면에 투영하는 `decal_maps` 를 함께 받는다.
+pub fn render_with_decals(
+    bm: &mut Bitmap,
+    pal: &Palette,
+    m: &Model,
+    ramps: &[Vec<u8>],
+    decal_maps: &[Bitmap],
+) {
     if m.prims.is_empty() {
         return;
     }
@@ -686,6 +704,19 @@ pub fn render_with_decals(bm: &mut Bitmap, m: &Model, ramps: &[Vec<u8>], decal_m
             + scene.smooth;
         (c, r)
     };
+
+    if m.aa >= 2 {
+        render_rgba_aa(
+            bm,
+            pal,
+            m,
+            &scene,
+            ramps,
+            decal_maps,
+            (r_m, u_m, f_m, view_dir, light, bc, br, px_per_unit),
+        );
+        return;
+    }
 
     let ao_strength = m.ao as f32 / 10.0;
     let (w, h) = (bm.width() as i32, bm.height() as i32);
@@ -952,6 +983,436 @@ pub fn render_with_decals(bm: &mut Bitmap, m: &Model, ramps: &[Vec<u8>], decal_m
     }
 }
 
+fn lerp_rgb(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    let mt = 1.0 - t;
+    [
+        (a[0] as f32 * mt + b[0] as f32 * t).round() as u8,
+        (a[1] as f32 * mt + b[1] as f32 * t).round() as u8,
+        (a[2] as f32 * mt + b[2] as f32 * t).round() as u8,
+        255,
+    ]
+}
+
+fn over_rgba(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
+    let sa = src[3] as f32 / 255.0;
+    if sa <= 0.0 {
+        return dst;
+    }
+    if sa >= 1.0 {
+        return src;
+    }
+    let da = dst[3] as f32 / 255.0;
+    let oa = sa + da * (1.0 - sa);
+    if oa <= 1e-6 {
+        return [0, 0, 0, 0];
+    }
+    let mix = |sc: u8, dc: u8| -> u8 {
+        ((sc as f32 * sa + dc as f32 * da * (1.0 - sa)) / oa)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [
+        mix(src[0], dst[0]),
+        mix(src[1], dst[1]),
+        mix(src[2], dst[2]),
+        (oa * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn sample_bilerp(dmap: &Bitmap, pal: &Palette, u: f32, v: f32) -> [u8; 4] {
+    let (dw, dh) = (dmap.width() as f32, dmap.height() as f32);
+    let fx = (u * dw - 0.5).clamp(0.0, (dw - 1.0).max(0.0));
+    let fy = (v * dh - 0.5).clamp(0.0, (dh - 1.0).max(0.0));
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let x1 = (x0 + 1).min(dmap.width().saturating_sub(1));
+    let y1 = (y0 + 1).min(dmap.height().saturating_sub(1));
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let get = |x, y| dmap.pixel_rgba(x, y, pal).unwrap_or([0, 0, 0, 0]);
+    let c00 = get(x0, y0);
+    let c10 = get(x1, y0);
+    let c01 = get(x0, y1);
+    let c11 = get(x1, y1);
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+    let a = c00[3] as f32 * w00 + c10[3] as f32 * w10 + c01[3] as f32 * w01 + c11[3] as f32 * w11;
+    if a <= 0.5 {
+        return [0, 0, 0, 0];
+    }
+    let ch = |k: usize| -> u8 {
+        let num = c00[k] as f32 * c00[3] as f32 * w00
+            + c10[k] as f32 * c10[3] as f32 * w10
+            + c01[k] as f32 * c01[3] as f32 * w01
+            + c11[k] as f32 * c11[3] as f32 * w11;
+        (num / a).round().clamp(0.0, 255.0) as u8
+    };
+    [ch(0), ch(1), ch(2), a.round().clamp(0.0, 255.0) as u8]
+}
+
+/// 벡터 + 2.5D 하이브리드 렌더링: 적응형 서브픽셀 MSAA + 32비트 RGBA 벡터 데칼 + 컬러 벡터 잉크선!
+#[allow(clippy::too_many_arguments)]
+fn render_rgba_aa(
+    bm: &mut Bitmap,
+    pal: &Palette,
+    m: &Model,
+    scene: &Scene,
+    ramps: &[Vec<u8>],
+    decal_maps: &[Bitmap],
+    cam: (V3, V3, V3, V3, V3, V3, f32, f32),
+) {
+    let (r_m, u_m, f_m, view_dir, light, bc, br, px_per_unit) = cam;
+    let (w, h) = (bm.width() as i32, bm.height() as i32);
+    let ao_strength = m.ao as f32 / 10.0;
+    let aa_n = m.aa.clamp(2, 4) as i32;
+
+    // 램프별 RGBA 테이블 미리 풀어두기
+    let ramp_rgbas: Vec<Vec<[u8; 4]>> = ramps
+        .iter()
+        .map(|rk| {
+            rk.iter()
+                .map(|&k| pal.get(k).map_or([0, 0, 0, 0], |c| c.normalized().0))
+                .collect()
+        })
+        .collect();
+
+    // 재질별 컬러 잉크 색 (가장 어두운 램프 색을 55%로 더 깊게 톤다운!)
+    let ink_rgbas: Vec<[u8; 4]> = ramp_rgbas
+        .iter()
+        .map(|cols| {
+            let base = cols.last().copied().unwrap_or([24, 16, 30, 255]);
+            [
+                (base[0] as f32 * 0.56).round() as u8,
+                (base[1] as f32 * 0.52).round() as u8,
+                (base[2] as f32 * 0.60).round() as u8,
+                255,
+            ]
+        })
+        .collect();
+
+    #[derive(Clone, Copy)]
+    struct Sample {
+        t: f32,
+        i: usize,
+        mat: usize,
+        rgba: [u8; 4],
+        has_decal: bool,
+    }
+
+    let trace = |fx: f32, fy: f32| -> Option<Sample> {
+        let sx = (fx - m.ox as f32) / px_per_unit;
+        let sy = (m.oy as f32 - fy) / px_per_unit;
+        let base = add(scale(r_m, sx), scale(u_m, sy));
+        let oc = sub(base, bc);
+        let b = dot(oc, f_m);
+        let disc = b * b - (dot(oc, oc) - br * br);
+        if disc < 0.0 {
+            return None;
+        }
+        let (mut t, t1) = (-b - disc.sqrt(), -b + disc.sqrt());
+        let mut hit = None;
+        for _ in 0..160 {
+            let p = add(base, scale(f_m, t));
+            let d = scene.dist(p);
+            if d < 0.01 {
+                hit = Some((t, p));
+                break;
+            }
+            t += d.max(0.01);
+            if t > t1 {
+                break;
+            }
+        }
+        let (t, p) = hit?;
+        let i = scene.nearest(p);
+        let cols = &ramp_rgbas[i];
+        if cols.is_empty() {
+            return None;
+        }
+        let normal = scene.normal(p);
+        let lambert = dot(normal, light);
+        let occ = if ao_strength > 0.0 {
+            scene.occlusion(p, normal, light) * ao_strength
+        } else {
+            0.0
+        };
+        // 부드러운 벡터 애니 셀-그라데이션 셰이딩 (단절은 선명하되 띠 경계만 0.06 폭으로 매끈하게 블렌딩!)
+        let lit = (0.62 + 0.38 * lambert - occ * 0.44).clamp(0.0, 1.0);
+        let mut col = if cols.len() >= 5 {
+            if lit > 0.78 {
+                let u = ((lit - 0.78) / 0.08).clamp(0.0, 1.0);
+                lerp_rgb(cols[1], cols[0], u)
+            } else if lit > 0.46 {
+                let u = ((0.78 - lit) / 0.32).clamp(0.0, 1.0);
+                lerp_rgb(cols[1], cols[2], u * 0.28)
+            } else if lit > 0.27 {
+                let u = ((0.46 - lit) / 0.08).clamp(0.0, 1.0);
+                lerp_rgb(cols[1], cols[2], u)
+            } else if lit > 0.14 {
+                let u = ((0.27 - lit) / 0.08).clamp(0.0, 1.0);
+                lerp_rgb(cols[2], cols[3], u)
+            } else {
+                let u = ((0.14 - lit) / 0.08).clamp(0.0, 1.0);
+                lerp_rgb(cols[3], cols[4], u)
+            }
+        } else {
+            let pos = (1.0 - lit) * (cols.len() - 1) as f32;
+            let idx = (pos.floor() as usize).min(cols.len() - 1);
+            cols[idx]
+        };
+
+        // 3D 부드러운 머리카락 엔젤링(이방성 가로 광택 띠!)
+        let prim_ramp = m.prims[i].ramp.as_str();
+        for g in &m.gloss {
+            if g.ramp == prim_ramp {
+                let zc = g.z_center as f32 / 10.0;
+                let zh = (g.z_half as f32 / 10.0).max(0.1);
+                let dz = (p[2] - zc).abs();
+                let nv = dot(normal, view_dir);
+                if dz <= zh && nv > 0.22 && normal[2] > -0.15 && normal[2] < 0.78 {
+                    let ang = p[1].atan2(p[0]);
+                    let seg = ((ang * 3.0).cos() + 0.35).clamp(0.0, 1.0);
+                    let fall = (1.0 - dz / zh).clamp(0.0, 1.0);
+                    let strength = (seg * fall * 1.4).clamp(0.0, 0.92);
+                    col = lerp_rgb(col, cols[0], strength);
+                }
+            }
+        }
+
+        // 32비트 RGBA 벡터 데칼 바이리니어 알파 합성 (눈·볼터치·체크치마!)
+        let mut has_decal = false;
+        for (di, d) in m.decals.iter().enumerate() {
+            if d.ramp != prim_ramp {
+                continue;
+            }
+            let Some(dmap) = decal_maps.get(di) else {
+                continue;
+            };
+            if dmap.width() == 0 || dmap.height() == 0 {
+                continue;
+            }
+            let uv = match d.kind {
+                DecalKind::Spherical {
+                    cx,
+                    cy,
+                    cz,
+                    lon_span,
+                    lat_span,
+                    lat_off,
+                } => {
+                    let v = [
+                        p[0] - cx as f32 / 10.0,
+                        p[1] - cy as f32 / 10.0,
+                        p[2] - cz as f32 / 10.0,
+                    ];
+                    let lon = v[1].atan2(v[0]).to_degrees();
+                    let lat = v[2].atan2(v[0].hypot(v[1])).to_degrees();
+                    let ls = (lon_span as f32 / 10.0).max(1.0);
+                    let ts = (lat_span as f32 / 10.0).max(1.0);
+                    let lo = lat_off as f32 / 10.0;
+                    let u = 0.5 + lon / ls;
+                    let vv = 0.5 - (lat - lo) / ts;
+                    (u >= 0.0 && u < 1.0 && vv >= 0.0 && vv < 1.0).then_some((u, vv))
+                }
+                DecalKind::Cylindrical {
+                    cx,
+                    cy,
+                    z0,
+                    z1,
+                    repeats,
+                } => {
+                    let vx = p[0] - cx as f32 / 10.0;
+                    let vy = p[1] - cy as f32 / 10.0;
+                    let za = z0 as f32 / 10.0;
+                    let zb = z1 as f32 / 10.0;
+                    if p[2] >= za && p[2] <= zb && zb > za {
+                        let rep = (repeats as f32 / 10.0).max(1.0);
+                        let ang = (vy.atan2(vx) / std::f32::consts::TAU + 1.0) % 1.0;
+                        let u = (ang * rep) % 1.0;
+                        let vv = ((zb - p[2]) / (zb - za)).clamp(0.0, 0.9999);
+                        Some((u, vv))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some((u, vv)) = uv {
+                let dc = sample_bilerp(dmap, pal, u, vv);
+                if dc[3] > 0 {
+                    col = over_rgba(col, dc);
+                    has_decal = true;
+                }
+            }
+        }
+
+        Some(Sample {
+            t,
+            i,
+            mat: scene.mat_ids[i],
+            rgba: col,
+            has_decal,
+        })
+    };
+
+    // Pass 1: 픽셀 중앙 1차 레이마칭
+    let mut center: Vec<Option<Sample>> = vec![None; (w * h).max(0) as usize];
+    for py in 0..h {
+        for px in 0..w {
+            center[(py * w + px) as usize] = trace(px as f32 + 0.5, py as f32 + 0.5);
+        }
+    }
+
+    let at_c = |x: i32, y: i32| -> Option<Sample> {
+        (x >= 0 && y >= 0 && x < w && y < h)
+            .then(|| center[(y * w + x) as usize])
+            .flatten()
+    };
+
+    // Pass 2: 실루엣·재질경계·깊이점프·데칼 영역만 적응형 N×N MSAA 서브픽셀 샘플링!
+    let contour = m.contour as f32 / 10.0;
+    let crease = m.crease as f32 / 10.0;
+    let ink_w = m.ink as f32 / 10.0;
+    let mut out_rgba: Vec<[u8; 4]> = vec![[0, 0, 0, 0]; (w * h).max(0) as usize];
+
+    for py in 0..h {
+        for px in 0..w {
+            let cur = at_c(px, py);
+            let mut need_aa = cur.is_some_and(|s| s.has_decal);
+            if !need_aa {
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1)] {
+                    let nb = at_c(px + dx, py + dy);
+                    match (cur, nb) {
+                        (None, Some(_)) | (Some(_), None) => {
+                            need_aa = true;
+                            break;
+                        }
+                        (Some(a), Some(b))
+                            if a.mat != b.mat || (a.t - b.t).abs() > 1.2 || b.has_decal =>
+                        {
+                            need_aa = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let idx = (py * w + px) as usize;
+            if !need_aa {
+                if let Some(s) = cur {
+                    out_rgba[idx] = s.rgba;
+                }
+                continue;
+            }
+            let mut sr = 0.0_f32;
+            let mut sg = 0.0_f32;
+            let mut sb = 0.0_f32;
+            let mut hits = 0u32;
+            let total = (aa_n * aa_n) as f32;
+            for sy in 0..aa_n {
+                let fy = py as f32 + (sy as f32 + 0.5) / aa_n as f32;
+                for sx in 0..aa_n {
+                    let fx = px as f32 + (sx as f32 + 0.5) / aa_n as f32;
+                    if let Some(s) = trace(fx, fy) {
+                        sr += s.rgba[0] as f32;
+                        sg += s.rgba[1] as f32;
+                        sb += s.rgba[2] as f32;
+                        hits += 1;
+                    }
+                }
+            }
+            if hits > 0 {
+                let hf = hits as f32;
+                out_rgba[idx] = [
+                    (sr / hf).round() as u8,
+                    (sg / hf).round() as u8,
+                    (sb / hf).round() as u8,
+                    ((hf / total) * 255.0).round() as u8,
+                ];
+            }
+        }
+    }
+
+    // Pass 3: 부드러운 재질별 컬러 벡터 잉크 외곽선 & 내부 3D 크리즈 선화!
+    if ink_w > 0.0 {
+        let base_rgba = out_rgba.clone();
+        let rad = ink_w.ceil().max(1.0) as i32;
+        for py in 0..h {
+            for px in 0..w {
+                let idx = (py * w + px) as usize;
+                let cur = at_c(px, py);
+                // (a) 외부 실루엣 안티에일리어싱 컬러 잉크선
+                if base_rgba[idx][3] < 245 {
+                    let mut best_cov = 0.0_f32;
+                    let mut best_ink = [24, 16, 30, 255];
+                    for dy in -rad..=rad {
+                        for dx in -rad..=rad {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let dist = ((dx * dx + dy * dy) as f32).sqrt();
+                            if dist > ink_w + 0.65 {
+                                continue;
+                            }
+                            let nx = px + dx;
+                            let ny = py + dy;
+                            if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                                continue;
+                            }
+                            let na = base_rgba[(ny * w + nx) as usize][3] as f32 / 255.0;
+                            if na > 0.05 {
+                                let cov = ((ink_w + 0.55 - dist) / 1.1).clamp(0.0, 1.0) * na;
+                                if cov > best_cov {
+                                    best_cov = cov;
+                                    if let Some(ns) = at_c(nx, ny) {
+                                        best_ink = ink_rgbas[ns.i];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if best_cov > 0.02 {
+                        let mut ink_c = best_ink;
+                        ink_c[3] = (best_cov * 245.0).round().clamp(0.0, 255.0) as u8;
+                        // 실루엣 픽셀은 잉크선 위에 본체 색을 얹어 부드럽게 연결!
+                        out_rgba[idx] = over_rgba(ink_c, base_rgba[idx]);
+                    }
+                }
+                // (b) 내부 3D 겹침 경계(앞머리·옷깃·팔·리본) 부드러운 색선 크리즈!
+                if let Some(s) = cur
+                    && !s.has_decal
+                {
+                    let mut line_alpha = 0.0_f32;
+                    for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                        if let Some(nb) = at_c(px + dx, py + dy) {
+                            if contour > 0.0 && nb.t < s.t - contour {
+                                line_alpha = line_alpha.max(0.72);
+                            } else if crease > 0.0 && nb.mat != s.mat && nb.t < s.t - crease {
+                                line_alpha = line_alpha.max(0.42);
+                            }
+                        }
+                    }
+                    if line_alpha > 0.0 {
+                        let mut ic = ink_rgbas[s.i];
+                        ic[3] = (line_alpha * 255.0).round() as u8;
+                        out_rgba[idx] = over_rgba(out_rgba[idx], ic);
+                    }
+                }
+            }
+        }
+    }
+
+    // 최종 32비트 RGBA 레이어에 알파 합성 (아래에 그린 vector 배경/그림자 위에 깔끔하게 얹힘!)
+    let dst = bm.ensure_rgba(pal);
+    for i in 0..out_rgba.len() {
+        if out_rgba[i][3] > 0 {
+            dst[i] = over_rgba(dst[i], out_rgba[i]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -969,6 +1430,8 @@ mod tests {
             style: ShadeStyle::Classic,
             ao: 0,
             crease: 0,
+            aa: 0,
+            ink: 0,
             prims,
             gloss: Vec::new(),
             decals: Vec::new(),
@@ -1201,7 +1664,8 @@ mod tests {
         });
         let mut decal_bm = Bitmap::new(4, 4);
         decal_bm.rect(1, 1, 2, 2, b'X');
-        render_with_decals(&mut b, &m, &[b"abcde".to_vec()], &[decal_bm]);
+        let pal = Palette::default();
+        render_with_decals(&mut b, &pal, &m, &[b"abcde".to_vec()], &[decal_bm]);
         assert_eq!(b.get(12, 12), Some(b'X'), "구면 정중앙에 데칼 색 X 가 투영된다");
     }
 }

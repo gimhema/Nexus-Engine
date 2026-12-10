@@ -164,12 +164,11 @@ fn draw_scaled(
     let grid = opt.grid && s >= 4;
     for py in 0..bm.height() {
         for px in 0..bm.width() {
-            let c = bm.get(px as i32, py as i32).and_then(|c| pal.get(c));
+            let c = bm.pixel_rgba(px, py, pal);
             let ghosted = ghost
-                .and_then(|g| g.get(px as i32, py as i32))
-                .and_then(|c| pal.get(c))
-                .is_some_and(|c| c.normalized().0[3] > 0);
-            let base = match c.map(|c| c.normalized().0) {
+                .and_then(|g| g.pixel_rgba(px, py, pal))
+                .is_some_and(|c| c[3] > 0);
+            let base = match c {
                 Some(c) if c[3] > 0 => blend(BACKGROUND, shown(c, opt.mode)),
                 _ if ghosted => mix(BACKGROUND, ONION, 0.35),
                 _ => BACKGROUND,

@@ -170,6 +170,8 @@ pub enum Op {
     },
     /// 3D 모형을 원하는 방향·고도에서 찍어 램프 색으로 칠한다 — [`crate::model`].
     Model(crate::model::Model),
+    /// 2D 안티에일리어싱 벡터 드로잉 — [`crate::vector`].
+    Vector(crate::vector::VectorBlock),
     /// 왼쪽 절반을 오른쪽에 좌우 대칭으로 복사한다. 가로가 홀수면 가운데 열은 그대로.
     Mirror,
     /// `(x, y, 가로, 세로)` 사각형에 내접하는 채운 타원.
@@ -282,6 +284,7 @@ impl Op {
             | Self::Shade { .. }
             | Self::Light { .. }
             | Self::Model(_)
+            | Self::Vector(_)
             | Self::Pattern { .. } => Vec::new(),
         }
     }
@@ -403,6 +406,7 @@ impl fmt::Display for Op {
             } => {
                 write!(f, "speckle {} {} {percent} {seed}", ch(a), ch(b))
             }
+            Self::Vector(vb) => write!(f, "{vb}"),
         }
     }
 }

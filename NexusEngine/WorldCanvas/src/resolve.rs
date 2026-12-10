@@ -116,8 +116,9 @@ impl<'a> Resolver<'a> {
                     .iter()
                     .map(|d| self.get(&d.part).map_err(|e| Error::at(d.line, e.msg)))
                     .collect::<Result<Vec<_>>>()?;
-                crate::model::render_with_decals(bm, m, &ramps, &decal_maps);
+                crate::model::render_with_decals(bm, &self.doc.palette, m, &ramps, &decal_maps);
             }
+            Op::Vector(vb) => crate::vector::render(bm, &self.doc.palette, vb),
             Op::Mirror => bm.mirror(),
             Op::Ellipse { x, y, w, h, c } => bm.ellipse(*x, *y, *w, *h, *c),
             Op::Poly { c, points } => bm.poly(points, *c),

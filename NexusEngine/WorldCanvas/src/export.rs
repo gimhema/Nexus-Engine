@@ -48,8 +48,18 @@ impl Rgba8 {
         ]
     }
 
-    /// 팔레트 비트맵을 `(ox, oy)` 에 그린다.
+    /// 팔레트 또는 벡터 RGBA 비트맵을 `(ox, oy)` 에 그린다.
     pub fn draw(&mut self, bm: &Bitmap, pal: &Palette, ox: u32, oy: u32) {
+        if bm.has_rgba() {
+            for y in 0..bm.height() {
+                for x in 0..bm.width() {
+                    if let Some(c) = bm.pixel_rgba(x, y, pal) {
+                        self.put(ox + x, oy + y, c);
+                    }
+                }
+            }
+            return;
+        }
         self.draw_only(bm, pal, ox, oy, |_| true);
     }
 
@@ -62,6 +72,16 @@ impl Rgba8 {
         oy: u32,
         keep: impl Fn(u8) -> bool,
     ) {
+        if bm.has_rgba() {
+            for y in 0..bm.height() {
+                for x in 0..bm.width() {
+                    if let Some(c) = bm.pixel_rgba(x, y, pal) {
+                        self.put(ox + x, oy + y, c);
+                    }
+                }
+            }
+            return;
+        }
         for y in 0..bm.height() {
             for x in 0..bm.width() {
                 let c = bm

@@ -21,4 +21,5 @@ pub mod parse;
 pub mod preview;
 pub mod profile;
 pub mod resolve;
+pub mod vector;
 pub mod world;
