@@ -523,10 +523,12 @@ fn per_frame(text: &str, i: usize, count: usize) -> std::result::Result<String, 
     Ok(out)
 }
 
-/// `model <yaw> <pitch> <ox> <oy> [scale S] [smooth K] [contour D] [blend all|material] [style classic|anime] [ao A] [crease C]` … `end` — [`crate::model`].
+/// `model <yaw> <pitch> <ox> <oy> [scale S] [smooth K] [contour D] [blend all|material] [style classic|anime|vn|watercolor|cel|pop|airy] [ao A] [crease C] [aa N] [ink W]` … `end` — [`crate::model`].
 fn parse_model(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::model::Model> {
-    use crate::model::{BlendMode, Decal, DecalKind, Gloss, Kind, Model, Prim, ShadeStyle, tenths};
-    let usage = "형식: model <방향°> <고도°> <원점x> <원점y> [scale 배율] [smooth 폭] [contour 깊이] [blend all|material] [style classic|anime] [ao 강도] [crease 깊이]";
+    use crate::model::{
+        BlendMode, Decal, DecalKind, Gloss, Kind, Model, Prim, ShadeStyle, Tint, tenths,
+    };
+    let usage = "형식: model <방향°> <고도°> <원점x> <원점y> [scale 배율] [smooth 폭] [contour 깊이] [blend all|material] [style classic|anime|vn|watercolor|cel|pop|airy] [ao 강도] [crease 깊이] [aa N] [ink 두께]";
     if w.len() < 5 || !(w.len() - 5).is_multiple_of(2) {
         return Err(l.err(usage));
     }
@@ -548,6 +550,7 @@ fn parse_model(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::mod
         prims: Vec::new(),
         gloss: Vec::new(),
         decals: Vec::new(),
+        tints: Vec::new(),
     };
     if !(0..=90).contains(&m.pitch) {
         return Err(l.err("고도는 0~90"));
@@ -559,11 +562,15 @@ fn parse_model(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::mod
                 "material" => m.blend = BlendMode::Material,
                 _ => return Err(l.err(format!("blend 는 all·material 중 하나: {}", kv[1]))),
             },
-            "style" => match kv[1] {
-                "classic" => m.style = ShadeStyle::Classic,
-                "anime" => m.style = ShadeStyle::Anime,
-                _ => return Err(l.err(format!("style 은 classic·anime 중 하나: {}", kv[1]))),
-            },
+            "style" => {
+                m.style = ShadeStyle::from_name(kv[1]).ok_or_else(|| {
+                    l.err(format!(
+                        "style 은 {} 중 하나: {}",
+                        ShadeStyle::NAMES.join("·"),
+                        kv[1]
+                    ))
+                })?;
+            }
             "scale" => {
                 let v = num(kv[1])?;
                 if v <= 0 {
@@ -632,6 +639,30 @@ fn parse_model(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::mod
                 });
                 continue;
             }
+            "tint" => {
+                if iw.len() != 5 && iw.len() != 6 {
+                    return Err(inner.err("형식: tint <램프> <z0> <z1> <#rrggbb> [강도(0..1)]"));
+                }
+                let col = Rgba::parse_hex(iw[4]).map_err(|e| inner.err(e))?;
+                let strength = if iw.len() == 6 {
+                    let s = inum(iw[5])?;
+                    if !(0..=10).contains(&s) {
+                        return Err(inner.err("tint 강도는 0~1"));
+                    }
+                    s
+                } else {
+                    7
+                };
+                m.tints.push(Tint {
+                    ramp: iw[1].to_owned(),
+                    z0: inum(iw[2])?,
+                    z1: inum(iw[3])?,
+                    color: col.0,
+                    strength,
+                    line: inner.no,
+                });
+                continue;
+            }
             "decal" => {
                 if iw.len() != 8 && iw.len() != 9 {
                     return Err(inner.err(
@@ -677,7 +708,7 @@ fn parse_model(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::mod
         }
         let kind = Kind::from_name(iw[0]).ok_or_else(|| {
             inner.err(format!(
-                "모형 도형은 {}·gloss·decal·cyl_decal 중 하나: {}",
+                "모형 도형은 {}·gloss·tint·decal·cyl_decal 중 하나: {}",
                 Kind::NAMES.join("·"),
                 iw[0]
             ))
