@@ -111,10 +111,24 @@ pub enum ShadeStyle {
     Pop,
     /// 하이키 에어리 파스텔 글로우: 빛을 머금은 밝은 노출 + 연보라 음영 + 역광 헤일로 블룸 + 옅은 파스텔 선화.
     Airy,
+    /// 그래픽 누아르·사이버 쿠노이치 잉크 셀: 굵고 깊은 칠흑 그림자 블록 + 네온 핑크/마젠타 역광 림 + 글로시 라텍스 스페큘러.
+    Noir,
+    /// 모던 하이디테일 가챠·네오와후: 초극세 컬러 슬레이트 선화 + 청명한 셀-페인팅 하이브리드 + 아이스 페리윙클 음영 + 보석 하이라이트.
+    Gacha,
 }
 
 impl ShadeStyle {
-    pub const NAMES: [&str; 7] = ["classic", "anime", "vn", "watercolor", "cel", "pop", "airy"];
+    pub const NAMES: [&str; 9] = [
+        "classic",
+        "anime",
+        "vn",
+        "watercolor",
+        "cel",
+        "pop",
+        "airy",
+        "noir",
+        "gacha",
+    ];
 
     #[must_use]
     pub fn from_name(s: &str) -> Option<Self> {
@@ -126,6 +140,8 @@ impl ShadeStyle {
             "cel" => Self::Cel,
             "pop" => Self::Pop,
             "airy" => Self::Airy,
+            "noir" => Self::Noir,
+            "gacha" => Self::Gacha,
             _ => return None,
         })
     }
@@ -140,6 +156,8 @@ impl ShadeStyle {
             Self::Cel => "cel",
             Self::Pop => "pop",
             Self::Airy => "airy",
+            Self::Noir => "noir",
+            Self::Gacha => "gacha",
         }
     }
 }
@@ -840,7 +858,9 @@ pub fn render_with_decals(
                 | ShadeStyle::Watercolor
                 | ShadeStyle::Cel
                 | ShadeStyle::Pop
-                | ShadeStyle::Airy => {
+                | ShadeStyle::Airy
+                | ShadeStyle::Noir
+                | ShadeStyle::Gacha => {
                     let occ = if ao_strength > 0.0 {
                         scene.occlusion(p, normal, light) * ao_strength
                     } else {
@@ -1153,13 +1173,15 @@ fn render_rgba_aa(
         })
         .collect();
 
-    // 화풍별 재질 컬러 잉크 색 & 선화 강도 (수채/에어리는 옅은 파스텔 색선, 팝은 굵고 짙은 잉크!)
+    // 화풍별 재질 컬러 잉크 색 & 선화 강도 (수채/에어리는 옅은 파스텔 색선, 팝/누아르는 굵고 짙은 잉크, 가챠는 초극세 컬러선!)
     let (ink_alpha_max, contour_alpha, crease_alpha) = match m.style {
-        ShadeStyle::Watercolor => (178.0_f32, 0.50_f32, 0.28_f32),
+        ShadeStyle::Watercolor => (205.0_f32, 0.56_f32, 0.34_f32),
         ShadeStyle::Airy => (162.0_f32, 0.44_f32, 0.22_f32),
         ShadeStyle::Cel => (228.0_f32, 0.66_f32, 0.38_f32),
         ShadeStyle::Vn => (222.0_f32, 0.62_f32, 0.36_f32),
         ShadeStyle::Pop => (255.0_f32, 0.88_f32, 0.60_f32),
+        ShadeStyle::Noir => (255.0_f32, 0.94_f32, 0.68_f32),
+        ShadeStyle::Gacha => (234.0_f32, 0.72_f32, 0.44_f32),
         ShadeStyle::Classic | ShadeStyle::Anime => (245.0_f32, 0.72_f32, 0.42_f32),
     };
     let ink_rgbas: Vec<[u8; 4]> = ramp_rgbas
@@ -1168,14 +1190,14 @@ fn render_rgba_aa(
             let base = cols.last().copied().unwrap_or([24, 16, 30, 255]);
             match m.style {
                 ShadeStyle::Watercolor => {
-                    // 따뜻한 세피아-라벤더 색연필·수채 색선
+                    // 따뜻한 세피아-라벤더 색연필·수채 색선 (윤곽이 뭉개지지 않되 부드럽고 따뜻한 톤)
                     let dark = [
-                        (base[0] as f32 * 0.68).round() as u8,
-                        (base[1] as f32 * 0.58).round() as u8,
-                        (base[2] as f32 * 0.66).round() as u8,
+                        (base[0] as f32 * 0.62).round() as u8,
+                        (base[1] as f32 * 0.52).round() as u8,
+                        (base[2] as f32 * 0.62).round() as u8,
                         255,
                     ];
-                    lerp_rgb(dark, [142, 108, 128, 255], 0.36)
+                    lerp_rgb(dark, [132, 94, 120, 255], 0.34)
                 }
                 ShadeStyle::Airy => {
                     // 투명하게 녹아드는 연보라-라벤더 파스텔 색선
@@ -1213,6 +1235,25 @@ fn render_rgba_aa(
                         (base[2] as f32 * 0.34).round() as u8,
                         255,
                     ]
+                }
+                ShadeStyle::Noir => {
+                    // 그래픽 누아르 칠흑 코믹 잉크선
+                    [
+                        (base[0] as f32 * 0.16).round() as u8,
+                        (base[1] as f32 * 0.12).round() as u8,
+                        (base[2] as f32 * 0.20).round() as u8,
+                        255,
+                    ]
+                }
+                ShadeStyle::Gacha => {
+                    // 모던 하이디테일 가챠 초극세 슬레이트-인디고 컬러 선화
+                    let fine = [
+                        (base[0] as f32 * 0.46).round() as u8,
+                        (base[1] as f32 * 0.44).round() as u8,
+                        (base[2] as f32 * 0.58).round() as u8,
+                        255,
+                    ];
+                    lerp_rgb(fine, [66, 62, 108, 255], 0.22)
                 }
                 ShadeStyle::Classic | ShadeStyle::Anime => [
                     (base[0] as f32 * 0.56).round() as u8,
@@ -1298,22 +1339,24 @@ fn render_rgba_aa(
                 c
             }
             ShadeStyle::Watercolor => {
-                // 판타지 파스텔 수채·색연필: 하이키 투명 워시 + 따뜻한 라벤더-피치 그림자 + 수채화 종이 입자감
-                let grain = (p[0] * 11.3 + p[1] * 7.7).sin() * (p[2] * 13.1 - p[0] * 5.9).cos();
-                let lit = (0.67 + 0.35 * lambert - occ * 0.34 + grain * 0.068).clamp(0.0, 1.0);
+                // 판타지 파스텔 수채·색연필: 하이키 투명 워시 + 젖은 경계(Wet-edge) 안료 고임 + 라벤더 투명 그늘 + 따뜻한 크림 햇살 림
+                let grain = (p[0] * 7.3 + p[1] * 5.7).sin() * (p[2] * 8.1 - p[0] * 4.3).cos();
+                let lit = (0.66 + 0.36 * lambert - occ * 0.36 + grain * 0.042).clamp(0.0, 1.0);
                 let mut c = sample_smooth_ramp(lit);
-                // 어두운 그림자를 칙칙한 검정 대신 맑은 라벤더-피치 수채 워시로 틴트!
-                if lit < 0.58 {
-                    let sh = ((0.58 - lit) / 0.58).clamp(0.0, 1.0);
-                    c = lerp_rgb(c, [204, 184, 232, 255], sh * 0.30);
+                // 수채화 터미네이터 젖은 경계(안료가 가장자리에 은은히 고임)
+                let wet = 1.0 - ((lit - 0.48).abs() / 0.11).clamp(0.0, 1.0);
+                if wet > 0.0 {
+                    c = lerp_rgb(c, [186, 168, 224, 255], wet * 0.18);
                 }
-                // 수채 젖은 경계(Wet-edge pigment pooling) + 따뜻한 햇살 크림 역광
-                if nv > 0.24 && nv < 0.44 {
-                    let edge = 1.0 - ((nv - 0.34).abs() / 0.10).clamp(0.0, 1.0);
-                    c = lerp_rgb(c, cols[cols.len().min(3) - 1], edge * 0.18);
-                } else if nv <= 0.24 {
-                    let rim = ((0.24 - nv) / 0.24).clamp(0.0, 1.0);
-                    c = lerp_rgb(c, [255, 248, 236, 255], rim * 0.42);
+                // 어두운 그림자를 칙칙한 검정 대신 맑은 라벤더-퍼플 수채 워시로 틴트!
+                if lit < 0.54 {
+                    let sh = ((0.54 - lit) / 0.54).clamp(0.0, 1.0);
+                    c = lerp_rgb(c, [196, 178, 234, 255], sh * 0.34);
+                }
+                // 따뜻한 햇살 크림 역광 림
+                if nv <= 0.28 {
+                    let rim = ((0.28 - nv) / 0.28).clamp(0.0, 1.0);
+                    c = lerp_rgb(c, [255, 250, 238, 255], rim * 0.44);
                 }
                 c
             }
@@ -1391,6 +1434,98 @@ fn render_rgba_aa(
                 if nv < 0.46 {
                     let rim = ((0.46 - nv) / 0.46).clamp(0.0, 1.0);
                     c = lerp_rgb(c, [248, 251, 255, 255], rim * rim * 0.60);
+                }
+                c
+            }
+            ShadeStyle::Noir => {
+                // 그래픽 누아르·사이버 쿠노이치 잉크 셀: 날카로운 명암 단절 + 칠흑 잉크 그림자 블록 + 글로시 라텍스 스페큘러 + 네온 핑크/마젠타 역광 림!
+                let base_mid = cols[cols.len().min(2) - 1];
+                let base_lum = 0.299 * base_mid[0] as f32
+                    + 0.587 * base_mid[1] as f32
+                    + 0.114 * base_mid[2] as f32;
+                let lit = (0.52 + 0.52 * lambert - occ * 0.58).clamp(0.0, 1.0);
+                let mut c = if cols.len() >= 5 {
+                    if lit > 0.80 {
+                        let u = ((lit - 0.80) / 0.025).clamp(0.0, 1.0);
+                        lerp_rgb(cols[1], cols[0], u)
+                    } else if lit > 0.46 {
+                        cols[1]
+                    } else if lit > 0.26 {
+                        let u = ((0.46 - lit) / 0.025).clamp(0.0, 1.0);
+                        lerp_rgb(cols[1], cols[2], u)
+                    } else {
+                        let u = ((0.26 - lit) / 0.03).clamp(0.0, 1.0);
+                        let deep = if base_lum < 155.0 {
+                            [13, 9, 18, 255]
+                        } else {
+                            cols[3]
+                        };
+                        lerp_rgb(cols[2], deep, u)
+                    }
+                } else {
+                    sample_smooth_ramp(lit)
+                };
+                // 글로시 라텍스/아머/칠기 Blinn-Phong 샤프 스페큘러 (어둡거나 붉은 재질에서 가장 또렷하게 번쩍!)
+                let nh = dot(normal, half_vec).clamp(0.0, 1.0);
+                if nh > 0.85 && base_lum < 170.0 {
+                    let sp = ((nh - 0.85) / 0.045).clamp(0.0, 1.0);
+                    c = lerp_rgb(c, [244, 234, 252, 255], sp * 0.68);
+                }
+                // 시그니처 일렉트릭 핫핑크/마젠타 역광 림라이트 (흑발·검정 슈트·크림슨 의상 가장자리를 네온 핑크로 가름!)
+                if nv < 0.36 {
+                    let rim = ((0.36 - nv) / 0.14).clamp(0.0, 1.0);
+                    if base_lum < 145.0 {
+                        c = lerp_rgb(c, [255, 118, 204, 255], rim * 0.66);
+                    } else {
+                        c = lerp_rgb(c, [255, 224, 240, 255], rim * 0.34);
+                    }
+                }
+                c
+            }
+            ShadeStyle::Gacha => {
+                // 모던 하이디테일 가챠·네오와후: 투명한 전면부 + 칼같되 벨벳 같은 셀-페인팅 터미네이터 + 아이스 페리윙클 음영 + 보석 하이라이트!
+                let base_mid = cols[cols.len().min(2) - 1];
+                let base_lum = 0.299 * base_mid[0] as f32
+                    + 0.587 * base_mid[1] as f32
+                    + 0.114 * base_mid[2] as f32;
+                let lit = (0.64 + 0.38 * lambert - occ * 0.40).clamp(0.0, 1.0);
+                let mut c = if cols.len() >= 5 {
+                    if lit > 0.80 {
+                        let u = ((lit - 0.80) / 0.06).clamp(0.0, 1.0);
+                        lerp_rgb(cols[1], cols[0], u)
+                    } else if lit > 0.46 {
+                        let u = ((0.80 - lit) / 0.34).clamp(0.0, 1.0);
+                        lerp_rgb(cols[1], cols[2], u * 0.18)
+                    } else if lit > 0.24 {
+                        let u = ((0.46 - lit) / 0.05).clamp(0.0, 1.0);
+                        lerp_rgb(cols[1], cols[2], u)
+                    } else {
+                        let u = ((0.24 - lit) / 0.06).clamp(0.0, 1.0);
+                        lerp_rgb(cols[2], cols[3], u)
+                    }
+                } else {
+                    sample_smooth_ramp(lit)
+                };
+                // 청명한 아이스 페리윙클/코발트 그림자 바운스 (흰 머리·흰 기모노가 칙칙한 회색이 아니라 맑은 청보라빛으로 음영!)
+                if lit < 0.48 {
+                    let sh = ((0.48 - lit) / 0.48).clamp(0.0, 1.0);
+                    let bounce = if base_lum > 180.0 {
+                        [168, 182, 242, 255]
+                    } else {
+                        [98, 102, 182, 255]
+                    };
+                    c = lerp_rgb(c, bounce, sh * 0.24);
+                }
+                // 선명한 보석/실크 스페큘러 글린트
+                let nh = dot(normal, half_vec).clamp(0.0, 1.0);
+                if nh > 0.89 {
+                    let sp = ((nh - 0.89) / 0.05).clamp(0.0, 1.0);
+                    c = lerp_rgb(c, [246, 252, 255, 255], sp * 0.44);
+                }
+                // 맑은 스카이-화이트 역광 림라이트
+                if nv < 0.32 && normal[2] > -0.15 {
+                    let rim = ((0.32 - nv) / 0.16).clamp(0.0, 1.0);
+                    c = lerp_rgb(c, [238, 246, 255, 255], rim * 0.42);
                 }
                 c
             }
@@ -1474,6 +1609,22 @@ fn render_rgba_aa(
                             (
                                 lerp_rgb(cols[0], [255, 255, 255, 255], 0.55),
                                 seg * double_ring * 0.88,
+                            )
+                        }
+                        ShadeStyle::Noir => {
+                            let seg = if (ang * 4.0).cos() > -0.20 { 1.0 } else { 0.0 };
+                            let sharp = ((fall - 0.20) / 0.22).clamp(0.0, 1.0);
+                            (
+                                lerp_rgb(cols[0], [255, 138, 214, 255], 0.72),
+                                seg * sharp * 0.96,
+                            )
+                        }
+                        ShadeStyle::Gacha => {
+                            let seg = ((ang * 3.5).cos() + 0.40).clamp(0.0, 1.0);
+                            let crisp = (fall * 1.25).clamp(0.0, 1.0);
+                            (
+                                lerp_rgb(cols[0], [238, 250, 255, 255], 0.65),
+                                seg * crisp * 0.86,
                             )
                         }
                         ShadeStyle::Vn | ShadeStyle::Classic | ShadeStyle::Anime => {
@@ -1710,8 +1861,13 @@ fn render_rgba_aa(
         }
     }
 
-    // Pass 4: Airy 화풍 전용 소프트 파스텔 뽀샤시 글로우(하이라이트 픽셀 은은한 3×3 블룸!)
-    if m.style == ShadeStyle::Airy {
+    // Pass 4: Airy / Gacha 화풍 하이라이트 블룸 (Airy 는 뽀샤시 0.22, Gacha 는 초극세 디테일을 지키는 은은한 광채 0.10!)
+    if matches!(m.style, ShadeStyle::Airy | ShadeStyle::Gacha) {
+        let (lum_th, max_str) = if m.style == ShadeStyle::Airy {
+            (205.0_f32, 0.22_f32)
+        } else {
+            (222.0_f32, 0.10_f32)
+        };
         let src = out_rgba.clone();
         for py in 1..(h - 1) {
             for px in 1..(w - 1) {
@@ -1731,14 +1887,14 @@ fn render_rgba_aa(
                         }
                         let lum =
                             0.299 * nb[0] as f32 + 0.587 * nb[1] as f32 + 0.114 * nb[2] as f32;
-                        if lum > 205.0 {
+                        if lum > lum_th {
                             let w_k = if dx == 0 && dy == 0 {
                                 0.35
                             } else if dx == 0 || dy == 0 {
                                 0.14
                             } else {
                                 0.08
-                            } * ((lum - 205.0) / 50.0).clamp(0.0, 1.0);
+                            } * ((lum - lum_th) / (255.0 - lum_th)).clamp(0.0, 1.0);
                             br += nb[0] as f32 * w_k;
                             bg += nb[1] as f32 * w_k;
                             bb += nb[2] as f32 * w_k;
@@ -1747,7 +1903,7 @@ fn render_rgba_aa(
                     }
                 }
                 if bw > 0.01 {
-                    let s = (bw * 0.22).clamp(0.0, 0.22);
+                    let s = (bw * max_str).clamp(0.0, max_str);
                     let glow_c = [
                         (br / bw).round().clamp(0.0, 255.0) as u8,
                         (bg / bw).round().clamp(0.0, 255.0) as u8,
@@ -2073,13 +2229,19 @@ mod tests {
         let b_cel = make(ShadeStyle::Cel);
         let b_air = make(ShadeStyle::Airy);
         let b_pop = make(ShadeStyle::Pop);
+        let b_noir = make(ShadeStyle::Noir);
+        let b_gacha = make(ShadeStyle::Gacha);
         // 아래쪽(y=19)은 핑크 틴트가 섞여 R > B 가 된다
         let bot = b_cel.pixel_rgba(14, 19, &pal).unwrap();
         assert!(bot[0] > bot[2], "하단 핑크 틴트가 적용되어야 함: {bot:?}");
-        // Airy 와 Pop 은 외곽선·밝기에서 뚜렷이 달라야 한다
+        // Airy·Pop·Noir·Gacha 는 외곽선·밝기·음영에서 뚜렷이 달라야 한다
         assert_ne!(
             b_air.pixel_rgba(14, 14, &pal),
             b_pop.pixel_rgba(14, 14, &pal)
+        );
+        assert_ne!(
+            b_noir.pixel_rgba(18, 18, &pal),
+            b_gacha.pixel_rgba(18, 18, &pal)
         );
     }
 }

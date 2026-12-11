@@ -523,12 +523,12 @@ fn per_frame(text: &str, i: usize, count: usize) -> std::result::Result<String, 
     Ok(out)
 }
 
-/// `model <yaw> <pitch> <ox> <oy> [scale S] [smooth K] [contour D] [blend all|material] [style classic|anime|vn|watercolor|cel|pop|airy] [ao A] [crease C] [aa N] [ink W]` … `end` — [`crate::model`].
+/// `model <yaw> <pitch> <ox> <oy> [scale S] [smooth K] [contour D] [blend all|material] [style classic|anime|vn|watercolor|cel|pop|airy|noir|gacha] [ao A] [crease C] [aa N] [ink W]` … `end` — [`crate::model`].
 fn parse_model(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::model::Model> {
     use crate::model::{
         BlendMode, Decal, DecalKind, Gloss, Kind, Model, Prim, ShadeStyle, Tint, tenths,
     };
-    let usage = "형식: model <방향°> <고도°> <원점x> <원점y> [scale 배율] [smooth 폭] [contour 깊이] [blend all|material] [style classic|anime|vn|watercolor|cel|pop|airy] [ao 강도] [crease 깊이] [aa N] [ink 두께]";
+    let usage = "형식: model <방향°> <고도°> <원점x> <원점y> [scale 배율] [smooth 폭] [contour 깊이] [blend all|material] [style classic|anime|vn|watercolor|cel|pop|airy|noir|gacha] [ao 강도] [crease 깊이] [aa N] [ink 두께]";
     if w.len() < 5 || !(w.len() - 5).is_multiple_of(2) {
         return Err(l.err(usage));
     }

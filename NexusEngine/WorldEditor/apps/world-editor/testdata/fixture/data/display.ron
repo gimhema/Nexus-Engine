@@ -55,11 +55,33 @@
         ),
         102: (
             name: "고블린",
-            // WorldCanvas 원본: WorldCanvas/sprites/goblin.canvas
-            sheet: "assets/worldcanvas/goblin.sheet.ron",
+            // 옛 원본 goblin.canvas 는 저장소에서 지워졌다 — 아이소 8방향 고블린(iso_monsters.py)을 모든 시점에 쓴다.
+            sheet: "assets/worldcanvas/iso_goblin.sheet.ron",
         ),
         103: (
             name: "테스트액터",
+        ),
+        // 아이소 8방향 몬스터 5종 — WorldCanvas/tools/iso_monsters.py → sprites/iso_*.canvas.
+        // 8방향 시트 하나를 모든 시점에 쓴다 (따로 그린 횡스크롤 시트가 없다).
+        160: (
+            name: "고블린 정찰병",
+            sheet: "assets/worldcanvas/iso_goblin.sheet.ron",
+        ),
+        161: (
+            name: "해골 전사",
+            sheet: "assets/worldcanvas/iso_skeleton.sheet.ron",
+        ),
+        162: (
+            name: "서리 늑대",
+            sheet: "assets/worldcanvas/iso_wolf.sheet.ron",
+        ),
+        163: (
+            name: "화염 임프",
+            sheet: "assets/worldcanvas/iso_imp.sheet.ron",
+        ),
+        164: (
+            name: "이끼 바위 골렘",
+            sheet: "assets/worldcanvas/iso_golem.sheet.ron",
         ),
         106: (
             name: "동굴 슬라임",
@@ -154,6 +176,8 @@
         9: (name: "화염구"),
         10: (name: "독 물기"),
         11: (name: "돌풍 베기"),
+        12: (name: "불꽃 탄"),
+        13: (name: "내려찍기"),
     },
 
     // 진영의 표시 이름. 번호는 rules.ron 의 진영 번호(서버 EFactionId 번호 공간)와 같다.

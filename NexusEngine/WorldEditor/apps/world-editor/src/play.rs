@@ -5949,6 +5949,67 @@ mod tests {
         assert_eq!(kept.terrain[VILLAGE_ZONE].cells.len(), 2);
     }
 
+    /// 아이소 몬스터 5종(액터 160~164) — 플레이어 곁에 세우면 각자 기본 공격(임프는 불꽃 탄, 골렘은 내려찍기)으로 친다.
+    #[test]
+    fn the_five_iso_monsters_attack_the_player() {
+        for actor in 160..=164 {
+            let mut s = village_with(None);
+            settle(&mut s, 5);
+            let me = s.player();
+            let p = s.world().unit(me).unwrap().pos();
+            let id = s.data.resolve_actor(ActorId::new(actor), ItemKind::Monster);
+            assert_eq!(id, ActorId::new(actor), "rules.ron 에 액터 {actor} 가 있다");
+            let def = s.data.unit_def(id);
+            let foe = s
+                .auth
+                .world_mut()
+                .spawn_unit(p + Vec2::new(1.5, 0.0), 0.0, def);
+            let full = s.world().unit(me).unwrap().hp();
+            settle(&mut s, 100);
+            let hp = s.world().unit(me).unwrap().hp();
+            assert!(hp < full, "액터 {actor} 가 플레이어를 친다 ({full} → {hp})");
+            assert!(s.world().unit(foe).is_some_and(|u| u.hp() > 0));
+        }
+    }
+
+    /// 노드 채집물(`worldgen.ron` content — 블록 3~6)은 아이소에서도 부서지고 그 바이옴의 재료를 떨어뜨린다.
+    #[test]
+    fn node_gatherables_break_into_their_materials() {
+        // (블록, 타격 수, 떨어지는 재료) — 참나무·덤불(들판), 눈 소나무·눈 바위(설원)
+        for (block, hits, item) in [(3, 4, 920), (4, 1, 921), (5, 4, 922), (6, 3, 923)] {
+            let mut s = village_with(None);
+            settle(&mut s, 5);
+            let me = s.player();
+            let p = s.world().unit(me).unwrap().pos();
+            let tiles = s.world().tiles();
+            let here = tiles.world_to_tile(p);
+            let at = nexus_sim::TileCoord::new(here.x + 1, here.y);
+            let center = tiles.tile_center(at);
+            s.auth.world_mut().tiles_mut().set(
+                at,
+                nexus_sim::Tile {
+                    walkable: false,
+                    block: nexus_sim::BlockId(block),
+                    ..nexus_sim::Tile::default()
+                },
+            );
+            for _ in 0..hits {
+                s.dig_at(center);
+                settle(&mut s, 6);
+            }
+            assert!(
+                s.world().tiles().get(at).unwrap().is_empty(),
+                "블록 {block} 이 {hits} 번에 부서진다 — {:?}",
+                s.log
+            );
+            let dropped = s
+                .world()
+                .ground_items()
+                .any(|(_, g)| g.stack.item == ItemId(item));
+            assert!(dropped, "블록 {block} → 재료 {item} — {:?}", s.log);
+        }
+    }
+
     /// 들판(바이옴 1)의 밤 — 슬라임이 플레이어 둘레로 몰려오고 필드보스가 나타난다. 이름이 붙어 있다.
     #[test]
     fn night_in_the_field_brings_raiders_and_the_field_boss() {

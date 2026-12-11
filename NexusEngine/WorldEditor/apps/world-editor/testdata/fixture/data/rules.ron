@@ -62,6 +62,8 @@
         10: (range: 1.5, cooldown_ms: 1200, damage_mult: 1.0, buff: Some(1)),  // 독 물기 — 슬라임 왕
         // 돌풍 베기 — 강베기 + 돌 던지기를 조합해 얻는다 (skill_fusions 1). 대상 둘레 1.5m.
         11: (range: 3.0, cooldown_ms: 4000, damage_mult: 2.2, mp_cost: 25, radius: 1.5),
+        12: (range: 5.0, cooldown_ms: 2200, damage_mult: 1.0, projectile_speed: 10),  // 불꽃 탄 — 화염 임프
+        13: (range: 2.0, cooldown_ms: 2600, damage_mult: 1.6, radius: 1.5),  // 내려찍기 — 바위 골렘 (MP 없이, 둘레 1.5m)
     },
 
     // 버프·상태이상 (R2b) — 수치는 파생 스탯에 더해지고, 같은 버프를 다시 걸면 시간만 다시 잰다.
@@ -275,6 +277,87 @@
             loot: Some(1),
             exp_reward: 400,
             bounty: 100,
+        ),
+        // 아이소 8방향 몬스터 5종 (WorldCanvas/tools/iso_monsters.py → sprites/iso_*.canvas). 드롭은 아직 슬라임 표.
+        // 고블린 정찰병 — 빠르고 약하다.
+        160: (
+            move_speed: 3.4,
+            max_hp: 70,
+            attack: 14,
+            defense: 2,
+            faction: 201,
+            ai: Aggressive,
+            aggro_range: 7.0,
+            leash_range: 16.0,
+            basic_attack: Some(1),
+            loot: Some(1),
+            exp_reward: 70,
+            respawn_ms: 12000,
+            bounty: 18,
+        ),
+        // 해골 전사 — 느리고 단단하다.
+        161: (
+            move_speed: 2.2,
+            max_hp: 160,
+            attack: 24,
+            defense: 8,
+            faction: 201,
+            ai: Aggressive,
+            aggro_range: 7.0,
+            leash_range: 16.0,
+            basic_attack: Some(3),
+            loot: Some(1),
+            exp_reward: 150,
+            respawn_ms: 15000,
+            bounty: 30,
+        ),
+        // 서리 늑대 — 멀리서 알아채고 빨리 달려든다.
+        162: (
+            move_speed: 4.2,
+            max_hp: 120,
+            attack: 22,
+            defense: 4,
+            faction: 201,
+            ai: Aggressive,
+            aggro_range: 10.0,
+            leash_range: 20.0,
+            basic_attack: Some(2),
+            loot: Some(1),
+            exp_reward: 130,
+            respawn_ms: 15000,
+            bounty: 25,
+        ),
+        // 화염 임프 — 떨어져서 불꽃 탄을 쏜다.
+        163: (
+            move_speed: 3.0,
+            max_hp: 90,
+            attack: 20,
+            defense: 3,
+            faction: 201,
+            ai: Aggressive,
+            aggro_range: 9.0,
+            leash_range: 18.0,
+            basic_attack: Some(12),
+            loot: Some(1),
+            exp_reward: 120,
+            respawn_ms: 15000,
+            bounty: 25,
+        ),
+        // 이끼 바위 골렘 — 크고 느리며 둘레를 내려찍는다.
+        164: (
+            move_speed: 1.4,
+            max_hp: 500,
+            attack: 32,
+            defense: 14,
+            faction: 201,
+            ai: Aggressive,
+            aggro_range: 6.0,
+            leash_range: 14.0,
+            basic_attack: Some(13),
+            loot: Some(1),
+            exp_reward: 350,
+            respawn_ms: 30000,
+            bounty: 80,
         ),
         // 들판의 거대 슬라임 — 필드보스 (field_bosses). 밤에 마을 들판에 한 마리만 나타나고,
         // 플레이어가 쌓은 블록이 길을 막으면 부수고 온다 (breaks_built).
