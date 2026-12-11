@@ -32,6 +32,8 @@ worldcanvas — 텍스트 원본(.canvas)으로 픽셀 스프라이트 시트를
                                                 여러 원본의 같은 프레임을 발 높이 맞춰 한 장에 + 디테일 밀도
   build   <원본.canvas> [--out 폴더]             시트 PNG + .sheet.ron 출력 (경로는 output 블록)
                                                 월드 원본이면 타일셋 PNG + 맵마다 <이름>.map.ron
+  verify  <원본.canvas | 폴더>…                    원본을 다시 그려 결과물(output 의 PNG·발광 마스크)과 대조
+                                                폴더는 그 안의 *.canvas. 하나라도 다르면 실패로 끝난다
   analyze <그림.png> [--crop x,y,w,h] [--colors N]
                                                 참고 그림의 색 수·재질별 램프·단계 폭·색상 회전, 팔레트 초안
   profile <원본.canvas[:프레임] | 그림.png[@x,y,w,h]>… [--downscale N] [--colors N]
@@ -132,6 +134,7 @@ fn run(raw: &[String]) -> Result<()> {
         "lineup" => cmd_lineup(&args),
         "lint" => cmd_lint(&args),
         "build" => cmd_build(&args),
+        "verify" => cmd_verify(&args),
         "import" => cmd_import(&args),
         "analyze" => cmd_analyze(&args),
         "profile" => cmd_profile(&args),
@@ -474,6 +477,31 @@ fn cmd_lineup(a: &Args) -> Result<()> {
     write(Path::new(out), &export::encode_png(&img)?)?;
     println!("{out} ({}x{})", img.width, img.height);
     Ok(())
+}
+
+fn cmd_verify(a: &Args) -> Result<()> {
+    if a.positional.is_empty() {
+        return Err(Error::new("verify: 원본 파일이나 폴더를 하나 이상 줄 것"));
+    }
+    let paths: Vec<PathBuf> = a.positional.iter().map(PathBuf::from).collect();
+    let report = worldcanvas::verify::verify(&paths);
+    for (source, reason) in &report.mismatches {
+        eprintln!("✗ {}: {reason}", source.display());
+    }
+    println!(
+        "대조 {}개 · 어긋남 {}개 · 결과물 없는 원본 {}개",
+        report.checked,
+        report.mismatches.len(),
+        report.skipped.len()
+    );
+    if report.ok() {
+        Ok(())
+    } else {
+        Err(Error::new(format!(
+            "결과물이 원본과 어긋난 원본 {}개",
+            report.mismatches.len()
+        )))
+    }
 }
 
 fn cmd_build(a: &Args) -> Result<()> {

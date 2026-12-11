@@ -30,7 +30,7 @@ import grim_sd as G  # noqa: E402
 from grim_sd import P, L_, tatters, sway  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT.parent / "WorldEditor" / "assets" / "worldcanvas" / "paperdoll" / "grim"
+OUT = ROOT.parent / "WorldEditor" / "projects" / "demo" / "assets" / "worldcanvas" / "paperdoll" / "grim"
 # Windows 는 실행 파일에 .exe 가 붙는다.
 WC = Path(os.environ.get("WORLDCANVAS_BIN") or ROOT / "target" / "release" / ("worldcanvas.exe" if os.name == "nt" else "worldcanvas"))
 

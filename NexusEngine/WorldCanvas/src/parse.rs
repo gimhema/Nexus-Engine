@@ -2009,7 +2009,8 @@ end
 
     #[test]
     fn shared_palette_is_used_relative_to_the_file() {
-        let sprites = Path::new(env!("CARGO_MANIFEST_DIR")).join("sprites");
+        // 엔진 시험 전용 픽스처 — 게임의 팔레트에 묶이지 않게 (tests/fixtures/palettes/common.palette).
+        let sprites = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sprites");
         let src = MINI.replacen(
             "  W #ffffff\n",
             "  W #ffffff\n  use ../palettes/common.palette\n",

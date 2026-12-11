@@ -25,7 +25,7 @@ from iso_objhead import (POOL, RAMPS as OBJ_RAMPS, cone, head_bell, head_cage,  
                          head_candle, head_lantern)
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT.parent / "WorldEditor" / "assets" / "worldcanvas" / "paperdoll" / "grim_iso"
+OUT = ROOT.parent / "WorldEditor" / "projects" / "demo" / "assets" / "worldcanvas" / "paperdoll" / "grim_iso"
 WC = Path(os.environ.get("WORLDCANVAS_BIN") or ROOT / "target" / "release" / ("worldcanvas.exe" if os.name == "nt" else "worldcanvas"))
 PITCH = int(next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--pitch=")), 30))
 CELL = (80, 100)

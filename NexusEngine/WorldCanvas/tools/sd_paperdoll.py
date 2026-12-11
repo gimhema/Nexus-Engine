@@ -40,7 +40,7 @@ import template_f_head as HF  # noqa: E402
 import template_m_head as HM  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT.parent / "WorldEditor" / "assets" / "worldcanvas" / "paperdoll"
+OUT = ROOT.parent / "WorldEditor" / "projects" / "demo" / "assets" / "worldcanvas" / "paperdoll"
 # 실행 파일 — 검사(cargo test)는 WORLDCANVAS_BIN 으로 방금 빌드한 것을 넘긴다
 # Windows 는 실행 파일에 .exe 가 붙는다.
 WC = Path(os.environ.get("WORLDCANVAS_BIN") or ROOT / "target" / "release" / ("worldcanvas.exe" if os.name == "nt" else "worldcanvas"))

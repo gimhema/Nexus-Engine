@@ -26,7 +26,7 @@ import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT.parent / "WorldEditor" / "assets" / "worldcanvas" / "paperdoll"
+OUT = ROOT.parent / "WorldEditor" / "projects" / "demo" / "assets" / "worldcanvas" / "paperdoll"
 PREVIEW = ROOT / "preview"
 
 # 엔진 방향 순서 (0=동, 반시계): 동·북·서·남. 서는 동의 좌우 반전.

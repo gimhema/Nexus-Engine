@@ -22,4 +22,5 @@ pub mod preview;
 pub mod profile;
 pub mod resolve;
 pub mod vector;
+pub mod verify;
 pub mod world;
