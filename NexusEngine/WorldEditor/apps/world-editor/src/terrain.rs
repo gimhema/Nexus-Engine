@@ -1130,7 +1130,7 @@ const PROP_VIEW_PAD: i32 = 8;
 mod tests {
     /// 데모의 지형 데이터 — 예전 내장본 자리 (`crate::demo`).
     fn demo_terrain() -> &'static str {
-        crate::demo::text("data/terrain.ron")
+        crate::fixture::text("data/terrain.ron")
     }
 
     use super::*;
@@ -1152,12 +1152,17 @@ mod tests {
 
     /// 저장소 루트 — 그림 경로의 기준. 테스트는 크레이트 폴더에서 돌아간다.
     fn root() -> std::path::PathBuf {
-        crate::demo::root()
+        crate::fixture::root()
     }
 
     /// 파일 형식 한 줄을 바꿔 시험용 데이터를 만든다.
     fn tweaked(from: &str, to: &str) -> Result<TerrainPlan, String> {
-        parse(&demo_terrain().replacen(from, to, 1), &root())
+        tweaked_in(&root(), from, to)
+    }
+
+    /// 그림 파일까지 읽는 시험 — 그림이 있는 폴더(데모)를 준다.
+    fn tweaked_in(root: &Path, from: &str, to: &str) -> Result<TerrainPlan, String> {
+        parse(&demo_terrain().replacen(from, to, 1), root)
     }
 
     #[test]
@@ -1176,12 +1181,18 @@ mod tests {
 
     #[test]
     fn diamond_ground_and_prop_foot_are_read() {
-        let plan = tweaked(
+        let Some(demo) = crate::fixture::demo_assets("diamond_ground_and_prop_foot_are_read")
+        else {
+            return;
+        };
+        let plan = tweaked_in(
+            &demo,
             r#"1: (name: "풀", tileset: "overworld", px: (80, 144, 16, 16)),"#,
             r#"1: (name: "풀", tileset: "overworld", px: (80, 144, 16, 16), diamond: true),"#,
         )
         .and_then(|_| {
-            tweaked(
+            tweaked_in(
+                &demo,
                 r#"100: (name: "집", tileset: "overworld", px: (96, 0, 80, 64)),"#,
                 r#"100: (name: "집", tileset: "overworld", px: (96, 0, 80, 64), foot: 8),"#,
             )
@@ -1189,7 +1200,8 @@ mod tests {
         .unwrap();
         // 16px/m — 8px 는 0.5m 올린다.
         assert!((plan.entries[&ArtId::new(100)].foot - 0.5).abs() < 1e-6);
-        let ground = tweaked(
+        let ground = tweaked_in(
+            &demo,
             r#"1: (name: "풀", tileset: "overworld", px: (80, 144, 16, 16)),"#,
             r#"1: (name: "풀", tileset: "overworld", px: (80, 144, 16, 16), diamond: true),"#,
         )
@@ -1199,8 +1211,11 @@ mod tests {
 
     #[test]
     fn shipped_terrain_data_is_valid() {
+        let Some(demo) = crate::fixture::demo_assets("shipped_terrain_data_is_valid") else {
+            return;
+        };
         // 저장소에 들어 있는 조합(데이터 + 그림)이 실제로 읽히는지.
-        let plan = parse(demo_terrain(), &root()).expect("내장 지형 데이터가 유효해야 한다");
+        let plan = parse(demo_terrain(), &demo).expect("내장 지형 데이터가 유효해야 한다");
         assert!(!plan.entries.is_empty(), "그림이 하나도 없다");
         assert!(
             plan.entries.values().any(|p| p.kind == ArtKind::Ground),
@@ -1232,7 +1247,11 @@ mod tests {
 
     #[test]
     fn a_region_outside_the_picture_is_rejected() {
-        let err = tweaked("px: (96, 0, 80, 64)", "px: (96, 0, 8000, 64)")
+        let Some(demo) = crate::fixture::demo_assets("a_region_outside_the_picture_is_rejected")
+        else {
+            return;
+        };
+        let err = tweaked_in(&demo, "px: (96, 0, 80, 64)", "px: (96, 0, 8000, 64)")
             .err()
             .unwrap_or_default();
         assert!(err.contains("밖"), "{err}");

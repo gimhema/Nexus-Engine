@@ -719,7 +719,7 @@ mod tests {
     use super::*;
 
     fn catalog() -> Option<Catalog> {
-        Catalog::load(&crate::demo::root()).ok()
+        Catalog::load(&crate::fixture::root()).ok()
     }
 
     /// 손으로 만든 카탈로그 — 생성기 결과(애셋)가 없어도 규칙을 본다.

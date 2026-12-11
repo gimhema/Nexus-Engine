@@ -164,7 +164,7 @@ pub(crate) fn load(path: &Path) -> Result<MapPiece, String> {
 #[cfg(test)]
 fn resolve(path: &Path) -> PathBuf {
     if path.is_relative() && !path.exists() {
-        let alt = crate::demo::root().join(path);
+        let alt = crate::fixture::root().join(path);
         if alt.exists() {
             return alt;
         }

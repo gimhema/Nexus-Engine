@@ -404,7 +404,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("data")).unwrap();
         let rules = crate::game_data::GameData::embedded_rules();
-        let display = crate::demo::text("data/display.ron");
+        let display = crate::fixture::text("data/display.ron");
         std::fs::write(dir.join(RULES_PATH), rules).unwrap();
         std::fs::write(dir.join(DISPLAY_PATH), display).unwrap();
 

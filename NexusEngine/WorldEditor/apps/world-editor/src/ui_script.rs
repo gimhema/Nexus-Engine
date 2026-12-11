@@ -62,7 +62,7 @@ mod tests {
     fn the_shipped_pause_button_drinks_a_potion_and_resumes() {
         // 시험은 작업 디렉터리에 data/ 가 없어 내장본을 읽는다 — 디스크가 없을 때의 규칙 그대로.
         let mut ui = UiScripts {
-            root: crate::demo::root(),
+            root: crate::fixture::root(),
             ..UiScripts::default()
         };
         let path = "scripts/ui/pause.rhai";
@@ -94,10 +94,10 @@ mod tests {
     fn the_pause_screen_says_when_there_is_no_potion_as_it_opens() {
         // ui/pause.ui.ron 의 on_open → scripts/ui/pause.rhai 의 opened().
         let screen =
-            crate::screen::Screens::read_screen(crate::demo::text("ui/pause.ui.ron")).unwrap();
+            crate::screen::Screens::read_screen(crate::fixture::text("ui/pause.ui.ron")).unwrap();
         let hook = screen.on_open.expect("일시정지 화면에 on_open");
         let mut ui = UiScripts {
-            root: crate::demo::root(),
+            root: crate::fixture::root(),
             ..UiScripts::default()
         };
         assert!(

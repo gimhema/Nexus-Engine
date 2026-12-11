@@ -1782,7 +1782,7 @@ mod tests {
     /// 내장 규칙은 읽힌다 (조각 파일은 WorldCanvas 빌드 결과라 여기서는 크기만 맞는 가짜로).
     #[test]
     fn the_embedded_rules_parse() {
-        let f: GenFile = ron::from_str(crate::demo::text("data/worldgen.ron")).unwrap();
+        let f: GenFile = ron::from_str(crate::fixture::text("data/worldgen.ron")).unwrap();
         assert_eq!(f.version, 1);
         assert!(!f.pieces.is_empty());
     }

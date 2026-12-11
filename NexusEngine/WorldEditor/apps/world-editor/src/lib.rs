@@ -24,10 +24,10 @@ mod backdrop;
 mod class_file;
 mod content;
 mod day_night;
-#[cfg(test)]
-mod demo;
 mod economy;
 mod edit;
+#[cfg(test)]
+mod fixture;
 mod game_data;
 mod grid;
 mod launcher;

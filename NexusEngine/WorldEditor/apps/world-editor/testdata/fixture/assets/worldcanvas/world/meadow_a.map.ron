@@ -1,0 +1,66 @@
+// WorldCanvas 가 meadow.canvas 에서 만든 맵 조각 — 직접 고치지 말고 원본을 고친 뒤 다시 빌드한다.
+//
+// runs = 칸 규칙 (WorldEditor 존 파일 tiles.runs 와 같은 모양, 기본 칸은 적지 않는다).
+// art  = 칸 그림 — 타일셋 그림 번호 (행 우선, 0 부터). 빈 칸은 적지 않는다.
+// ground·props = WorldEditor terrain.ron 의 지면·오브젝트 번호 (아이소 조각 — 존 파일 art·props 와 같은 모양).
+// markers = 칸에 세울 NPC·몬스터·포털 (actor = WorldEditor 액터 번호).
+// y = 0 이 맨 아래 행이다.
+(
+    version: 1,
+    name: "meadow_a",
+    tileset: "meadow.png",
+    cell: (16, 16),
+    tileset_columns: 7,
+    width: 32,
+    height: 10,
+    runs: [
+        (y: 0, x: 0, len: 32, walkable: false, level: 0, ramp: false, block: 9),
+        (y: 1, x: 0, len: 6, walkable: false, level: 0, ramp: false, block: 1),
+        (y: 1, x: 6, len: 4, walkable: false, level: 0, ramp: false, block: 9),
+        (y: 1, x: 10, len: 7, walkable: false, level: 0, ramp: false, block: 1),
+        (y: 1, x: 17, len: 1, walkable: false, level: 0, ramp: false, block: 9),
+        (y: 1, x: 18, len: 10, walkable: false, level: 0, ramp: false, block: 1),
+        (y: 1, x: 28, len: 3, walkable: false, level: 0, ramp: false, block: 9),
+        (y: 1, x: 31, len: 1, walkable: false, level: 0, ramp: false, block: 1),
+        (y: 2, x: 0, len: 32, walkable: false, level: 0, ramp: false, block: 1),
+        (y: 3, x: 0, len: 32, walkable: false, level: 0, ramp: false, block: 1),
+        (y: 4, x: 10, len: 5, walkable: false, level: 0, ramp: false, block: 1),
+        (y: 4, x: 19, len: 1, walkable: true, level: 0, ramp: true),
+        (y: 5, x: 11, len: 3, walkable: false, level: 0, ramp: false, block: 1),
+        (y: 5, x: 19, len: 1, walkable: true, level: 0, ramp: true),
+        (y: 6, x: 19, len: 1, walkable: true, level: 0, ramp: true),
+        (y: 7, x: 19, len: 4, walkable: true, level: 1, ramp: false, block: 2),
+    ],
+    art: [
+        (y: 0, x: 0, len: 32, tile: 2),
+        (y: 1, x: 0, len: 6, tile: 0),
+        (y: 1, x: 6, len: 4, tile: 2),
+        (y: 1, x: 10, len: 7, tile: 0),
+        (y: 1, x: 17, len: 1, tile: 2),
+        (y: 1, x: 18, len: 10, tile: 0),
+        (y: 1, x: 28, len: 3, tile: 2),
+        (y: 1, x: 31, len: 1, tile: 0),
+        (y: 2, x: 0, len: 32, tile: 0),
+        (y: 3, x: 0, len: 10, tile: 1),
+        (y: 3, x: 10, len: 5, tile: 0),
+        (y: 3, x: 15, len: 17, tile: 1),
+        (y: 4, x: 2, len: 1, tile: 5),
+        (y: 4, x: 5, len: 1, tile: 6),
+        (y: 4, x: 10, len: 1, tile: 1),
+        (y: 4, x: 11, len: 3, tile: 0),
+        (y: 4, x: 14, len: 1, tile: 1),
+        (y: 4, x: 19, len: 1, tile: 4),
+        (y: 4, x: 23, len: 1, tile: 6),
+        (y: 4, x: 26, len: 1, tile: 5),
+        (y: 5, x: 11, len: 3, tile: 1),
+        (y: 5, x: 19, len: 1, tile: 4),
+        (y: 6, x: 19, len: 1, tile: 4),
+        (y: 7, x: 19, len: 4, tile: 3),
+    ],
+    ground: [
+    ],
+    props: [
+    ],
+    markers: [
+    ],
+)

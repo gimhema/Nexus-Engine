@@ -544,7 +544,7 @@ mod tests {
 
     #[test]
     fn the_shipped_data_draws_quest_chains_and_flags() {
-        let (levels, _) = Levels::load_in(&crate::demo::root());
+        let (levels, _) = Levels::load_in(&crate::fixture::root());
         let b = Storyboard::collect(&GameData::embedded(), &levels);
         let has = |a: Node, z: Node, l: Link| b.edges.contains(&(a, z, l));
         // 퀘스트 2 는 퀘스트 1 완료가 선행 (R5 데이터 예).

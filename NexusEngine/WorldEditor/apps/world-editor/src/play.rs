@@ -5272,7 +5272,7 @@ mod tests {
 
     /// 마을 존으로 새 게임.
     fn village() -> PlaySession {
-        let scene = crate::zone_file::from_ron(crate::demo::text("zones/village.zone.ron"))
+        let scene = crate::zone_file::from_ron(crate::fixture::text("zones/village.zone.ron"))
             .expect("마을 존");
         let mut s = PlaySession::start(
             &scene,
@@ -5283,7 +5283,7 @@ mod tests {
         .unwrap();
         // 마을의 시점은 레벨 파일대로 (levels/village.level.ron — 2026-12-08 부터 아이소).
         s.set_view(
-            crate::level::Levels::load_in(&crate::demo::root())
+            crate::level::Levels::load_in(&crate::fixture::root())
                 .0
                 .view_of("village"),
         );
@@ -5358,7 +5358,7 @@ mod tests {
     /// (마을은 횡스크롤이 되면서 맵이 존 경계와 같아져 샘플 존으로 본다.)
     #[test]
     fn the_play_map_covers_the_whole_zone_but_the_scene_does_not_change() {
-        let scene = crate::zone_file::from_ron(crate::demo::text("zones/sample.zone.ron"))
+        let scene = crate::zone_file::from_ron(crate::fixture::text("zones/sample.zone.ron"))
             .expect("샘플 존");
         let before = (
             scene.tiles.width(),
@@ -5427,7 +5427,7 @@ mod tests {
         )
         .unwrap();
         s.set_view(
-            crate::level::Levels::load_in(&crate::demo::root())
+            crate::level::Levels::load_in(&crate::fixture::root())
                 .0
                 .view_of(here),
         );
@@ -5447,10 +5447,10 @@ mod tests {
     }
 
     fn village_zone() -> &'static str {
-        crate::demo::text("zones/village.zone.ron")
+        crate::fixture::text("zones/village.zone.ron")
     }
     fn house_zone() -> &'static str {
-        crate::demo::text("zones/house.zone.ron")
+        crate::fixture::text("zones/house.zone.ron")
     }
     /// 마을의 집 문 — `zones/village.zone.ron` (마을 왼쪽 끝).
     const HOUSE_DOOR: Vec2 = Vec2::new(-38.0, 0.6);
@@ -5499,7 +5499,7 @@ mod tests {
     /// R6-2 끝나는 조건: 던전 입장 → 나가는 문이 닫혀 있음 → 보스 처치 → 클리어·보상 → 나가는 문 열림.
     #[test]
     fn the_dungeon_exit_opens_when_the_boss_falls() {
-        let (levels, warnings) = crate::level::Levels::load_in(&crate::demo::root());
+        let (levels, warnings) = crate::level::Levels::load_in(&crate::fixture::root());
         assert!(warnings.is_empty(), "{warnings:?}");
         let clear = levels.clear_of("dungeon").expect("던전 레벨의 클리어");
         let data = GameData::embedded();
@@ -5512,7 +5512,7 @@ mod tests {
             "{:?}",
             data.check_clear(file)
         );
-        let scene = crate::zone_file::from_ron(crate::demo::text("zones/dungeon.zone.ron"))
+        let scene = crate::zone_file::from_ron(crate::fixture::text("zones/dungeon.zone.ron"))
             .expect("던전 존");
         let mut s = PlaySession::start(
             &scene,
@@ -5642,7 +5642,7 @@ mod tests {
         let save = s.save_data(String::new());
         assert_eq!(save.storage, [(0, ItemId(501), 2)]);
         let scene =
-            crate::zone_file::from_ron(crate::demo::text("zones/village.zone.ron")).unwrap();
+            crate::zone_file::from_ron(crate::fixture::text("zones/village.zone.ron")).unwrap();
         let back = PlaySession::start(
             &scene,
             Camera2d::default(),
@@ -5791,7 +5791,7 @@ mod tests {
         let save = s.save_data(String::new());
         assert_eq!(save.quests, [(QuestId(1), Some((0, vec![1])), 0)]);
         let scene =
-            crate::zone_file::from_ron(crate::demo::text("zones/village.zone.ron")).unwrap();
+            crate::zone_file::from_ron(crate::fixture::text("zones/village.zone.ron")).unwrap();
         let back = PlaySession::start(
             &scene,
             Camera2d::default(),
@@ -5848,9 +5848,9 @@ mod tests {
     const VILLAGE_ZONE: &str = "zones/village.zone.ron";
 
     fn village_with(save: Option<SaveData>) -> PlaySession {
-        let mut s = village_from(crate::demo::text("zones/village.zone.ron"), save);
+        let mut s = village_from(crate::fixture::text("zones/village.zone.ron"), save);
         s.set_view(
-            crate::level::Levels::load_in(&crate::demo::root())
+            crate::level::Levels::load_in(&crate::fixture::root())
                 .0
                 .view_of("village"),
         );

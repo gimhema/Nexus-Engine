@@ -2461,18 +2461,21 @@ fn ratio(value: u32, max: u32) -> f32 {
 mod tests {
     use super::*;
 
-    fn font_image() -> Image {
-        let path = crate::demo::root();
-        let theme = Screens::read_theme(crate::demo::text("data/ui.ron")).unwrap();
-        let bytes = std::fs::read(path.join(&theme.font.image)).expect("폰트 그림을 열 수 없다");
+    /// 시험 프로젝트 테마가 가리키는 폰트 그림의 크기 (px) — 받아온 팩의 `font.png`.
+    /// 자리 계산은 그림 크기만 쓰므로 그림 없이도 돈다 (엔진 시험은 애셋에 기대지 않는다).
+    const FONT_IMAGE_SIZE: (u32, u32) = (240, 144);
+
+    /// 데모의 실제 폰트 그림 — 그림이 있을 때만 (`fixture::demo_assets`).
+    fn font_image(demo: &Path) -> Image {
+        let theme = Screens::read_theme(crate::fixture::text("data/ui.ron")).unwrap();
+        let bytes = std::fs::read(demo.join(&theme.font.image)).expect("폰트 그림을 열 수 없다");
         Image::decode_png(&bytes).unwrap()
     }
 
     /// 그림 없이 자리 계산만 하는 화면 — 배율 2, 글자는 8×16.
     fn measured() -> Screens {
-        let image = font_image();
-        let theme = Screens::read_theme(crate::demo::text("data/ui.ron")).unwrap();
-        let (font, panel) = Screens::build_font(&theme, (image.width(), image.height())).unwrap();
+        let theme = Screens::read_theme(crate::fixture::text("data/ui.ron")).unwrap();
+        let (font, panel) = Screens::build_font(&theme, FONT_IMAGE_SIZE).unwrap();
         Screens {
             font: Some(font),
             texture: TextureId::WHITE,
@@ -2504,10 +2507,19 @@ mod tests {
     /// (한글은 비트맵 폰트에 없다 — 시스템 폰트가 있어야 나온다.)
     #[test]
     fn the_embedded_theme_fits_the_font_image() {
-        let image = font_image();
-        let theme = Screens::read_theme(crate::demo::text("data/ui.ron")).unwrap();
+        let Some(demo) = crate::fixture::demo_assets("the_embedded_theme_fits_the_font_image")
+        else {
+            return;
+        };
+        let image = font_image(&demo);
+        assert_eq!(
+            (image.width(), image.height()),
+            FONT_IMAGE_SIZE,
+            "시험의 폰트 그림 크기를 그림에 맞출 것"
+        );
+        let theme = Screens::read_theme(crate::fixture::text("data/ui.ron")).unwrap();
         let (font, _) = Screens::build_font(&theme, (image.width(), image.height())).unwrap();
-        for (id, text) in crate::demo::files("ui", ".ui.ron") {
+        for (id, text) in crate::fixture::files("ui", ".ui.ron") {
             let screen = Screens::read_screen(text).unwrap_or_else(|e| panic!("{id}: {e}"));
             let mut stack: Vec<&Widget> = screen.widgets.iter().collect();
             while let Some(w) = stack.pop() {
@@ -2534,7 +2546,7 @@ mod tests {
 
     #[test]
     fn every_embedded_screen_loads() {
-        for (id, text) in crate::demo::files("ui", ".ui.ron") {
+        for (id, text) in crate::fixture::files("ui", ".ui.ron") {
             Screens::read_screen(text).unwrap_or_else(|e| panic!("내장 화면 '{id}': {e}"));
         }
     }
@@ -2543,7 +2555,7 @@ mod tests {
     /// 해도 바이트가 달라지면 diff 가 지저분해진다 (존 샘플 파일과 같은 규칙).
     #[test]
     fn shipped_screens_are_already_in_editor_format() {
-        for (id, text) in crate::demo::files("ui", ".ui.ron") {
+        for (id, text) in crate::fixture::files("ui", ".ui.ron") {
             let screen = Screens::read_screen(text).unwrap();
             assert_eq!(
                 to_ron(&screen),
@@ -2557,8 +2569,8 @@ mod tests {
     #[test]
     #[ignore = "저장소의 화면 파일을 덮어쓴다 — 필요할 때만 직접 실행"]
     fn regenerate_shipped_screens() {
-        let root = crate::demo::root();
-        for (id, text) in crate::demo::files("ui", ".ui.ron") {
+        let root = crate::fixture::root();
+        for (id, text) in crate::fixture::files("ui", ".ui.ron") {
             let screen = Screens::read_screen(text).unwrap();
             let path = root.join(screen_path(id));
             std::fs::write(&path, to_ron(&screen)).unwrap();

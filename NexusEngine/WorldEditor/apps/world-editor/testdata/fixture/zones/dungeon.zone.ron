@@ -1,0 +1,59 @@
+// Nexus WorldEditor 존 파일 — 형식 1. 단위: 미터, 방향: 라디안(0 = +X, 반시계 +).
+(
+    version: 1,
+    bounds: (
+        min: (-21.0, -10.6),
+        max: (21.43, 12.03),
+    ),
+    tiles: (
+        origin: (-21.0, -10.6),
+        tile_size: 1.414214,
+        width: 30,
+        height: 16,
+        runs: [],
+    ),
+    map: Some("assets/worldcanvas/world/dungeon.map.ron"),
+    art: [],
+    props: [],
+    markers: [
+        (
+            name: "플레이어 스폰 #1",
+            kind: Player,
+            actor: 0,
+            pos: (-15.0, 0.0),
+            size: 1.0,
+            orientation: 0.0,
+        ),
+        (
+            name: "동굴 슬라임",
+            kind: Monster,
+            actor: 106,
+            pos: (-2.0, 0.0),
+            size: 0.8,
+            orientation: 3.1415927,
+            count: 2,
+            radius: 2.0,
+        ),
+        (
+            name: "슬라임 왕",
+            kind: Monster,
+            actor: 104,
+            pos: (14.0, 0.0),
+            size: 1.0,
+            orientation: 3.1415927,
+        ),
+        (
+            name: "나가는 문",
+            kind: Portal,
+            actor: 0,
+            pos: (-18.5, 0.6),
+            size: 2.0,
+            orientation: 0.0,
+            portal: Some((
+                level: "village",
+                to: (35.0, 0.0),
+                requires: Some(Cleared),
+            )),
+        ),
+    ],
+)

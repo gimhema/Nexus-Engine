@@ -1357,7 +1357,7 @@ mod tests {
     use super::*;
 
     fn repo_texts() -> (String, String) {
-        let root = crate::demo::root();
+        let root = crate::fixture::root();
         (
             std::fs::read_to_string(root.join(RULES_PATH)).unwrap(),
             std::fs::read_to_string(root.join(DISPLAY_PATH)).unwrap(),
@@ -1461,7 +1461,7 @@ mod tests {
             table_forms(&r, &d).unwrap()
         };
         // 1 부터 21 까지 다섯 단계 — 1·5·9·13·17·21.
-        let rows = skill_rows(&crate::demo::root(), 5, &forms.skills[&5], 1, 21).unwrap();
+        let rows = skill_rows(&crate::fixture::root(), 5, &forms.skills[&5], 1, 21).unwrap();
         assert_eq!(
             rows.iter().map(|r| r.0).collect::<Vec<_>>(),
             [1, 5, 9, 13, 17, 21]
@@ -1470,7 +1470,7 @@ mod tests {
         assert_eq!(rows[0], (1, 1800, 3000, 15, 0));
         assert_eq!(rows[5], (21, 2200, 3000, 35, 0));
         assert_eq!(
-            skill_rows(&crate::demo::root(), 5, &forms.skills[&5], 1, 1)
+            skill_rows(&crate::fixture::root(), 5, &forms.skills[&5], 1, 1)
                 .unwrap()
                 .len(),
             1

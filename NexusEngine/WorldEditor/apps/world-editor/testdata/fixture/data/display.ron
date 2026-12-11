@@ -1,0 +1,251 @@
+// 표시 데이터 — 클라이언트 쪽 절반. 수치는 rules.ron 에 두고 여기에는 넣지 않는다.
+//
+// 번호는 rules.ron 의 아이템 번호와 같다. 색은 sRGB (땅에 떨어졌을 때의 마름모 색).
+(
+    version: 1,
+
+    // 액터 타입의 표시 이름과 스프라이트 시트. 번호는 rules.ron 의 actors 와 같다.
+    //
+    // sheet 를 생략하거나 읽지 못하면 내장 플레이스홀더를 쓴다. 경로는 작업 디렉터리
+    // (WorldEditor/) 기준. 시트 교체는 **에디터를 다시 시작**해야 반영된다
+    // (그림은 시작할 때 GPU 에 한 번 올린다).
+    actors: {
+        1: (
+            name: "플레이어",
+            // 캐릭터 만들기로 고른 외형(종이 인형 — 머리 사물·옷을 자유롭게)이 있으면 그것을 그리고,
+            // 이 시트는 외형이 없을 때의 기본 그림이다 (등불 머리).
+            // WorldCanvas 원본: WorldCanvas/sprites/grim_obj_lantern.canvas
+            sheet: "assets/worldcanvas/grim_obj_lantern.sheet.ron",
+            views: {"Iso": "assets/worldcanvas/iso_obj_lantern_traveler.sheet.ron"},
+        ),
+        // NPC 는 오브젝트헤드 한 벌 시트 — 머리·차림이 한 그림이다 (WorldCanvas/sprites/grim_obj_*.canvas).
+        10: (
+            name: "마을 사람",
+            sheet: "assets/worldcanvas/grim_obj_candle_robe.sheet.ron",
+            views: {"Iso": "assets/worldcanvas/iso_obj_candle_monk.sheet.ron"},
+        ),
+        11: (
+            name: "상인",
+            sheet: "assets/worldcanvas/grim_obj_cage_coat.sheet.ron",
+            views: {"Iso": "assets/worldcanvas/iso_obj_cage_noble.sheet.ron"},
+            profile: "마을 잡화점 주인. 물약과 마도서를 팔고, 먼 곳으로 가는 길도 안다.",
+        ),
+        12: (
+            name: "대장장이",
+            sheet: "assets/worldcanvas/grim_obj_bell_rags.sheet.ron",
+            views: {"Iso": "assets/worldcanvas/iso_obj_bell_rags.sheet.ron"},
+            profile: "젤리만 넉넉하면 뭐든 만들어 준다. 짐도 맡아 준다.",
+        ),
+        100: (
+            name: "슬라임",
+            sheet: "assets/third_party/slime-garakh/monster.sheet.ron",
+            // 아이소 — 3D 모형 8방향 (WorldCanvas/tools/iso_slime.py → sprites/iso_slime.canvas).
+            views: {"Iso": "assets/worldcanvas/iso_slime.sheet.ron"},
+        ),
+        101: (
+            name: "늪 슬라임",
+            sheet: "assets/third_party/slime-garakh/monster.sheet.ron",
+            views: {"Iso": "assets/worldcanvas/iso_slime.sheet.ron"},
+            // 시트를 공유하되 색만 달리한다 (명시한 색은 컬러 시트에도 곱해진다).
+            //
+            // ⚠ 곱하기라 **어둡게·탁하게만** 된다 — 초록 그림에 빨강을 곱해도 빨개지지 않고
+            // 짙은 올리브색이 된다 (빨강 성분이 원래 적어서). 색을 완전히 바꾸려면 그 색의
+            // 그림이 따로 있어야 한다 (이 팩에는 주황·보라 변종이 있다 — SOURCE.md 참고).
+            tint: (1.0, 0.45, 0.45),
+        ),
+        102: (
+            name: "고블린",
+            // WorldCanvas 원본: WorldCanvas/sprites/goblin.canvas
+            sheet: "assets/worldcanvas/goblin.sheet.ron",
+        ),
+        103: (
+            name: "테스트액터",
+        ),
+        106: (
+            name: "동굴 슬라임",
+            sheet: "assets/third_party/slime-garakh/monster.sheet.ron",
+            views: {"Iso": "assets/worldcanvas/iso_slime.sheet.ron"},
+            tint: (0.7, 0.8, 1.0),
+        ),
+        104: (
+            name: "슬라임 왕",
+            sheet: "assets/third_party/slime-garakh/monster.sheet.ron",
+            views: {"Iso": "assets/worldcanvas/iso_slime.sheet.ron"},
+            tint: (1.0, 0.8, 0.45),
+            profile: "동굴 깊은 곳의 우두머리. 쓰러뜨리면 나가는 문이 열린다.",
+        ),
+        130: (
+            name: "들판의 거대 슬라임",
+            sheet: "assets/third_party/slime-garakh/monster.sheet.ron",
+            tint: (0.85, 0.55, 0.95),
+        ),
+    },
+
+    items: {
+        501: (name: "빨간 포션", color: (0.95, 0.30, 0.30)),
+        502: (name: "파란 포션", color: (0.35, 0.50, 0.95)),
+        504: (name: "수호 물약", color: (0.45, 0.60, 0.90)),
+        909: (name: "젤리", color: (0.55, 0.85, 0.95)),
+        1101: (name: "숏소드", color: (0.95, 0.85, 0.40)),
+        2101: (name: "모자", color: (0.95, 0.85, 0.40)),
+        // grim 오브젝트헤드 장비 외형 — 공용 몸(paperdoll/grim)에 겹친다
+        1201: (name: "장검", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/weapon_sword.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/weapon_sword.sheet.ron")]),
+        1202: (name: "지팡이", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/weapon_staff.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/weapon_staff.sheet.ron")]),
+        1203: (name: "나무 망치", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/weapon_mallet.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/weapon_mallet.sheet.ron")]),
+        1204: (name: "지팡이칼", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/weapon_cane.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/weapon_cane.sheet.ron")]),
+        2201: (name: "수도복", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/top_robe.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/top_robe.sheet.ron")]),
+        2202: (name: "귀족 외투", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/top_coat.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/top_coat.sheet.ron")]),
+        2203: (name: "넝마", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/top_rags.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/top_rags.sheet.ron")]),
+        2204: (name: "여행 외투", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/top_traveler.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/top_traveler.sheet.ron")]),
+        2205: (name: "판금 갑옷", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/top_plate.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/top_plate.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim/cape_plate.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/cape_plate.sheet.ron")]),
+        2301: (name: "바지", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/legs_trousers.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/legs_trousers.sheet.ron")]),
+        2302: (name: "여행 바지", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/legs_travel.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/legs_travel.sheet.ron")]),
+        2303: (name: "해진 바지", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/legs_rags.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/legs_rags.sheet.ron")]),
+        2304: (name: "정강이받이", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/legs_plate.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/legs_plate.sheet.ron")]),
+        2401: (name: "장화", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/shoes_boots.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/shoes_boots.sheet.ron")]),
+        2402: (name: "가죽 신", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/shoes_leather.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/shoes_leather.sheet.ron")]),
+        2403: (name: "샌들", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/shoes_sandals.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/shoes_sandals.sheet.ron")]),
+        2404: (name: "철화", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/shoes_sabatons.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/shoes_sabatons.sheet.ron")]),
+        2405: (name: "감은 천", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/shoes_wraps.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/shoes_wraps.sheet.ron")]),
+        2501: (name: "흰 장갑", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/gloves_white.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/gloves_white.sheet.ron")]),
+        2502: (name: "가죽 장갑", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/gloves_leather.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/gloves_leather.sheet.ron")]),
+        2503: (name: "건틀릿", color: (0.75, 0.70, 0.62), parts: [(sheet: "assets/worldcanvas/paperdoll/grim/gloves_gauntlet.sheet.ron"), (sheet: "assets/worldcanvas/paperdoll/grim_iso/gloves_gauntlet.sheet.ron")]),
+        3001: (name: "회오리 베기 비급", color: (0.85, 0.55, 0.30)),
+        3002: (name: "화염구 마도서", color: (0.95, 0.40, 0.20)),
+        4001: (name: "흙 블록", color: (0.55, 0.38, 0.22)),
+        4002: (name: "나무 판자", color: (0.78, 0.58, 0.34)),
+        910: (name: "돌 조각", color: (0.6, 0.6, 0.62)),
+        920: (name: "통나무", color: (0.55, 0.38, 0.20)),
+        921: (name: "풀", color: (0.40, 0.70, 0.30)),
+        922: (name: "가문비 통나무", color: (0.48, 0.40, 0.30)),
+        923: (name: "얼음 결정", color: (0.70, 0.88, 1.0)),
+    },
+
+    // 낮과 밤 — 색은 sRGB (0~1). 한낮에는 조명을 켜지 않는다(그림 색 그대로). 해 질 녘·새벽 twilight_hours 동안
+    // 낮 → 노을(dusk_ambient) → 밤(night_ambient) 으로 이어지고, 밤에는 플레이어 주변만 player_light 로 밝다.
+    // steps·dither 는 레벨 lighting 과 같은 뜻 (밝기를 픽셀아트처럼 끊는 단계 수).
+    day_night: (
+        dusk_ambient: (0.85, 0.55, 0.45),
+        night_ambient: (0.12, 0.14, 0.26),
+        twilight_hours: 1.0,
+        player_light: (color: (1.0, 0.86, 0.62), radius: 6.0, intensity: 1.1, height: 1.0),
+        steps: 0,
+        dither: false,
+    ),
+
+    // 스킬의 표시 이름 (P10). 번호는 rules.ron 의 skills 와 같다. 이름이 없으면 "스킬 #번호" 로 보인다.
+    // 소리 (T8) — 받아 둔 파일을 sound 블록에 적는다. 일 이름과 형식은 apps/world-editor/src/sound.rs 모듈 문서,
+    // 레벨 배경음악은 레벨 파일의 bgm.
+
+    buffs: {
+        1: (name: "독", color: (0.45, 0.7, 0.25)),
+        2: (name: "수호", color: (0.3, 0.5, 0.85)),
+    },
+
+    skills: {
+        1: (name: "베기"),
+        2: (name: "물기"),
+        3: (name: "일격"),
+        4: (name: "강타"),
+        5: (name: "강베기"),
+        6: (name: "돌 던지기"),
+        7: (name: "회오리 베기"),
+        8: (name: "치유"),
+        9: (name: "화염구"),
+        10: (name: "독 물기"),
+        11: (name: "돌풍 베기"),
+    },
+
+    // 진영의 표시 이름. 번호는 rules.ron 의 진영 번호(서버 EFactionId 번호 공간)와 같다.
+    // 이름이 없으면 번호만 보인다. 게임 규칙 설정 창에서 고친다 (이 블록 안의 주석은 저장할 때 사라진다).
+    factions: {
+        1: (name: "플레이어"),
+        100: (name: "마을"),
+        201: (name: "야생 몬스터"),
+    },
+
+    // 텔레포트 목적지 이름 (R4-2) — rules.ron 의 목적지 순서대로.
+    teleports: {
+        1: ["마을 광장"],
+        2: ["마을", "샘플 존"],
+    },
+
+    // 퀘스트 제목·설명 (R5). 번호는 rules.ron 의 quests.
+    quests: {
+        1: (title: "슬라임 소탕", description: "마을 길목의 슬라임이 늘었다. 세 마리만 잡아 달라."),
+        2: (title: "대장장이의 부탁", description: "상인에게 들러 안부를 전하고, 젤리 다섯 개를 구해 오라."),
+        3: (title: "광장 구경", description: "마을 광장에 가 보자."),
+    },
+
+    // 재화의 이름 (R4). 번호는 rules.ron 의 currencies 와 같다.
+    currencies: {
+        1: (name: "골드"),
+    },
+
+    // 장신구 종류 이름. 번호와 칸 수는 rules.ron 의 accessory_slots.
+    accessories: {
+        1: (name: "목걸이"),
+        2: (name: "반지"),
+        3: (name: "귀걸이"),
+    },
+
+    // 직업의 이름·설명 (R2). 번호는 rules.ron 의 classes 와 같다.
+    classes: {
+        1: (name: "전사", description: "힘과 체력으로 버틴다. 칼을 든다."),
+        2: (name: "마법사", description: "지능이 높아 MP 가 많고 빨리 찬다. 칼은 들 수 없다."),
+        3: (name: "궁수", description: "민첩이 공격력이 된다."),
+    },
+
+    // 기본 스탯의 화면 이름 (R2). 키는 rules.ron 의 stats.base. 없으면 규칙 이름 그대로 보인다.
+    stats: {
+        "str": (name: "힘"),
+        "vit": (name: "체력"),
+        "int": (name: "지능"),
+        "agi": (name: "민첩"),
+    },
+
+    // ── 샌드박스 — 번호는 rules.ron 의 blocks · weather · biomes · traits · field_bosses ──
+    // 블록 이름과 색 (sRGB) — 플레이 중 놓은 블록에 이 색을 얹는다.
+    blocks: {
+        1: (name: "흙", color: (0.55, 0.38, 0.22)),
+        2: (name: "나무 판자", color: (0.78, 0.58, 0.34)),
+        3: (name: "참나무", color: (0.45, 0.32, 0.18)),
+        4: (name: "덤불", color: (0.30, 0.55, 0.25)),
+        5: (name: "눈 소나무", color: (0.35, 0.45, 0.40)),
+        6: (name: "눈 바위", color: (0.80, 0.85, 0.92)),
+        9: (name: "기반암", color: (0.25, 0.25, 0.28)),
+    },
+    // 날씨 이름과 하늘에 곱할 색 (sRGB, 낮·밤 색에 더 곱해진다).
+    weather: {
+        1: (name: "맑음"),
+        2: (name: "비", tint: (0.62, 0.66, 0.74)),
+        3: (name: "안개", tint: (0.82, 0.84, 0.86)),
+    },
+    biomes: {
+        1: (name: "들판"),
+        2: (name: "설원"),
+    },
+    traits: {
+        1: (name: "사냥꾼", description: "무엇이든 쓰러뜨릴 때마다 손이 익는다 — 레벨마다 공격 +1."),
+        2: (name: "광부", description: "땅을 팔수록 몸이 단단해진다 — 레벨마다 최대 HP +5."),
+        3: (name: "건축가", description: "블록을 놓을수록 버티는 법을 안다 — 레벨마다 방어 +1."),
+        4: (name: "거인 사냥꾼", description: "들판의 거대 슬라임을 쓰러뜨린 자 — 공격 +5, 이동 속도 +10%."),
+    },
+    // 보스 도감 — 흔적치가 단계를 넘을 때마다 한 줄씩 드러난다 (rules.ron 의 stages 와 같은 수).
+    field_bosses: {
+        130: (stages: [
+            "밤의 들판에서 거대한 그림자를 보았다.",
+            "몸집이 집채만 하다. 쌓은 벽을 무너뜨리고 다가온다.",
+            "쓰러뜨리면 다시 나타나기까지 오래 걸린다 (5분).",
+        ]),
+    },
+    // 업적 이름·설명 — 번호는 rules.ron 의 achievements.
+    achievements: {
+        1: (name: "첫 사냥", description: "무엇이든 처음으로 쓰러뜨렸다."),
+        2: (name: "슬라임 학살자", description: "슬라임을 열 마리 쓰러뜨렸다."),
+        3: (name: "첫 삽질", description: "처음으로 블록을 부쉈다."),
+        4: (name: "첫 건축", description: "처음으로 블록을 놓았다."),
+        5: (name: "첫 밤을 넘김", description: "밤을 버티고 아침을 맞았다."),
+        6: (name: "거인 사냥꾼", description: "들판의 거대 슬라임을 쓰러뜨렸다."),
+    },
+)

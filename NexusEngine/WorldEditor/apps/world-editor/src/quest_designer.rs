@@ -466,7 +466,7 @@ mod tests {
     use super::*;
 
     fn repo_texts() -> (String, String) {
-        let root = crate::demo::root();
+        let root = crate::fixture::root();
         (
             std::fs::read_to_string(root.join(RULES_PATH)).unwrap(),
             std::fs::read_to_string(root.join(DISPLAY_PATH)).unwrap(),

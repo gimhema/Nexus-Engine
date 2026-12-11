@@ -307,8 +307,8 @@ mod tests {
     #[test]
     fn every_trigger_round_trips_through_the_form() {
         let (r, d) = (
-            crate::demo::text("data/rules.ron"),
-            crate::demo::text("data/display.ron"),
+            crate::fixture::text("data/rules.ron"),
+            crate::fixture::text("data/display.ron"),
         );
         let forms = trigger_forms(r, d).unwrap();
         assert!(!forms.is_empty());
@@ -324,8 +324,8 @@ mod tests {
     #[test]
     fn a_name_lands_in_display_and_bad_entries_are_refused() {
         let (r, d) = (
-            crate::demo::text("data/rules.ron"),
-            crate::demo::text("data/display.ron"),
+            crate::fixture::text("data/rules.ron"),
+            crate::fixture::text("data/display.ron"),
         );
         let mut form = TriggerForm::new();
         form.name = String::from("첫 레벨업");

@@ -1,0 +1,601 @@
+// 게임 규칙 수치 — 서버 테이블과 짝을 이루는 절반. 이름·색·에셋 경로는 display.ron 에.
+//
+// 번호(스킬·아이템·드롭 테이블·진영)는 서버와 같은 ID 공간이다 — ID 공간이 곧 프로토콜.
+// 단위: 거리 m, 속도 m/s, 시간 ms, 확률 천분율(1000 = 반드시).
+// 이 파일을 고치면 다음 플레이 시작(F5)부터 적용된다 — 다시 빌드할 필요 없다.
+(
+    version: 1,
+    // 드롭 난수 시드. 같은 시드·같은 입력이면 같은 드롭이 나온다.
+    seed: 1,
+
+    // 장신구 자리 — `종류 번호: 칸 수`. 칸 수를 바꾸면 다음 플레이(F5)부터 적용된다.
+    // 종류 이름은 display.ron 의 accessories, 아이템은 `Equipment(slot: Accessory(2), …)` 처럼 종류를 적는다.
+    // 같은 종류가 여러 칸이면 빈 칸부터 채우고, 다 찼으면 첫 칸과 바꾼다. 줄이면 남는 장신구는 이어 하기에서 가방으로 간다.
+    accessory_slots: {
+        1: 1,
+        2: 2,
+        3: 2,
+    },
+
+    // 진영 관계 (대칭). 적지 않은 쌍은 중립, 같은 진영은 우호.
+    // 1 = 플레이어, 100 = 마을, 201 = 야생 몬스터 (서버 EFactionId 와 같은 번호 공간)
+    relations: [
+        (a: 1, b: 201, relation: Hostile),
+    ],
+
+    // 스킬 — 서버 SkillDef 의 단일 대상 부분이 한 줄 모양이다 (range·cooldown_ms·damage_mult·mp_cost·radius·heal·buff).
+    // mp_cost 는 적지 않으면 0 — MP 를 보지 않는다. MP 가 모자라면 거절되고 쿨타임도 걸리지 않는다.
+    //
+    // 스킬 레벨은 없다 (K1) — 한 번 얻으면 세기는 **공식**이 정한다. cooldown_ms·mp_cost·heal 은 숫자 대신 공식,
+    // power 는 위력 천분율 공식(적으면 damage_mult 대신). 변수: 기본 스탯 · level(캐릭터 레벨) · equip_attack · equip_defense.
+    // classes 는 배울 수 있는 직업(비우면 누구나), requires 는 습득 조건(트리거의 when 과 같은 형식).
+    // 직업이 있는 유닛(플레이어)은 가진 스킬과 기본 공격만 쓴다 — 얻는 길은 직업의 시작 스킬 · 스킬북 · 트리거 GrantSkill.
+    //
+    // 새 모양 (K1) — 조준·판정 모양·효과 목록. 한 줄 모양 대신 이렇게도 적는다:
+    //   (range: 0.0, cooldown_ms: 8000, mp_cost: 30, aim: Caster, area: Circle(radius: 3.0),
+    //    effects: [Damage(to: Enemies, power: "1200 + str * 20"), Buff(to: Enemies, id: 1), Heal(to: Caster, amount: 20)],
+    //    tags: ["melee"])
+    // aim: Unit(대상 지정, 기본) · Point(지점) · Direction(방향) · Caster(자신) — Point·Direction 은 K2 부터 쓸 수 있다.
+    // area: Circle(radius) · Line(width) · Cone(radius, angle 도). 효과의 to: Target · Enemies · Allies · AlliesAndCaster · Caster.
+    skills: {
+        1: (range: 2.0, cooldown_ms: 800, damage_mult: 1.0),   // 플레이어 베기
+        2: (range: 1.5, cooldown_ms: 1200, damage_mult: 1.0),  // 슬라임 물기
+        3: (range: 2.0, cooldown_ms: 1000, damage_mult: 1.2),  // 경비병 일격
+        4: (range: 2.0, cooldown_ms: 3000, damage_mult: 2.0, mp_cost: 20),  // 고블린 강타
+        // 강베기 — 캐릭터 레벨 1 은 예전과 같은 1.8배·MP 15, 레벨마다 조금씩 세진다.
+        5: (range: 2.0, cooldown_ms: 3000, power: "1780 + level * 20", mp_cost: "14 + level", classes: [1, 3]),
+        6: (range: 6.0, cooldown_ms: 2000, damage_mult: 0.8, mp_cost: 10, projectile_speed: 14),  // 플레이어 돌 던지기 (단축키 2)
+        7: (range: 2.0, cooldown_ms: 4000, damage_mult: 1.2, mp_cost: 20, radius: 2.5),  // 플레이어 회오리 베기 (단축키 3) — 대상 둘레 2.5m 의 적 모두
+        // 치유 — 자신. 지능·캐릭터 레벨에 비례한다 (전사 레벨 1 은 예전과 같은 60).
+        8: (range: 0.0, cooldown_ms: 6000, damage_mult: 0.0, mp_cost: 15, heal: "40 + int * 2 + level * 10"),
+        // 화염구 — 마법사 전용, 레벨 3 부터. 트리거 3(레벨 3 도달)이 주고, 마도서(3002)로도 배운다.
+        9: (
+            range: 6.0,
+            // 배우는 레벨 3 에서 예전 1레벨 값과 같다 — 쿨타임 2.85초·위력 1.6배+지능·MP 12.
+            cooldown_ms: "3000 - level * 50",
+            power: "1450 + level * 50 + int * 20",
+            mp_cost: "9 + level",
+            projectile_speed: 12,
+            classes: [2],
+            requires: Level(cmp: Ge, value: 3),
+        ),
+        10: (range: 1.5, cooldown_ms: 1200, damage_mult: 1.0, buff: Some(1)),  // 독 물기 — 슬라임 왕
+        // 돌풍 베기 — 강베기 + 돌 던지기를 조합해 얻는다 (skill_fusions 1). 대상 둘레 1.5m.
+        11: (range: 3.0, cooldown_ms: 4000, damage_mult: 2.2, mp_cost: 25, radius: 1.5),
+    },
+
+    // 버프·상태이상 (R2b) — 수치는 파생 스탯에 더해지고, 같은 버프를 다시 걸면 시간만 다시 잰다.
+    // 칸: duration_ms attack defense max_hp max_mp mp_regen move_pct(%) tick_ms tick_hp(음수 = 독) stun silence
+    buffs: {
+        1: (duration_ms: 6000, tick_ms: 1000, tick_hp: -4),  // 독
+        2: (duration_ms: 30000, defense: 6),                 // 수호
+    },
+
+    items: {
+        // value 는 기본 값(기본 재화) — 상점이 사들일 때의 기준 (R4). 적지 않으면 팔 수 없다.
+        501: Consumable(heal: 60, max_stack: 20, value: 40),   // 빨간 포션
+        502: Consumable(heal: 0, mana: 40, max_stack: 20, value: 50),   // 파란 포션
+        504: Consumable(heal: 0, max_stack: 20, value: 40, buff: Some(2)),   // 수호 물약 — 슬라임 왕 대비
+        909: Consumable(heal: 15, max_stack: 99, value: 6),   // 젤리
+        // 장비는 기본 스탯 보너스(stats)와 입을 수 있는 직업(classes, 비우면 누구나)을 가질 수 있다 (R2).
+        1101: Equipment(slot: Weapon, attack: 12, defense: 0, classes: [1, 3], value: 200),  // 숏소드 — 마법사는 못 든다
+        2101: Equipment(slot: Head, attack: 0, defense: 4, value: 120),     // 모자
+        // grim 오브젝트헤드 장비 — 외형 파츠는 display.ron (2026-11-15). 투구(Head)는 외형 없이 능력치만 — 모자(2101).
+        1201: Equipment(slot: Weapon, attack: 14, defense: 0, value: 240),  // 장검
+        1202: Equipment(slot: Weapon, attack: 9, defense: 0, value: 160),  // 지팡이
+        1203: Equipment(slot: Weapon, attack: 11, defense: 0, value: 120),  // 나무 망치
+        1204: Equipment(slot: Weapon, attack: 12, defense: 0, value: 300),  // 지팡이칼
+        2201: Equipment(slot: Body, attack: 0, defense: 3, value: 140),  // 수도복
+        2202: Equipment(slot: Body, attack: 0, defense: 4, value: 320),  // 귀족 외투
+        2203: Equipment(slot: Body, attack: 0, defense: 1, value: 20),  // 넝마
+        2204: Equipment(slot: Body, attack: 0, defense: 3, value: 160),  // 여행 외투
+        2205: Equipment(slot: Body, attack: 0, defense: 9, value: 600),  // 판금 갑옷
+        2301: Equipment(slot: Legs, attack: 0, defense: 2, value: 80),  // 바지
+        2302: Equipment(slot: Legs, attack: 0, defense: 2, value: 80),  // 여행 바지
+        2303: Equipment(slot: Legs, attack: 0, defense: 1, value: 10),  // 해진 바지
+        2304: Equipment(slot: Legs, attack: 0, defense: 5, value: 380),  // 정강이받이
+        2401: Equipment(slot: Shoes, attack: 0, defense: 2, value: 120),  // 장화
+        2402: Equipment(slot: Shoes, attack: 0, defense: 1, value: 60),  // 가죽 신
+        2403: Equipment(slot: Shoes, attack: 0, defense: 1, value: 30),  // 샌들
+        2404: Equipment(slot: Shoes, attack: 0, defense: 4, value: 300),  // 철화
+        2405: Equipment(slot: Shoes, attack: 0, defense: 0, value: 5),  // 감은 천
+        2501: Equipment(slot: Hand, attack: 0, defense: 1, value: 90),  // 흰 장갑
+        2502: Equipment(slot: Hand, attack: 0, defense: 1, value: 60),  // 가죽 장갑
+        2503: Equipment(slot: Hand, attack: 1, defense: 3, value: 260),  // 건틀릿
+        // 스킬북 (R3) — 쓰면 그 스킬을 배운다 / 한 레벨 올린다. 드롭 표·상점에 실으면 그것이 습득 경로다.
+        3001: SkillBook(skill: 7, max_stack: 5, value: 300),   // 회오리 베기 비급 — 전사는 이미 가졌다
+        3002: SkillBook(skill: 9, max_stack: 5, value: 800),   // 화염구 마도서 — 상점 1 이 판다
+        // 블록 아이템 — 부수면 떨어지고 E 로 놓는다 (blocks). 재료는 쓸 수 없는 제작 재료.
+        4001: Block(block: 1, max_stack: 99, value: 1),   // 흙 블록
+        4002: Block(block: 2, max_stack: 99, value: 3),   // 나무 판자
+        910: Material(max_stack: 99, value: 2),   // 돌 조각 — 흙을 파면 가끔 나온다
+        // 노드 채집 재료 — 들판(920·921)·설원(922·923).
+        920: Material(max_stack: 99, value: 3),   // 통나무
+        921: Material(max_stack: 99, value: 2),   // 풀
+        922: Material(max_stack: 99, value: 3),   // 가문비 통나무
+        923: Material(max_stack: 99, value: 4),   // 얼음 결정
+    },
+
+    // 드롭 테이블 — 줄마다 따로 굴린다.
+    loot: {
+        // 흙을 팔 때 더 굴리는 표 (blocks 1, 번호는 몬스터 표와 떨어뜨려 둔다).
+        20: [(item: 910, count: 1, chance_per_mille: 200)],
+        // 노드 채집물 표 (blocks 3~6).
+        21: [(item: 920, count: 2, chance_per_mille: 1000)],
+        22: [(item: 921, count: 1, chance_per_mille: 1000)],
+        23: [(item: 922, count: 2, chance_per_mille: 1000)],
+        24: [(item: 923, count: 1, chance_per_mille: 1000), (item: 910, count: 1, chance_per_mille: 300)],
+        1: [
+            (item: 909, count: 1, chance_per_mille: 800),
+            (item: 501, count: 1, chance_per_mille: 250),
+            (item: 2101, count: 1, chance_per_mille: 150),
+        ],
+    },
+
+    // 액터 타입별 수치. 마커가 이 번호를 가리킨다 (이름·스프라이트는 display.ron).
+    //
+    // 번호는 서버 테이블과 같은 ID 공간이다. 지금 쓰는 구간:
+    //   1~9    플레이어블
+    //   10~99  NPC
+    //   100~   몬스터
+    actors: {
+        1: (
+            move_speed: 4.0,
+            max_hp: 200,
+            // MP 는 초당 mp_regen 씩 차오른다. 적지 않으면 0 — MP 가 없는 액터.
+            max_mp: 60,
+            mp_regen: 2,
+            attack: 20,
+            defense: 5,
+            faction: 1,
+            basic_attack: Some(1),
+            // 단축키 스킬 — 조작할 때 숫자키 1·2·… 로 쓴다 (맨 앞이 1번 키).
+            skills: [5, 6, 7, 8],
+            // 레벨이 오를 때마다 더해지는 수치 (P3). 필요 경험치는 level² × 100.
+            growth: (max_hp: 40, max_mp: 10, attack: 4, defense: 2),
+        ),
+        // 서버 NpcEntityData 기본값처럼 불사·방어형.
+        10: (
+            move_speed: 1.5,
+            max_hp: 300,
+            attack: 25,
+            defense: 10,
+            immortal: true,
+            faction: 100,
+            ai: Defensive,
+            aggro_range: 6.0,
+            leash_range: 10.0,
+            basic_attack: Some(3),
+        ),
+        // 상인 (R4) — 기능(services)이 붙으면 클릭했을 때 치지 않고 말을 건다.
+        // NPC 역할은 종류가 아니라 기능의 조합이다: Shop(상점 번호) · Heal(price: 기본 재화).
+        11: (
+            move_speed: 1.5,
+            max_hp: 300,
+            attack: 25,
+            defense: 10,
+            immortal: true,
+            faction: 100,
+            services: [Shop(1), Heal(price: 20), Teleport(2), Quest(1)],
+        ),
+        // 대장장이 (R4-2) — 제작 · 창고 · 마을 안 텔레포트.
+        12: (
+            move_speed: 1.5,
+            max_hp: 300,
+            attack: 25,
+            defense: 10,
+            immortal: true,
+            faction: 100,
+            services: [Craft(1), Storage, Teleport(1), Quest(2)],
+        ),
+        // 서버 MonsterEntityData 기본값처럼 공격형.
+        100: (
+            move_speed: 2.0,
+            max_hp: 80,
+            attack: 18,
+            defense: 2,
+            faction: 201,
+            ai: Aggressive,
+            aggro_range: 6.0,
+            leash_range: 14.0,
+            basic_attack: Some(2),
+            loot: Some(1),
+            exp_reward: 60,
+            // 죽은 뒤 10초면 스폰 지점에 다시 나타난다. 적지 않으면 시체로 남는다 (플레이어·NPC).
+            respawn_ms: 10000,
+            // 쓰러뜨린 쪽이 받는 재화 (R4, 기본 재화).
+            bounty: 15,
+        ),
+        // 같은 몬스터 마커라도 타입이 다르면 수치가 다르다 — 액터 타입의 요점.
+        101: (
+            move_speed: 2.6,
+            max_hp: 140,
+            attack: 26,
+            defense: 6,
+            faction: 201,
+            ai: Aggressive,
+            aggro_range: 9.0,
+            leash_range: 18.0,
+            basic_attack: Some(2),
+            loot: Some(1),
+            exp_reward: 140,
+            respawn_ms: 15000,
+            bounty: 30,
+        ),
+        // 스크립트로 움직이는 액터 (P2). AI 는 Passive — 누구를 언제 칠지는 스크립트가 정한다.
+        // script 는 data/ 기준 경로. 스크립트를 고치고 F5 만 다시 누르면 적용된다.
+        102: (
+            move_speed: 3.2,
+            max_hp: 90,
+            max_mp: 30,
+            mp_regen: 3,
+            attack: 16,
+            defense: 3,
+            faction: 201,
+            basic_attack: Some(2),
+            loot: Some(1),
+            exp_reward: 90,
+            respawn_ms: 12000,
+            bounty: 20,
+            script: Some("scripts/goblin.rhai"),
+        ),
+        103: (
+            move_speed: 2.0,
+            max_hp: 50,
+            attack: 5,
+            defense: 0,
+        ),
+        // 동굴 슬라임 — 마을보다 위험한 만큼 많이 준다 (T3). 사냥터로 머물지 않게 리스폰이 느리다.
+        106: (
+            move_speed: 1.8,
+            max_hp: 130,
+            attack: 22,
+            defense: 3,
+            faction: 201,
+            ai: Aggressive,
+            aggro_range: 6.0,
+            leash_range: 15.0,
+            basic_attack: Some(2),
+            loot: Some(1),
+            exp_reward: 200,
+            respawn_ms: 20000,
+            bounty: 45,
+        ),
+        // 던전 보스 (R6-2) — 리스폰하지 않는다 (respawn_ms 없음). levels/dungeon.level.ron 의 클리어 목표다.
+        104: (
+            move_speed: 1.8,
+            max_hp: 600,
+            attack: 30,
+            defense: 8,
+            faction: 201,
+            ai: Aggressive,
+            aggro_range: 7.0,
+            leash_range: 20.0,
+            basic_attack: Some(10),
+            loot: Some(1),
+            exp_reward: 400,
+            bounty: 100,
+        ),
+        // 들판의 거대 슬라임 — 필드보스 (field_bosses). 밤에 마을 들판에 한 마리만 나타나고,
+        // 플레이어가 쌓은 블록이 길을 막으면 부수고 온다 (breaks_built).
+        130: (
+            move_speed: 1.6,
+            max_hp: 900,
+            attack: 34,
+            defense: 10,
+            faction: 201,
+            ai: Aggressive,
+            aggro_range: 9.0,
+            leash_range: 24.0,
+            basic_attack: Some(2),
+            loot: Some(1),
+            exp_reward: 600,
+            bounty: 150,
+            breaks_built: true,
+        ),
+    },
+
+    // 마커 종류별 기본 액터 — 마커가 타입을 정하지 않았을 때(예전 존 파일 포함) 쓴다.
+    default_actors: {
+        Player: 1,
+        Npc: 10,
+        Monster: 100,
+    },
+
+    // 플레이어가 클릭으로 공격할 때 쓰는 스킬.
+    player_attack: 1,
+    // 플레이어 시작 소지품.
+    starting_kit: [
+        (item: 501, count: 3),
+        (item: 502, count: 2),
+        (item: 1101, count: 1),
+        // 나그네 한 벌 — 오브젝트헤드 장비 외형 견본 (인벤토리에서 입는다)
+        (item: 2204, count: 1),
+        (item: 2302, count: 1),
+        (item: 2402, count: 1),
+        (item: 2502, count: 1),
+        (item: 1202, count: 1),
+    ],
+    // 플레이어 기본 부활 — 쓰러지면 delay_ms 뒤 저장 지점(처음 선 자리, 이어 하기면 저장한 자리)에서
+    // 최대치의 hp_percent 로 일어나고, 지금 레벨의 경험치를 exp_loss_percent 만큼 잃는다.
+    // 일어난 뒤 protect_ms 동안은 공격받지 않는다 (몬스터도 노리지 않는다).
+    // 액터 스크립트에 on_dead 를 정의하면 그 액터는 이 규칙 대신 스크립트가 부활시킨다 (revive 함수).
+    revive: (delay_ms: 3000, hp_percent: 100, exp_loss_percent: 0, protect_ms: 3000),
+    // 땅에 떨어진 아이템(드롭·버린 것)이 사라지기까지 ms. 0 이면 영영 남는다.
+    ground_item_ms: 60000,
+    // 횡스크롤 물리 — 레벨의 view 가 Side 인 존에서만 쓴다. 길이 m, 속도 m/s, 중력 m/s².
+    // 점프 높이 = jump_speed² / (2 × gravity) — 지금 값이면 약 1.67m (타일 한 칸 반 남짓).
+    // body = 몸 상자 (폭, 키) — 발밑 가운데가 유닛 위치다.
+    platformer: (gravity: 30.0, jump_speed: 10.0, max_fall_speed: 20.0, climb_speed: 3.0, body: (0.6, 1.2)),
+    // 월드 시계 — 하루(24시간)가 실제 day_minutes 분. 서버 GameLogic 과 같은 기본값(실제 1분 = 게임 1시간).
+    // dusk_hour 부터 다음 날 dawn_hour 전까지가 밤. start_hour = 새 게임의 시각 (이어 하기는 저장한 시각).
+    // 시각이 흐르는 것은 레벨 파일에 day_night: true 를 적은 레벨뿐 — 그 밖의 레벨에서는 멈춰 있다.
+    day_cycle: (day_minutes: 24.0, dawn_hour: 6.0, dusk_hour: 19.0, start_hour: 8.0),
+
+    // 스탯 체계 (R2) — 기본 스탯의 이름·개수와 파생 스탯 수식을 여기서 정한다.
+    // 수식은 정수 연산이다: + - * / %, 괄호, min(a, b) · max(a, b) · clamp(x, lo, hi).
+    // 나눗셈은 0 쪽으로 버리고(1.5배는 x * 3 / 2), 0 으로 나누면 0. 결과가 음수면 0, 최대 HP 는 1 이상.
+    // 수식이 읽을 수 있는 이름: 아래 base 의 스탯 + level · equip_attack · equip_defense (장비 합계).
+    // 직업이 있는 유닛(플레이어)만 이 수식을 쓴다 — 몬스터·NPC 는 actors 의 수치 그대로다.
+    stats: (
+        base: ["str", "vit", "int", "agi"],
+        derived: (
+            max_hp: "vit * 20 + level * 20",
+            max_mp: "int * 10 + 10",
+            mp_regen: "int / 2",
+            attack: "str * 2 + equip_attack",
+            defense: "agi + equip_defense",
+        ),
+    ),
+    // 재화 (R4) — 아이템과 별개인 지갑. 번호는 서버와 같은 ID 공간, 이름은 display.ron 의 currencies.
+    // default_currency 는 값만 적은 곳(아이템 value · 상점 price · bounty · starting_currency)의 재화다.
+    currencies: [1],
+    default_currency: 1,
+    starting_currency: 100,
+    // 상점 (R4) — goods 의 순서가 물건 번호다. price 는 기본 재화(다른 재화면 currency: N).
+    // buy_rate 는 플레이어가 파는 물건을 사들이는 비율(아이템 value 의 천분율, 0 이면 사지 않음).
+    shops: {
+        // 마을 잡화점 — 상인 NPC(액터 11)가 연다.
+        1: (
+            goods: [
+                (item: 501, price: 50),
+                (item: 502, price: 60),
+                (item: 504, price: 80),
+                (item: 2101, price: 250),
+                (item: 3002, price: 1000),
+                // grim 장비 — 값의 1.5배
+                (item: 1201, price: 360),
+                (item: 1203, price: 180),
+                (item: 1204, price: 450),
+                (item: 2201, price: 210),
+                (item: 2202, price: 480),
+                (item: 2203, price: 30),
+                (item: 2205, price: 900),
+                (item: 2301, price: 120),
+                (item: 2303, price: 15),
+                (item: 2304, price: 570),
+                (item: 2401, price: 180),
+                (item: 2403, price: 45),
+                (item: 2404, price: 450),
+                (item: 2405, price: 7),
+                (item: 2501, price: 135),
+                (item: 2503, price: 390),
+            ],
+            buy_rate: 500,
+        ),
+    },
+
+    // 제작 표 (R4-2) — recipes 의 순서가 레시피 번호다. inputs 는 두 가방을 합쳐 센다.
+    // fee 는 수수료(기본 재화), count 는 결과물 개수(적지 않으면 1), requires 는 만들 수 있는 조건.
+    crafts: {
+        1: (
+            recipes: [
+                (inputs: [(item: 909, count: 5)], fee: 10, output: 501),
+                (inputs: [(item: 909, count: 10)], output: 1101, requires: Level(cmp: Ge, value: 3)),
+                // 흙 블록 4 → 나무 판자 2 (샌드박스).
+                (inputs: [(item: 4001, count: 4)], output: 4002, count: 2),
+            ],
+        ),
+    },
+    // 텔레포트 목적지 표 (R4-2) — level 을 비우면 지금 존 안, 적으면 그 레벨(levels/<번호>)을 열고 pos 에 선다.
+    // price 는 기본 재화. 목적지 이름은 display.ron 의 teleports.
+    teleports: {
+        1: (destinations: [(pos: (-22.0, 0.0), price: 10)]),
+        2: (
+            destinations: [
+                (level: "village", pos: (-26.0, 0.0)),
+                (level: "sample", pos: (-6.0, 10.0), price: 30),
+            ],
+        ),
+    },
+
+    // 퀘스트 (R5) — stages 를 차례로 채우고, 마지막 단계를 채우면 담당 NPC(기능 Quest(N))에게 보고한다.
+    // 목표: Kill(actor, count — actor 0 = 아무나) · Collect(item, count, take — 보고할 때 가져갈지) ·
+    //       Reach(center, radius) · Talk(actor) · Check(조건). then(단계 효과)·rewards·requires 는 트리거와 같은 형식.
+    // auto_complete 면 보고 없이 그 자리에서 끝난다(담당 NPC 가 없는 월드 퀘스트 — 트리거 StartQuest 로 시작).
+    // 제목·설명은 display.ron 의 quests.
+    quests: {
+        // 상인 — 마을 근처의 슬라임을 줄여 달라.
+        1: (
+            stages: [(objectives: [Kill(actor: 100, count: 3)])],
+            rewards: [GiveCurrency(currency: 1, amount: 100), GiveExp(80), GiveLoot(1)],
+        ),
+        // 대장장이 — 상인에게 들러 젤리를 모아 온다. 1 을 끝내야 받는다.
+        2: (
+            requires: Quest(quest: 1, state: Completed),
+            stages: [
+                (objectives: [Talk(actor: 11)]),
+                (objectives: [Collect(item: 909, count: 5, take: true)]),
+            ],
+            rewards: [GiveItem(item: 3001, count: 1), GiveCurrency(currency: 1, amount: 50)],
+        ),
+        // 월드 퀘스트 — 레벨 2 가 되면 트리거 4 가 준다. 광장에 가면 그 자리에서 끝난다.
+        3: (
+            stages: [(objectives: [Reach(center: (-22.0, 0.0), radius: 2.0)])],
+            rewards: [GiveCurrency(currency: 1, amount: 20)],
+            auto_complete: true,
+        ),
+    },
+
+    // 경험치 곡선 (R3) — 레벨 level 에서 다음 레벨까지 필요한 경험치. 변수는 level 하나.
+    // 적지 않으면 이 식(서버 CharacterEntityData 와 같다).
+    exp_curve: "level * level * 100",
+
+    // 직업 (R2) — 새 게임에서 고른다(ui/class_select). 이름·설명은 display.ron.
+    // base 는 레벨 1 의 기본 스탯, growth 는 레벨당 더해지는 값 (적지 않은 스탯은 0).
+    // skills 는 **시작 스킬** — 새 게임에서 1레벨로 배우고 처음 단축키에 차례로 놓인다 (R3).
+    // formulas 를 적으면 그 직업만 그 파생 수식을 쓴다 (stats.derived 와 같은 칸). skills 는 단축키 (맨 앞이 1번 키).
+    classes: {
+        // 지금까지의 플레이어와 같은 수치 — HP 200(+40), MP 60(+10), 공격 20(+4), 방어 5(+2).
+        1: (
+            base: {"str": 10, "vit": 9, "int": 5, "agi": 5},
+            growth: {"str": 2, "vit": 1, "int": 1, "agi": 2},
+            skills: [5, 6, 7, 8],
+        ),
+        // 마법사 — MP 가 많고 지능으로 MP 가 빨리 찬다. 몸은 약하다.
+        2: (
+            base: {"str": 5, "vit": 6, "int": 12, "agi": 3},
+            growth: {"str": 1, "vit": 1, "int": 3, "agi": 1},
+            skills: [8, 6],
+            formulas: (max_mp: "int * 12 + 20"),
+        ),
+        // 궁수 — 민첩이 공격에도 들어간다 (직업 수식).
+        3: (
+            base: {"str": 6, "vit": 7, "int": 5, "agi": 9},
+            growth: {"str": 1, "vit": 1, "int": 1, "agi": 3},
+            skills: [6, 5],
+            formulas: (attack: "str + agi * 3 / 2 + equip_attack", defense: "agi / 2 + equip_defense"),
+        ),
+    },
+
+    // 트리거 — 언제(on) · 만약(when, 적지 않으면 늘 참) · 한다(then) (R1).
+    // 그 tick 의 일이 다 끝난 뒤 번호 순으로 본다 — 앞 번호가 바꾼 플래그를 뒤 번호가 본다.
+    // "한 번만" 은 플래그로 막는다 (조건에 Not(Flag(… 1)), 효과에 SetFlag(… 1)). 플래그는 저장 파일에 남는다.
+    // 플래그 번호는 서버와 같은 ID 공간이다. 지금 쓰는 번호:
+    //   캐릭터 1 = 슬라임 처치 수, 2 = 슬라임 사냥 보상 받음
+    triggers: {
+        // 플레이어가 슬라임을 쓰러뜨릴 때마다 센다.
+        1: (
+            on: Killed(actor: Some(100)),
+            when: Actor(1),
+            then: [AddFlag(scope: Character, flag: 1, delta: 1)],
+        ),
+        // 다섯 마리째에 한 번만 보상 — 빨간 포션 3개·회오리 베기 비급·경험치 100.
+        2: (
+            on: Killed(actor: Some(100)),
+            when: All([
+                Actor(1),
+                Flag(scope: Character, flag: 1, cmp: Ge, value: 5),
+                Not(Flag(scope: Character, flag: 2, cmp: Eq, value: 1)),
+            ]),
+            then: [
+                GiveItem(item: 501, count: 3),
+                GiveItem(item: 3001, count: 1),
+                GiveExp(100),
+                SetFlag(scope: Character, flag: 2, value: 1),
+            ],
+        ),
+        // 레벨 3 이 되면 화염구 — 마법사만 배운다 (다른 직업은 스킬의 classes 에 막혀 조용히 지나간다).
+        3: (
+            on: LevelReached(3),
+            when: Actor(1),
+            then: [GrantSkill(skill: 9)],
+        ),
+        // 레벨 2 가 되면 월드 퀘스트 3 (R5).
+        4: (
+            on: LevelReached(2),
+            when: Actor(1),
+            then: [StartQuest(3)],
+        ),
+        // 보스 흔적치 — 들판의 거대 슬라임(130)을 보고·맞붙고·쓰러뜨리면 쌓인다 (보스 도감, field_bosses).
+        5: (
+            on: Sighted(actor: Some(130), radius: 10.0),
+            then: [AddFlag(scope: Character, flag: 30130, delta: 1)],
+        ),
+        6: (
+            on: Engaged(actor: Some(130)),
+            then: [AddFlag(scope: Character, flag: 30130, delta: 1)],
+        ),
+        7: (
+            on: Killed(actor: Some(130)),
+            then: [AddFlag(scope: Character, flag: 30130, delta: 10)],
+        ),
+    },
+
+    // ── 샌드박스 ─────────────────────────────────────────────────────────────
+    // 형식은 apps/world-editor/src/sandbox_file.rs 모듈 문서. 이름·색은 display.ron.
+
+    // 블록 — allowed = 놓을 때 고를 수 있는 통과 속성(Solid 블록 · Platform 발판 · Background 배경),
+    // hits = 부수는 데 드는 타격 수, item = 부수면 떨어지는 블록 아이템, loot = 더 굴리는 드롭 표.
+    blocks: {
+        1: (allowed: [Solid, Platform, Background], hits: 2, item: Some(4001), loot: Some(20)),   // 흙
+        2: (allowed: [Solid, Platform, Background], hits: 3, item: Some(4002)),   // 나무 판자
+        // 노드 채집물 (worldgen.ron content) — 오브젝트 그림과 함께 놓이고, 부수면 loot 의 재료가 나온다.
+        3: (hits: 4, loot: Some(21)),   // 참나무 — 들판
+        4: (hits: 1, loot: Some(22)),   // 덤불 — 들판
+        5: (hits: 4, loot: Some(23)),   // 눈 소나무 — 설원
+        6: (hits: 3, loot: Some(24)),   // 눈 바위 — 설원
+        9: (breakable: false),   // 기반암
+    },
+    // 번호 없이 칠한 막힌 칸(저작한 땅)은 흙으로 본다 — 존을 다시 칠하지 않아도 팔 수 있다.
+    natural_block: 1,
+    // 손 닿는 거리 (m) · 부수기·놓기 간격 (ms).
+    reach: 2.5,
+    work_ms: 250,
+
+    // 날씨 — min_ms~max_ms 동안 머물고 next 가중치로 다음 날씨를 굴린다.
+    weather: {
+        1: (min_ms: 60000, max_ms: 120000, next: [(2, 1), (3, 1)]),   // 맑음
+        2: (min_ms: 30000, max_ms: 60000, next: [(1, 1)]),   // 비
+        3: (min_ms: 30000, max_ms: 60000, next: [(1, 2), (2, 1)]),   // 안개
+    },
+    // 바이옴 — 레벨 파일의 biome 이 고른다. weathers 는 첫 날씨 가중치.
+    biomes: {
+        1: (weathers: [(1, 3), (2, 1), (3, 1)]),   // 들판
+        2: (weathers: [(1, 2), (3, 2)]),           // 설원 — 월드 생성(worldgen.ron)이 초원 옆 월드에 쓴다
+    },
+    // 스폰 규칙 — period_ms 마다 when 이 참이면(대상 = 첫 플레이어) 한 마리씩, max_alive 까지.
+    // anchor: Area(center, radius) · AroundPlayer(min, max). unique 면 한 마리, 쓰러진 뒤 cooldown_ms 를 기다린다.
+    spawn_rules: {
+        // 밤의 습격 — 들판에서 밤이면 플레이어 둘레에 슬라임이 몰려온다.
+        1: (actor: 100, biome: Some(1), when: Night, max_alive: 3, period_ms: 8000, anchor: AroundPlayer(min: 8.0, max: 14.0)),
+        // 필드보스 — 밤의 들판 동쪽 끝.
+        2: (actor: 130, biome: Some(1), when: Night, period_ms: 5000, anchor: Area(center: (30.0, 0.0), radius: 3.0), unique: true, cooldown_ms: 300000, corpse_ms: 10000),
+    },
+    // 필드보스 — 키는 보스 액터. trace_flag(보스 흔적치 대역 30000~)가 stages 의 값을 넘을 때마다 도감이 한 단계 열린다.
+    field_bosses: {
+        130: (spawn_rule: 2, trace_flag: 30130, stages: [1, 5, 15]),
+    },
+    // 특성 — tracks 의 일을 할 때마다 경험치, curve(변수 level = 지금 레벨)를 넘으면 레벨, per_level 만큼 파생값이 는다.
+    // hidden 이면 처음 얻기 전까지 보이지 않는다.
+    traits: {
+        1: (tracks: [(Kill(), 1)], curve: "5 + level * 5", max_level: 10, per_level: (attack: 1)),   // 사냥꾼
+        2: (tracks: [(Break(), 1)], curve: "10 + level * 10", max_level: 10, per_level: (max_hp: 5)),   // 광부
+        3: (tracks: [(Place(), 1)], curve: "10 + level * 10", max_level: 10, per_level: (defense: 1)),   // 건축가
+        4: (tracks: [(Kill(actor: Some(130)), 1)], curve: "1", max_level: 1, per_level: (attack: 5, move_pct: 10), hidden: true),   // 거인 사냥꾼
+    },
+    // 스킬 조합 — inputs 를 다 가지면 output 을 배운다. consume 이면 재료 스킬을 잊는다.
+    skill_fusions: {
+        1: (inputs: [5, 6], output: 11),   // 강베기 + 돌 던지기 → 돌풍 베기
+    },
+    // 업적 — 트리거와 같은 on · when(적지 않으면 늘 참) + rewards. 번호는 1~9999.
+    // 플레이어 액터만, 한 번만 얻는다 — 달성하면 캐릭터 플래그 20000+번호가 1 이 된다(앱이 붙인다).
+    // 일반 트리거가 다 끝난 뒤에 판정하므로, 트리거가 센 플래그를 같은 tick 에 본다.
+    // 이름·설명은 display.ron 의 achievements.
+    achievements: {
+        1: (on: Killed(), rewards: [GiveCurrency(currency: 1, amount: 10)]),   // 첫 사냥
+        // 슬라임 처치 수는 트리거 1 이 캐릭터 플래그 1 에 센다.
+        2: (
+            on: Killed(actor: Some(100)),
+            when: Flag(scope: Character, flag: 1, cmp: Ge, value: 10),
+            rewards: [GiveCurrency(currency: 1, amount: 200), GiveItem(item: 504, count: 2)],
+        ),
+        3: (on: BlockBroken(), rewards: [GiveItem(item: 4001, count: 5)]),   // 첫 삽질
+        4: (on: BlockPlaced(), rewards: [GiveExp(30)]),   // 첫 건축
+        5: (on: DayBegan, rewards: [GiveCurrency(currency: 1, amount: 50)]),   // 첫 밤을 넘김
+        6: (
+            on: Killed(actor: Some(130)),
+            rewards: [GiveExp(500), GiveCurrency(currency: 1, amount: 300)],
+        ),   // 거인 사냥꾼
+    },
+)

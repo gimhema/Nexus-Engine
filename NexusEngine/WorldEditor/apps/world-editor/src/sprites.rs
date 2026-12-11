@@ -1444,7 +1444,7 @@ mod tests {
     /// 생성 결과는 추적하지 않는 애셋 폴더에 있다. 아직 만들지 않은 작업 폴더에서는 건너뛴다.
     #[test]
     fn paperdoll_parts_fit_their_template_body() {
-        let root = crate::demo::root().join("assets/worldcanvas/paperdoll");
+        let root = crate::fixture::root().join("assets/worldcanvas/paperdoll");
         let Ok(dirs) = std::fs::read_dir(&root) else {
             return;
         };
@@ -1496,7 +1496,11 @@ mod tests {
     /// 바꾸면 조용히 플레이스홀더로 돌아가므로, 저장소에 들어 있는 조합은 테스트가 지킨다.
     #[test]
     fn sheets_referenced_by_display_data_all_load() {
-        let root = crate::demo::root();
+        let Some(demo) = crate::fixture::demo_assets("sheets_referenced_by_display_data_all_load")
+        else {
+            return;
+        };
+        let root = demo;
         for (kind, rel) in crate::game_data::GameData::embedded().sprite_sheets() {
             let path = root.join(&rel);
             let def = std::fs::read_to_string(&path)
@@ -1510,8 +1514,11 @@ mod tests {
 
     #[test]
     fn combat_clips_are_one_shot() {
+        let Some(demo) = crate::fixture::demo_assets("combat_clips_are_one_shot") else {
+            return;
+        };
         // 공격·피격·사망은 한 번짜리여야 끝난다 — 루프면 플레이에서 그 동작에 갇힌다.
-        let root = crate::demo::root();
+        let root = demo;
         for (kind, rel) in crate::game_data::GameData::embedded().sprite_sheets() {
             let path = root.join(&rel);
             let def = std::fs::read_to_string(&path).unwrap();

@@ -2110,12 +2110,16 @@ mod tests {
     use super::*;
 
     fn repo() -> PathBuf {
-        crate::demo::root()
+        crate::fixture::root()
     }
 
     #[test]
     fn the_repository_resources_are_found_by_kind() {
-        let (assets, forms, error) = collect(&repo());
+        let Some(demo) = crate::fixture::demo_assets("the_repository_resources_are_found_by_kind")
+        else {
+            return;
+        };
+        let (assets, forms, error) = collect(&demo);
         assert_eq!(error, None);
         let has =
             |kind: AssetKind, key: &str| assets.iter().any(|a| a.kind == kind && a.key == key);
@@ -2204,7 +2208,10 @@ mod tests {
 
     #[test]
     fn png_size_is_read_from_the_header() {
-        let root = repo();
+        let Some(demo) = crate::fixture::demo_assets("png_size_is_read_from_the_header") else {
+            return;
+        };
+        let root = demo;
         let size = image_size(&root, "assets/third_party/zelda-like-armm1998/gfx/font.png");
         assert!(size.is_some_and(|[w, h]| w > 0 && h > 0));
         assert_eq!(
@@ -2216,7 +2223,12 @@ mod tests {
 
     /// 저장소를 읽은 브라우저 — `refresh` 는 작업 디렉터리(`.`)를 읽으므로 직접 채운다.
     fn browser() -> ContentBrowser {
-        let (assets, forms, error) = collect(&repo());
+        browser_in(&repo())
+    }
+
+    /// 그림이 있는 폴더(데모)를 훑는 브라우저 — 그림 시트·팩 폴더를 보는 시험용.
+    fn browser_in(root: &Path) -> ContentBrowser {
+        let (assets, forms, error) = collect(root);
         assert!(error.is_none(), "{error:?}");
         ContentBrowser {
             folders: folders_of(&assets),
@@ -2233,7 +2245,12 @@ mod tests {
 
     #[test]
     fn folders_include_ancestors_and_the_virtual_data_folder() {
-        let b = browser();
+        let Some(demo) =
+            crate::fixture::demo_assets("folders_include_ancestors_and_the_virtual_data_folder")
+        else {
+            return;
+        };
+        let b = browser_in(&demo);
         for f in [
             "assets",
             "assets/third_party",
@@ -2292,7 +2309,12 @@ mod tests {
 
     #[test]
     fn a_filter_searches_everything_below_the_current_folder() {
-        let mut b = browser();
+        let Some(demo) =
+            crate::fixture::demo_assets("a_filter_searches_everything_below_the_current_folder")
+        else {
+            return;
+        };
+        let mut b = browser_in(&demo);
         b.kind = Some(AssetKind::Sheet);
         let sheets = b.entries();
         assert!(sheets.len() >= 3, "팩 폴더마다 흩어진 시트가 다 모인다");
@@ -2316,7 +2338,12 @@ mod tests {
 
     #[test]
     fn navigation_keeps_a_back_history_and_refuses_unknown_folders() {
-        let mut b = browser();
+        let Some(demo) = crate::fixture::demo_assets(
+            "navigation_keeps_a_back_history_and_refuses_unknown_folders",
+        ) else {
+            return;
+        };
+        let mut b = browser_in(&demo);
         assert!(!b.navigate("no/such/folder"));
         assert_eq!(b.folder, "");
         assert!(b.navigate("assets"));

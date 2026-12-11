@@ -916,9 +916,9 @@ mod tests {
 
     #[test]
     fn the_shipped_levels_and_project_are_valid() {
-        let project = read_project(crate::demo::text(PROJECT_PATH)).expect("프로젝트 설정");
+        let project = read_project(crate::fixture::text(PROJECT_PATH)).expect("프로젝트 설정");
         let mut ids = Vec::new();
-        for (id, text) in &crate::demo::files(LEVEL_DIR, LEVEL_EXT) {
+        for (id, text) in &crate::fixture::files(LEVEL_DIR, LEVEL_EXT) {
             read_level(text).unwrap_or_else(|e| panic!("내장 레벨 '{id}': {e}"));
             ids.push((*id).to_owned());
         }
@@ -932,8 +932,8 @@ mod tests {
     /// 레벨이 가리키는 존 파일과 화면이 실제로 있는지 — 저장소에 들어가는 조합을 지킨다.
     #[test]
     fn levels_point_at_files_that_exist() {
-        let root = crate::demo::root();
-        for (id, text) in &crate::demo::files(LEVEL_DIR, LEVEL_EXT) {
+        let root = crate::fixture::root();
+        for (id, text) in &crate::fixture::files(LEVEL_DIR, LEVEL_EXT) {
             let level = read_level(text).unwrap();
             if let Some(zone) = &level.zone {
                 assert!(
@@ -957,7 +957,7 @@ mod tests {
     /// 바이트가 달라지면 diff 가 지저분해진다 (화면 파일·존 샘플과 같은 규칙).
     #[test]
     fn shipped_levels_are_already_in_editor_format() {
-        for (id, text) in &crate::demo::files(LEVEL_DIR, LEVEL_EXT) {
+        for (id, text) in &crate::fixture::files(LEVEL_DIR, LEVEL_EXT) {
             let level = read_level(text).unwrap();
             assert_eq!(
                 to_ron(&level),
@@ -972,8 +972,8 @@ mod tests {
     #[test]
     #[ignore = "저장소의 레벨 파일을 덮어쓴다 — 필요할 때만 직접 실행"]
     fn regenerate_shipped_levels() {
-        let root = crate::demo::root();
-        for (id, text) in &crate::demo::files(LEVEL_DIR, LEVEL_EXT) {
+        let root = crate::fixture::root();
+        for (id, text) in &crate::fixture::files(LEVEL_DIR, LEVEL_EXT) {
             let level = read_level(text).unwrap();
             std::fs::write(root.join(level_path(id)), to_ron(&level)).unwrap();
         }
@@ -983,7 +983,7 @@ mod tests {
     #[test]
     fn the_view_is_written_only_when_it_is_not_the_quarter_view() {
         // 메인 화면 레벨 — 시점을 적지 않은 레벨.
-        let text = crate::demo::text("levels/main.level.ron");
+        let text = crate::fixture::text("levels/main.level.ron");
         let mut level = read_level(text).unwrap();
         assert_eq!(level.view, ViewMode::Quarter);
         assert!(!to_ron(&level).contains("view:"));
@@ -1078,7 +1078,7 @@ mod tests {
 
     #[test]
     fn a_zone_path_finds_its_level_on_both_systems() {
-        let (levels, _) = Levels::load_in(&crate::demo::root());
+        let (levels, _) = Levels::load_in(&crate::fixture::root());
         // 윈도우 구분자·대문자여도 같은 레벨을 찾는다.
         assert_eq!(
             levels.find_by_zone(Some(Path::new("zones\\Village.zone.ron"))),

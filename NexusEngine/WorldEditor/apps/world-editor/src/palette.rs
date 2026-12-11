@@ -424,8 +424,11 @@ mod tests {
 
     #[test]
     fn scanning_finds_the_shipped_tilesets() {
+        let Some(demo) = crate::fixture::demo_assets("scanning_finds_the_shipped_tilesets") else {
+            return;
+        };
         // 저장소에 든 타일셋이 목록에 나와야 한다 (크레이트 폴더에서 돌므로 저장소 루트를 준다).
-        let root = crate::demo::root().join("assets");
+        let root = demo.join("assets");
         let found = scan(&root);
         assert!(
             found.iter().any(|p| p.ends_with("gfx/overworld.png")),
