@@ -36,9 +36,10 @@ use crate::screen::{
 };
 
 /// 되돌리기 기록 상한 — 존 편집(256)보다 짧게. 화면은 위젯 몇십 개뿐이다.
-/// "+ 그림" 의 처음 그림 — 받아온 타일셋의 집 (data/terrain.ron 의 오브젝트 100 과 같은 자리).
-const SAMPLE_IMAGE: &str = "assets/third_party/zelda-like-armm1998/gfx/overworld.png";
-const SAMPLE_REGION: (u32, u32, u32, u32) = (96, 0, 80, 64);
+/// "+ 그림" 의 처음 경로 — 자리표시다. 엔진은 그림을 품지 않으므로 프로젝트의 그림으로 바꿔 쓴다.
+const SAMPLE_IMAGE: &str = "assets/ui/image.png";
+/// 버튼 동작의 처음 레벨 — 새 프로젝트 템플릿의 시작 레벨 이름.
+const SAMPLE_LEVEL: &str = "main";
 
 const HISTORY_LIMIT: usize = 64;
 
@@ -465,7 +466,7 @@ impl ScreenEditor {
                     "+ 그림",
                     WidgetKind::Image {
                         path: String::from(SAMPLE_IMAGE),
-                        region: Some(SAMPLE_REGION),
+                        region: None,
                         border: 0,
                         tint: (1.0, 1.0, 1.0, 1.0),
                     },
@@ -1015,7 +1016,7 @@ fn kind_fields(
             let choices = [
                 Action::OpenScreen(String::from("settings")),
                 Action::Close,
-                Action::OpenLevel(String::from("village")),
+                Action::OpenLevel(String::from(SAMPLE_LEVEL)),
                 Action::OpenStartLevel,
                 Action::Resume,
                 Action::Quit,
@@ -1029,11 +1030,11 @@ fn kind_fields(
                 Action::NpcBack,
                 Action::NewGame {
                     class: 1,
-                    level: String::from("village"),
+                    level: String::from(SAMPLE_LEVEL),
                 },
                 Action::Customize {
                     class: 1,
-                    level: String::from("village"),
+                    level: String::from(SAMPLE_LEVEL),
                 },
                 Action::Look {
                     part: String::from("hair"),

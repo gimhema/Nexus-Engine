@@ -118,14 +118,16 @@ struct SkillPreview {
 type SkillRow = (u32, u32, u32, u32, u32);
 
 /// 저장하지 않은 폼으로 캐릭터 레벨별 수치를 계산한다.
+/// `root` 는 규칙·표시 파일을 읽을 프로젝트 루트 — 실행 중에는 `""`(작업 디렉터리).
 fn skill_rows(
+    root: &std::path::Path,
     id: u32,
     form: &SkillForm,
     class: u32,
     char_level: u32,
 ) -> Result<Vec<SkillRow>, String> {
     use nexus_sim::{ClassId, Progress, SimWorld, SkillId, Tile, TileMap, UnitDef};
-    let (rules, display) = crate::game_data::data_texts()?;
+    let (rules, display) = crate::game_data::data_texts_in(root)?;
     let (rules, display) = patch(&rules, &display, id, &Edit::Skill(form.clone()))?;
     let data = crate::game_data::GameData::parse(&rules, &display)?;
     let mut world = SimWorld::new(TileMap::new(
@@ -192,7 +194,13 @@ impl SkillPreview {
         });
         let key = (id, form.clone(), self.class, self.char_level);
         if self.key.as_ref() != Some(&key) {
-            self.result = Some(skill_rows(id, form, self.class, self.char_level));
+            self.result = Some(skill_rows(
+                std::path::Path::new(""),
+                id,
+                form,
+                self.class,
+                self.char_level,
+            ));
             self.key = Some(key);
         }
         match &self.result {
@@ -1349,7 +1357,7 @@ mod tests {
     use super::*;
 
     fn repo_texts() -> (String, String) {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
+        let root = crate::demo::root();
         (
             std::fs::read_to_string(root.join(RULES_PATH)).unwrap(),
             std::fs::read_to_string(root.join(DISPLAY_PATH)).unwrap(),
@@ -1453,7 +1461,7 @@ mod tests {
             table_forms(&r, &d).unwrap()
         };
         // 1 부터 21 까지 다섯 단계 — 1·5·9·13·17·21.
-        let rows = skill_rows(5, &forms.skills[&5], 1, 21).unwrap();
+        let rows = skill_rows(&crate::demo::root(), 5, &forms.skills[&5], 1, 21).unwrap();
         assert_eq!(
             rows.iter().map(|r| r.0).collect::<Vec<_>>(),
             [1, 5, 9, 13, 17, 21]
@@ -1461,7 +1469,12 @@ mod tests {
         // 강베기: "1780 + level * 20" · MP "14 + level".
         assert_eq!(rows[0], (1, 1800, 3000, 15, 0));
         assert_eq!(rows[5], (21, 2200, 3000, 35, 0));
-        assert_eq!(skill_rows(5, &forms.skills[&5], 1, 1).unwrap().len(), 1);
+        assert_eq!(
+            skill_rows(&crate::demo::root(), 5, &forms.skills[&5], 1, 1)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     /// 버프 (R2b) — 새 항목이 두 파일에 들어가고, 없는 번호를 거는 스킬은 게임과 같은 검사가 막는다.

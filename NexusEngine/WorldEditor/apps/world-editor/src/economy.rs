@@ -677,7 +677,7 @@ mod tests {
 
     #[test]
     fn the_ledger_lists_sources_and_sinks_from_the_data() {
-        let (levels, _) = Levels::load();
+        let (levels, _) = Levels::load_in(&crate::demo::root());
         let l = Ledger::collect(&data(), &levels);
         let has = |lines: &[LedgerLine], kind: &str, source: &str| {
             lines
@@ -707,8 +707,8 @@ mod tests {
         const QUEST: nexus_sim::QuestId = nexus_sim::QuestId(1);
         // 동굴 입구 — zones/village.zone.ron (마을 오른쪽 끝).
         const CAVE: nexus_core::Vec2 = nexus_core::Vec2::new(38.0, 0.6);
-        let (levels, _) = Levels::load();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
+        let (levels, _) = Levels::load_in(&crate::demo::root());
+        let root = crate::demo::root();
         let open = |id: &str, save: Option<crate::save_file::SaveData>| {
             let path = levels.level(id).unwrap().zone.clone().unwrap();
             let text = std::fs::read_to_string(root.join(path)).unwrap();
@@ -831,8 +831,8 @@ mod tests {
     #[test]
     #[ignore = "경제 균형은 게임 시스템을 갖춘 뒤 다시 맞춘다 (2026-12-08)"]
     fn the_dungeon_pays_more_than_the_village() {
-        let (levels, _) = Levels::load();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
+        let (levels, _) = Levels::load_in(&crate::demo::root());
+        let root = crate::demo::root();
         let run = |id: &str| simulate_level(&root, &levels, id, data(), 10).unwrap();
         let (village, dungeon) = (run("village"), run("dungeon"));
         assert!(
@@ -844,8 +844,8 @@ mod tests {
     /// R7 끝나는 조건 — 레벨의 시간당 골드·경험치가 나오고, 같은 시드면 같은 결과다.
     #[test]
     fn a_village_hunt_earns_gold_and_exp_deterministically() {
-        let (levels, _) = Levels::load();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
+        let (levels, _) = Levels::load_in(&crate::demo::root());
+        let root = crate::demo::root();
         let run = || simulate_level(&root, &levels, "village", data(), 2).unwrap();
         let a = run();
         assert!(a.kills > 0, "{a:?}");

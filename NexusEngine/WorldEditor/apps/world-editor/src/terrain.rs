@@ -54,8 +54,9 @@ use serde::Deserialize;
 
 use crate::scene::ArtId;
 
-/// 내장 지형 데이터 — 디스크에 `data/terrain.ron` 이 없어도 돈다.
-const EMBEDDED: &str = include_str!("../../../projects/demo/data/terrain.ron");
+/// 엔진 기본 지형 데이터 — 빈 표(새 프로젝트 템플릿과 같은 파일). 디스크에 `data/terrain.ron` 이 없으면
+/// 이것으로 돌고, 팔레트에서 그림을 처음 더할 때 이것에서 시작해 파일을 만든다.
+const EMBEDDED: &str = include_str!("../template/data/terrain.ron");
 
 /// 디스크에서 먼저 찾는 경로.
 const DISK_PATH: &str = "data/terrain.ron";
@@ -1127,6 +1128,11 @@ const PROP_VIEW_PAD: i32 = 8;
 
 #[cfg(test)]
 mod tests {
+    /// 데모의 지형 데이터 — 예전 내장본 자리 (`crate::demo`).
+    fn demo_terrain() -> &'static str {
+        crate::demo::text("data/terrain.ron")
+    }
+
     use super::*;
     use nexus_sim::Tile;
 
@@ -1146,12 +1152,12 @@ mod tests {
 
     /// 저장소 루트 — 그림 경로의 기준. 테스트는 크레이트 폴더에서 돌아간다.
     fn root() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo")
+        crate::demo::root()
     }
 
     /// 파일 형식 한 줄을 바꿔 시험용 데이터를 만든다.
     fn tweaked(from: &str, to: &str) -> Result<TerrainPlan, String> {
-        parse(&EMBEDDED.replacen(from, to, 1), &root())
+        parse(&demo_terrain().replacen(from, to, 1), &root())
     }
 
     #[test]
@@ -1194,7 +1200,7 @@ mod tests {
     #[test]
     fn shipped_terrain_data_is_valid() {
         // 저장소에 들어 있는 조합(데이터 + 그림)이 실제로 읽히는지.
-        let plan = parse(EMBEDDED, &root()).expect("내장 지형 데이터가 유효해야 한다");
+        let plan = parse(demo_terrain(), &root()).expect("내장 지형 데이터가 유효해야 한다");
         assert!(!plan.entries.is_empty(), "그림이 하나도 없다");
         assert!(
             plan.entries.values().any(|p| p.kind == ArtKind::Ground),
@@ -1265,13 +1271,13 @@ mod tests {
     #[test]
     fn a_new_ground_cell_gets_a_free_number_and_keeps_the_comments() {
         let added = find_or_add(
-            EMBEDDED,
+            demo_terrain(),
             &pick(OVERWORLD, (0, 144, 16, 16), ArtKind::Ground),
         )
         .expect("추가");
         assert!(added.created);
         assert!(id_in_layer(ArtKind::Ground, added.id.raw()));
-        let before: TerrainFile = ron::from_str(EMBEDDED).unwrap();
+        let before: TerrainFile = ron::from_str(demo_terrain()).unwrap();
         assert!(
             !before.ground.contains_key(&added.id.raw()),
             "쓰던 번호를 덮었다"
@@ -1291,13 +1297,17 @@ mod tests {
     fn picking_an_existing_region_reuses_its_number() {
         // 1번 풀이 (80,144,16,16) 이다 — 같은 조각을 또 고르면 새로 만들지 않는다.
         let added = find_or_add(
-            EMBEDDED,
+            demo_terrain(),
             &pick(OVERWORLD, (80, 144, 16, 16), ArtKind::Ground),
         )
         .unwrap();
         assert!(!added.created);
         assert_eq!(added.id, ArtId::new(1));
-        assert_eq!(added.text, EMBEDDED, "이미 있으면 파일을 바꾸지 않는다");
+        assert_eq!(
+            added.text,
+            demo_terrain(),
+            "이미 있으면 파일을 바꾸지 않는다"
+        );
     }
 
     #[test]
@@ -1309,12 +1319,12 @@ mod tests {
         assert!(!id_in_layer(ArtKind::Prop, 5000), "1000~9999 는 지면");
         assert!(id_in_layer(ArtKind::Prop, 10000));
         // 표와 구간이 어긋나면 읽을 때 알린다
-        let bad = EMBEDDED.replacen(
+        let bad = demo_terrain().replacen(
             "        20: (name: \"풀\"",
             "        5000: (name: \"풀\"",
             1,
         );
-        assert_ne!(bad, EMBEDDED);
+        assert_ne!(bad, demo_terrain());
         let moved = bad.replacen("        120: (", "        2000: (", 1);
         let err = parse(&moved, Path::new(".")).err().unwrap_or_default();
         assert!(err.contains("번호 구간 밖"), "{err}");
@@ -1322,7 +1332,11 @@ mod tests {
 
     #[test]
     fn a_prop_gets_a_number_in_the_prop_range() {
-        let added = find_or_add(EMBEDDED, &pick(OVERWORLD, (0, 0, 32, 32), ArtKind::Prop)).unwrap();
+        let added = find_or_add(
+            demo_terrain(),
+            &pick(OVERWORLD, (0, 0, 32, 32), ArtKind::Prop),
+        )
+        .unwrap();
         assert!(id_in_layer(ArtKind::Prop, added.id.raw()));
         let after: TerrainFile = ron::from_str(&added.text).unwrap();
         assert!(after.props.contains_key(&added.id.raw()));
@@ -1331,7 +1345,7 @@ mod tests {
     #[test]
     fn a_new_image_creates_its_tileset_once() {
         let first = find_or_add(
-            EMBEDDED,
+            demo_terrain(),
             &pick(
                 "assets/third_party/x/gfx/Cave Tiles.png",
                 (0, 0, 16, 16),
@@ -1373,7 +1387,7 @@ mod tests {
     fn windows_separators_find_the_same_tileset() {
         // 디렉터리를 훑으면 Windows 에서는 `\` 가 섞일 수 있다 — 같은 파일로 봐야 한다.
         let added = find_or_add(
-            EMBEDDED,
+            demo_terrain(),
             &pick(
                 &OVERWORLD.replace('/', "\\"),
                 (80, 144, 16, 16),
@@ -1387,9 +1401,9 @@ mod tests {
     #[test]
     fn a_missing_block_is_created() {
         // `props` 는 생략할 수 있다 — 없는 파일에도 오브젝트를 추가할 수 있어야 한다.
-        let start = EMBEDDED.find("    props: {").unwrap();
-        let end = start + EMBEDDED[start..].find("    },\n").unwrap() + "    },\n".len();
-        let without = format!("{}{}", &EMBEDDED[..start], &EMBEDDED[end..]);
+        let start = demo_terrain().find("    props: {").unwrap();
+        let end = start + demo_terrain()[start..].find("    },\n").unwrap() + "    },\n".len();
+        let without = format!("{}{}", &demo_terrain()[..start], &demo_terrain()[end..]);
         let added =
             find_or_add(&without, &pick(OVERWORLD, (96, 0, 80, 64), ArtKind::Prop)).unwrap();
         let file: TerrainFile = ron::from_str(&added.text).unwrap();
@@ -1399,7 +1413,7 @@ mod tests {
     #[test]
     fn an_unrecognised_layout_is_an_error_not_a_guess() {
         // 블록 닫는 줄의 들여쓰기가 달라지면 끝을 알아볼 수 없다 — 추측해서 고치지 않는다.
-        let reindented = EMBEDDED.replace("    },\n", "},\n");
+        let reindented = demo_terrain().replace("    },\n", "},\n");
         assert!(
             ron::from_str::<TerrainFile>(&reindented).is_ok(),
             "시험 전제: 파일 자체는 여전히 읽혀야 한다"
@@ -1415,7 +1429,13 @@ mod tests {
 
     #[test]
     fn zero_sized_picks_are_refused() {
-        assert!(find_or_add(EMBEDDED, &pick(OVERWORLD, (0, 0, 0, 16), ArtKind::Ground)).is_err());
+        assert!(
+            find_or_add(
+                demo_terrain(),
+                &pick(OVERWORLD, (0, 0, 0, 16), ArtKind::Ground)
+            )
+            .is_err()
+        );
     }
 
     #[test]

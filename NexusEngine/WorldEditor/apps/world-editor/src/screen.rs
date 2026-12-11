@@ -46,47 +46,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::play::PlaySession;
 
-/// 테마 파일 (작업 디렉터리 기준). 없으면 내장본을 쓴다 — 다른 데이터 파일과 같은 규칙.
+/// 테마 파일 (작업 디렉터리 기준). **엔진은 테마·화면을 품지 않는다** — 둘 다 프로젝트 내용이다
+/// (데모의 테마는 데모 팩의 비트맵 폰트를 쓰고, 화면 버튼은 데모 레벨·아이템을 가리킨다).
+/// 테마가 없으면 화면 없이 돈다 — 경고 없이. 있는데 잘못됐을 때만 알린다.
 pub(crate) const THEME_PATH: &str = "data/ui.ron";
-const EMBEDDED_THEME: &str = include_str!("../../../projects/demo/data/ui.ron");
 
 /// 화면 파일이 있는 폴더. 파일 이름이 곧 화면 번호다 (`ui/hud.ui.ron` → `"hud"`).
 pub(crate) const SCREEN_DIR: &str = "ui";
 const SCREEN_EXT: &str = ".ui.ron";
 
-/// 실행 파일에 든 화면 — 디스크에 `ui/` 가 없어도 게임이 돈다 (데이터 파일과 같은 규칙).
-const EMBEDDED_SCREENS: &[(&str, &str)] = &[
-    ("hud", include_str!("../../../projects/demo/ui/hud.ui.ron")),
-    (
-        "main_menu",
-        include_str!("../../../projects/demo/ui/main_menu.ui.ron"),
-    ),
-    (
-        "settings",
-        include_str!("../../../projects/demo/ui/settings.ui.ron"),
-    ),
-    (
-        "pause",
-        include_str!("../../../projects/demo/ui/pause.ui.ron"),
-    ),
-    (
-        "loading",
-        include_str!("../../../projects/demo/ui/loading.ui.ron"),
-    ),
-    (
-        "class_select",
-        include_str!("../../../projects/demo/ui/class_select.ui.ron"),
-    ),
-    ("npc", include_str!("../../../projects/demo/ui/npc.ui.ron")),
-    (
-        "character",
-        include_str!("../../../projects/demo/ui/character.ui.ron"),
-    ),
-    (
-        "customize",
-        include_str!("../../../projects/demo/ui/customize.ui.ron"),
-    ),
-];
+/// 내장 화면 — 비어 있다(위 설명). 자리는 남긴다: 엔진 기본 화면이 생기면 여기에.
+const EMBEDDED_SCREENS: &[(&str, &str)] = &[];
 
 const FORMAT_VERSION: u32 = 1;
 
@@ -921,10 +891,7 @@ impl Values {
             clock: String::from("21:30 밤"),
             look: None,
             lists: ListValues {
-                tracker: vec![
-                    preview_row("슬라임 소탕", ""),
-                    preview_row("· 슬라임 처치", "1/3"),
-                ],
+                tracker: vec![preview_row("퀘스트 이름", ""), preview_row("· 목표", "1/3")],
                 equipment: vec![preview_row("무기", "숏소드"), preview_row("머리", "—")],
                 bag: vec![
                     preview_row("빨간 포션", "×3"),
@@ -934,7 +901,7 @@ impl Values {
                     preview_row("강베기 Lv1", "1번"),
                     preview_row("치유 Lv1", "—"),
                 ],
-                quests: vec![preview_row("슬라임 소탕", "포기")],
+                quests: vec![preview_row("퀘스트 이름", "포기")],
             },
             npc: Some(NpcValues {
                 name: String::from("상인"),
@@ -1095,16 +1062,16 @@ impl Screens {
     /// (화면이 없다고 플레이를 막지 않는다).
     pub(crate) fn load(renderer: &mut dyn Renderer) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
-        let text = match std::fs::read_to_string(THEME_PATH) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => EMBEDDED_THEME.to_owned(),
-            Err(e) => {
-                warnings.push(format!("{THEME_PATH}: {e}"));
-                EMBEDDED_THEME.to_owned()
-            }
-        };
-        let mut me = match Self::build_theme(&text, renderer) {
-            Ok(me) => me,
+        let mut me = match std::fs::read_to_string(THEME_PATH) {
+            Ok(text) => match Self::build_theme(&text, renderer) {
+                Ok(me) => me,
+                Err(e) => {
+                    warnings.push(format!("{THEME_PATH}: {e}"));
+                    Self::default()
+                }
+            },
+            // 테마가 없는 프로젝트 — 화면 없이 돈다 (에디터 패널은 그대로).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(e) => {
                 warnings.push(format!("{THEME_PATH}: {e}"));
                 Self::default()
@@ -2495,8 +2462,8 @@ mod tests {
     use super::*;
 
     fn font_image() -> Image {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
-        let theme = Screens::read_theme(EMBEDDED_THEME).unwrap();
+        let path = crate::demo::root();
+        let theme = Screens::read_theme(crate::demo::text("data/ui.ron")).unwrap();
         let bytes = std::fs::read(path.join(&theme.font.image)).expect("폰트 그림을 열 수 없다");
         Image::decode_png(&bytes).unwrap()
     }
@@ -2504,7 +2471,7 @@ mod tests {
     /// 그림 없이 자리 계산만 하는 화면 — 배율 2, 글자는 8×16.
     fn measured() -> Screens {
         let image = font_image();
-        let theme = Screens::read_theme(EMBEDDED_THEME).unwrap();
+        let theme = Screens::read_theme(crate::demo::text("data/ui.ron")).unwrap();
         let (font, panel) = Screens::build_font(&theme, (image.width(), image.height())).unwrap();
         Screens {
             font: Some(font),
@@ -2538,9 +2505,9 @@ mod tests {
     #[test]
     fn the_embedded_theme_fits_the_font_image() {
         let image = font_image();
-        let theme = Screens::read_theme(EMBEDDED_THEME).unwrap();
+        let theme = Screens::read_theme(crate::demo::text("data/ui.ron")).unwrap();
         let (font, _) = Screens::build_font(&theme, (image.width(), image.height())).unwrap();
-        for (id, text) in EMBEDDED_SCREENS {
+        for (id, text) in crate::demo::files("ui", ".ui.ron") {
             let screen = Screens::read_screen(text).unwrap_or_else(|e| panic!("{id}: {e}"));
             let mut stack: Vec<&Widget> = screen.widgets.iter().collect();
             while let Some(w) = stack.pop() {
@@ -2567,7 +2534,7 @@ mod tests {
 
     #[test]
     fn every_embedded_screen_loads() {
-        for (id, text) in EMBEDDED_SCREENS {
+        for (id, text) in crate::demo::files("ui", ".ui.ron") {
             Screens::read_screen(text).unwrap_or_else(|e| panic!("내장 화면 '{id}': {e}"));
         }
     }
@@ -2576,7 +2543,7 @@ mod tests {
     /// 해도 바이트가 달라지면 diff 가 지저분해진다 (존 샘플 파일과 같은 규칙).
     #[test]
     fn shipped_screens_are_already_in_editor_format() {
-        for (id, text) in EMBEDDED_SCREENS {
+        for (id, text) in crate::demo::files("ui", ".ui.ron") {
             let screen = Screens::read_screen(text).unwrap();
             assert_eq!(
                 to_ron(&screen),
@@ -2590,8 +2557,8 @@ mod tests {
     #[test]
     #[ignore = "저장소의 화면 파일을 덮어쓴다 — 필요할 때만 직접 실행"]
     fn regenerate_shipped_screens() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
-        for (id, text) in EMBEDDED_SCREENS {
+        let root = crate::demo::root();
+        for (id, text) in crate::demo::files("ui", ".ui.ron") {
             let screen = Screens::read_screen(text).unwrap();
             let path = root.join(screen_path(id));
             std::fs::write(&path, to_ron(&screen)).unwrap();

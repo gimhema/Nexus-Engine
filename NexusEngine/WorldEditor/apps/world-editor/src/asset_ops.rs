@@ -1004,7 +1004,7 @@ mod tests {
 
     impl Sandbox {
         fn new(name: &str) -> Self {
-            let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
+            let repo = crate::demo::root();
             let dir = std::env::temp_dir().join(format!("nexus-ops-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             for (folder, suffix) in [
@@ -1237,14 +1237,7 @@ mod tests {
     #[test]
     fn renaming_a_button_script_rewrites_the_screens_that_call_it() {
         let sb = Sandbox::new("ui-script");
-        // 내장 스크립트는 옮기지 않는다 — 복제본을 버튼에 걸고 그것을 옮긴다.
-        let builtin = op(
-            OpKind::Rename,
-            AssetKind::Script,
-            "data/scripts/ui/pause.rhai",
-            "x",
-        );
-        assert!(plan(&sb.0, &builtin).is_err(), "내장 버튼 스크립트");
+        // 복제본을 버튼에 걸고 그것을 옮긴다.
         let dup = op(
             OpKind::Duplicate,
             AssetKind::Script,
@@ -1336,22 +1329,22 @@ mod tests {
         );
     }
 
+    /// 엔진은 리소스를 품지 않는다(`project` 모듈 doc) — 프로젝트의 화면·레벨·스크립트는 전부 프로젝트 것이라
+    /// 이름을 바꾸고 복제할 수 있다. 지우기를 막는 것은 「쓰는 곳이 있음」뿐이다.
     #[test]
-    fn builtin_resources_are_not_deleted_or_renamed_but_can_be_duplicated() {
+    fn project_resources_are_not_builtin() {
         let sb = Sandbox::new("builtin");
+        assert!(!crate::screen::is_builtin("hud"));
+        assert!(!crate::level::is_builtin("main"));
+        assert!(!is_builtin_script("scripts/goblin.rhai"));
         for (kind, key) in [
             (AssetKind::Screen, "ui/hud.ui.ron"),
             (AssetKind::Level, "levels/main.level.ron"),
             (AssetKind::Script, "data/scripts/goblin.rhai"),
         ] {
-            for k in [OpKind::Delete, OpKind::Rename] {
-                let err = plan(&sb.0, &op(k, kind, key, "x2")).unwrap_err();
-                assert!(err.contains("내장"), "{key} {k:?}: {err}");
+            for k in [OpKind::Rename, OpKind::Duplicate] {
+                plan(&sb.0, &op(k, kind, key, "x2")).unwrap_or_else(|e| panic!("{key} {k:?}: {e}"));
             }
-            assert!(
-                plan(&sb.0, &op(OpKind::Duplicate, kind, key, "x2")).is_ok(),
-                "{key}"
-            );
         }
     }
 

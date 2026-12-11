@@ -348,6 +348,7 @@ impl Pick {
 }
 
 /// 기본 씬의 "상인 NPC" 가 쓰는 액터 타입 (R4) — `rules.ron` 의 상점·치료 기능이 붙은 NPC.
+#[cfg(test)]
 const MERCHANT_ACTOR: u32 = 11;
 
 /// 액터 타입 번호 — `data/rules.ron` 의 `actors` 를 가리킨다. 0 은 "마커 종류의 기본값".
@@ -447,10 +448,36 @@ impl Scene {
         Some(shift)
     }
 
-    /// NexusEngine `Server.cpp` 의 기본 존 배치.
+    /// 빈 씬 — 에디터를 켰을 때(존을 열기 전) 보이는 것. 경계·타일맵 크기만 있고 마커·지형은 없다.
+    /// **엔진은 게임 내용을 품지 않는다** — 예전에는 여기에 데모 배치(`server_default`)가 떴다.
+    pub(crate) fn empty() -> Self {
+        Self {
+            world: World::default(),
+            items: Vec::new(),
+            zone: ZoneBounds {
+                min: Vec2::new(-1000.0, -1000.0),
+                max: Vec2::new(1000.0, 1000.0),
+            },
+            // 원점을 한가운데 두어 기본 시점에서 바로 보이게 한다.
+            tiles: TileMap::new(
+                TILEMAP_SIZE,
+                TILEMAP_SIZE,
+                TILE_SIZE,
+                Vec2::splat(-(TILEMAP_SIZE as f32) * TILE_SIZE * 0.5),
+                Tile::default(),
+            ),
+            art: crate::terrain::ArtLayer::new(),
+            props: crate::terrain::ArtLayer::new(),
+            map: None,
+        }
+    }
+
+    /// NexusEngine `Server.cpp` 의 기본 존 배치 — **시험 전용 기준 씬**이다.
+    /// 데모의 `zones/sample.zone.ron` 이 이것을 저장한 것과 바이트까지 같다(`zone_file` 시험).
     ///
     /// `Server.cpp` 는 `boundsMin`/`boundsMax` 를 설정하지 않으므로
     /// `ZoneConfig` 구조체 기본값 ±1000 이 실제로 쓰인다 — 미터로 읽으면 2km × 2km 존.
+    #[cfg(test)]
     pub(crate) fn server_default() -> Self {
         let mut scene = Self {
             world: World::default(),
@@ -512,6 +539,7 @@ impl Scene {
     ///
     /// 스폰 마커와 같은 성격의 예시 데이터다. 존 파일을 읽어 오게 되면(S7) 사라진다.
     /// 배치는 마커들이 보이는 범위와 겹치도록 잡았다.
+    #[cfg(test)]
     fn seed_sample_terrain(&mut self) {
         let put = |map: &mut TileMap, x: i32, y: i32, tile: Tile| {
             map.set(TileCoord::new(x, y), tile);

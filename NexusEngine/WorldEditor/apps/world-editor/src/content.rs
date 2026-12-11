@@ -2110,7 +2110,7 @@ mod tests {
     use super::*;
 
     fn repo() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo")
+        crate::demo::root()
     }
 
     #[test]

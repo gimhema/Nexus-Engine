@@ -5272,10 +5272,8 @@ mod tests {
 
     /// 마을 존으로 새 게임.
     fn village() -> PlaySession {
-        let scene = crate::zone_file::from_ron(include_str!(
-            "../../../projects/demo/zones/village.zone.ron"
-        ))
-        .expect("마을 존");
+        let scene = crate::zone_file::from_ron(crate::demo::text("zones/village.zone.ron"))
+            .expect("마을 존");
         let mut s = PlaySession::start(
             &scene,
             Camera2d::default(),
@@ -5284,7 +5282,11 @@ mod tests {
         )
         .unwrap();
         // 마을의 시점은 레벨 파일대로 (levels/village.level.ron — 2026-12-08 부터 아이소).
-        s.set_view(crate::level::Levels::load().0.view_of("village"));
+        s.set_view(
+            crate::level::Levels::load_in(&crate::demo::root())
+                .0
+                .view_of("village"),
+        );
         s
     }
 
@@ -5329,9 +5331,9 @@ mod tests {
         let save = s.save_data(String::new());
         let hour = save.time_of_day.unwrap();
         assert!((hour - 23.0).abs() < 0.01, "{hour}");
-        let mut inside = in_level(HOUSE, "house", &[]);
+        let mut inside = in_level(house_zone(), "house", &[]);
         assert_eq!(inside.hour(), 8.0, "새 게임이라 시작 시각");
-        let scene = crate::zone_file::from_ron(HOUSE).unwrap();
+        let scene = crate::zone_file::from_ron(house_zone()).unwrap();
         let mut inside2 = PlaySession::start(
             &scene,
             Camera2d::default(),
@@ -5356,10 +5358,8 @@ mod tests {
     /// (마을은 횡스크롤이 되면서 맵이 존 경계와 같아져 샘플 존으로 본다.)
     #[test]
     fn the_play_map_covers_the_whole_zone_but_the_scene_does_not_change() {
-        let scene = crate::zone_file::from_ron(include_str!(
-            "../../../projects/demo/zones/sample.zone.ron"
-        ))
-        .expect("샘플 존");
+        let scene = crate::zone_file::from_ron(crate::demo::text("zones/sample.zone.ron"))
+            .expect("샘플 존");
         let before = (
             scene.tiles.width(),
             scene.tiles.origin(),
@@ -5426,7 +5426,11 @@ mod tests {
             },
         )
         .unwrap();
-        s.set_view(crate::level::Levels::load().0.view_of(here));
+        s.set_view(
+            crate::level::Levels::load_in(&crate::demo::root())
+                .0
+                .view_of(here),
+        );
         s
     }
 
@@ -5442,20 +5446,24 @@ mod tests {
         None
     }
 
-    const VILLAGE: &str = include_str!("../../../projects/demo/zones/village.zone.ron");
-    const HOUSE: &str = include_str!("../../../projects/demo/zones/house.zone.ron");
+    fn village_zone() -> &'static str {
+        crate::demo::text("zones/village.zone.ron")
+    }
+    fn house_zone() -> &'static str {
+        crate::demo::text("zones/house.zone.ron")
+    }
     /// 마을의 집 문 — `zones/village.zone.ron` (마을 왼쪽 끝).
     const HOUSE_DOOR: Vec2 = Vec2::new(-38.0, 0.6);
 
     #[test]
     fn the_house_door_leads_inside_and_the_inside_door_leads_back() {
-        let mut s = in_level(VILLAGE, "village", &[]);
+        let mut s = in_level(village_zone(), "village", &[]);
         assert_eq!(
             walk_until_travel(&mut s, HOUSE_DOOR),
             Some((String::from("house"), Vec2::new(-4.0, 0.0)))
         );
         // 집 안에서 문을 밟으면 마을의 집 앞으로.
-        let mut s = in_level(HOUSE, "house", &[]);
+        let mut s = in_level(house_zone(), "house", &[]);
         assert_eq!(
             walk_until_travel(&mut s, Vec2::new(-6.0, 0.6)),
             Some((String::from("village"), Vec2::new(-35.5, 0.0)))
@@ -5468,7 +5476,7 @@ mod tests {
             cmp: nexus_sim::Cmp::Ge,
             value: 5,
         };
-        let mut s = in_level(VILLAGE, "village", &[("house", lv5)]);
+        let mut s = in_level(village_zone(), "village", &[("house", lv5)]);
         s.click(HOUSE_DOOR, 0.01);
         let blocked = (0..400).any(|_| {
             s.tick(DT, None);
@@ -5481,7 +5489,7 @@ mod tests {
     #[test]
     fn a_portal_to_the_level_you_are_in_moves_you_inside_it() {
         // 지금 레벨을 가리키는 포털은 레벨을 다시 열지 않고 그 자리로 옮긴다.
-        let mut s = in_level(VILLAGE, "house", &[]);
+        let mut s = in_level(village_zone(), "house", &[]);
         s.set_view(ViewMode::Iso); // 마을 존이므로 마을 시점 (지금 레벨 이름만 집이라고 속인다)
         assert_eq!(walk_until_travel(&mut s, HOUSE_DOOR), None);
         let pos = s.world().unit(s.player()).unwrap().pos();
@@ -5491,7 +5499,7 @@ mod tests {
     /// R6-2 끝나는 조건: 던전 입장 → 나가는 문이 닫혀 있음 → 보스 처치 → 클리어·보상 → 나가는 문 열림.
     #[test]
     fn the_dungeon_exit_opens_when_the_boss_falls() {
-        let (levels, warnings) = crate::level::Levels::load();
+        let (levels, warnings) = crate::level::Levels::load_in(&crate::demo::root());
         assert!(warnings.is_empty(), "{warnings:?}");
         let clear = levels.clear_of("dungeon").expect("던전 레벨의 클리어");
         let data = GameData::embedded();
@@ -5504,10 +5512,8 @@ mod tests {
             "{:?}",
             data.check_clear(file)
         );
-        let scene = crate::zone_file::from_ron(include_str!(
-            "../../../projects/demo/zones/dungeon.zone.ron"
-        ))
-        .expect("던전 존");
+        let scene = crate::zone_file::from_ron(crate::demo::text("zones/dungeon.zone.ron"))
+            .expect("던전 존");
         let mut s = PlaySession::start(
             &scene,
             Camera2d::default(),
@@ -5635,10 +5641,8 @@ mod tests {
         assert_eq!(stored, [(0, String::from("빨간 포션"), 2)]);
         let save = s.save_data(String::new());
         assert_eq!(save.storage, [(0, ItemId(501), 2)]);
-        let scene = crate::zone_file::from_ron(include_str!(
-            "../../../projects/demo/zones/village.zone.ron"
-        ))
-        .unwrap();
+        let scene =
+            crate::zone_file::from_ron(crate::demo::text("zones/village.zone.ron")).unwrap();
         let back = PlaySession::start(
             &scene,
             Camera2d::default(),
@@ -5786,10 +5790,8 @@ mod tests {
         slay_slime(&mut s);
         let save = s.save_data(String::new());
         assert_eq!(save.quests, [(QuestId(1), Some((0, vec![1])), 0)]);
-        let scene = crate::zone_file::from_ron(include_str!(
-            "../../../projects/demo/zones/village.zone.ron"
-        ))
-        .unwrap();
+        let scene =
+            crate::zone_file::from_ron(crate::demo::text("zones/village.zone.ron")).unwrap();
         let back = PlaySession::start(
             &scene,
             Camera2d::default(),
@@ -5846,11 +5848,12 @@ mod tests {
     const VILLAGE_ZONE: &str = "zones/village.zone.ron";
 
     fn village_with(save: Option<SaveData>) -> PlaySession {
-        let mut s = village_from(
-            include_str!("../../../projects/demo/zones/village.zone.ron"),
-            save,
+        let mut s = village_from(crate::demo::text("zones/village.zone.ron"), save);
+        s.set_view(
+            crate::level::Levels::load_in(&crate::demo::root())
+                .0
+                .view_of("village"),
         );
-        s.set_view(crate::level::Levels::load().0.view_of("village"));
         s
     }
 

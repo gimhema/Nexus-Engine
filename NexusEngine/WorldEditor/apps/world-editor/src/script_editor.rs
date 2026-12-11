@@ -718,11 +718,8 @@ mod tests {
 
     #[test]
     fn the_bundled_goblin_script_compiles() {
-        let src = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../projects/demo/data/scripts/goblin.rhai"),
-        )
-        .unwrap();
+        let src =
+            std::fs::read_to_string(crate::demo::root().join("data/scripts/goblin.rhai")).unwrap();
         let c = nexus_script::check(&src).unwrap();
         assert_eq!(c.hooks, ["on_spawn", "on_tick", "on_damaged", "on_death"]);
     }

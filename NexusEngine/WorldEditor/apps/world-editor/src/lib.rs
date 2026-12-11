@@ -24,6 +24,8 @@ mod backdrop;
 mod class_file;
 mod content;
 mod day_night;
+#[cfg(test)]
+mod demo;
 mod economy;
 mod edit;
 mod game_data;
@@ -348,7 +350,7 @@ impl Default for Editor {
             ui: None,
             target: None,
             texture_carry: TextureCarry::default(),
-            scene: Scene::server_default(),
+            scene: Scene::empty(),
             map_art: map_piece::MapArtSlot::default(),
             editing: Editing::default(),
             camera: Camera2d::default(),
@@ -3074,6 +3076,16 @@ impl Editor {
         let (levels, level_warnings) = Levels::load();
         self.levels = levels;
         warnings.extend(level_warnings);
+        // 존을 따로 열지 않았으면 시작 레벨의 존을 연다 — 언리얼이 기본 에디터 맵을 여는 것처럼.
+        // 시작 레벨이 존 없는 메뉴 레벨이면 빈 씬 그대로.
+        if self.zone_path.is_none()
+            && let Some(zone) = self
+                .levels
+                .level(self.levels.startup())
+                .and_then(|l| l.zone.clone())
+        {
+            self.open_zone(PathBuf::from(zone));
+        }
         for warning in warnings {
             self.notify(warning, true);
         }

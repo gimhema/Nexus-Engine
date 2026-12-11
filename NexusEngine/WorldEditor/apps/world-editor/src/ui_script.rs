@@ -8,12 +8,14 @@ use std::collections::HashMap;
 
 use nexus_script::{UiCommand, UiScript, UiView};
 
-use crate::game_data::read_script;
+use crate::game_data::read_script_in;
 
 /// 경로 → (읽은 본문, 컴파일한 스크립트).
 #[derive(Debug, Default)]
 pub(crate) struct UiScripts {
     cache: HashMap<String, (String, UiScript)>,
+    /// 스크립트를 찾는 프로젝트 루트 — 실행 중에는 비어 있다(작업 디렉터리 = 프로젝트 루트).
+    root: std::path::PathBuf,
 }
 
 impl UiScripts {
@@ -24,7 +26,8 @@ impl UiScripts {
         call: &str,
         view: UiView,
     ) -> Result<Vec<UiCommand>, String> {
-        let source = read_script(path)?.ok_or_else(|| format!("스크립트 data/{path} 가 없음"))?;
+        let source = read_script_in(&self.root, path)?
+            .ok_or_else(|| format!("스크립트 data/{path} 가 없음"))?;
         let fresh = self.cache.get(path).is_none_or(|(old, _)| *old != source);
         if fresh {
             let script = UiScript::compile(path, &source)
@@ -58,7 +61,10 @@ mod tests {
     #[test]
     fn the_shipped_pause_button_drinks_a_potion_and_resumes() {
         // 시험은 작업 디렉터리에 data/ 가 없어 내장본을 읽는다 — 디스크가 없을 때의 규칙 그대로.
-        let mut ui = UiScripts::default();
+        let mut ui = UiScripts {
+            root: crate::demo::root(),
+            ..UiScripts::default()
+        };
         let path = "scripts/ui/pause.rhai";
         assert_eq!(
             ui.run(path, "drink", view(50, 3)).unwrap(),
@@ -87,12 +93,13 @@ mod tests {
     #[test]
     fn the_pause_screen_says_when_there_is_no_potion_as_it_opens() {
         // ui/pause.ui.ron 의 on_open → scripts/ui/pause.rhai 의 opened().
-        let screen = crate::screen::Screens::read_screen(include_str!(
-            "../../../projects/demo/ui/pause.ui.ron"
-        ))
-        .unwrap();
+        let screen =
+            crate::screen::Screens::read_screen(crate::demo::text("ui/pause.ui.ron")).unwrap();
         let hook = screen.on_open.expect("일시정지 화면에 on_open");
-        let mut ui = UiScripts::default();
+        let mut ui = UiScripts {
+            root: crate::demo::root(),
+            ..UiScripts::default()
+        };
         assert!(
             ui.run(&hook.path, &hook.call, view(50, 3))
                 .unwrap()

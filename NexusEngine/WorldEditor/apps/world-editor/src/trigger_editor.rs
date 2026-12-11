@@ -303,13 +303,13 @@ mod tests {
     use super::*;
     use crate::game_data::GameData;
 
-    const EMBEDDED_RULES_TEXT: &str = include_str!("../../../projects/demo/data/rules.ron");
-    const EMBEDDED_DISPLAY_TEXT: &str = include_str!("../../../projects/demo/data/display.ron");
-
     /// 싣는 트리거는 전부 폼을 거쳐 다시 써도 게임이 같은 내용으로 읽는다.
     #[test]
     fn every_trigger_round_trips_through_the_form() {
-        let (r, d) = (EMBEDDED_RULES_TEXT, EMBEDDED_DISPLAY_TEXT);
+        let (r, d) = (
+            crate::demo::text("data/rules.ron"),
+            crate::demo::text("data/display.ron"),
+        );
         let forms = trigger_forms(r, d).unwrap();
         assert!(!forms.is_empty());
         let before = GameData::parse(r, d).unwrap();
@@ -323,7 +323,10 @@ mod tests {
 
     #[test]
     fn a_name_lands_in_display_and_bad_entries_are_refused() {
-        let (r, d) = (EMBEDDED_RULES_TEXT, EMBEDDED_DISPLAY_TEXT);
+        let (r, d) = (
+            crate::demo::text("data/rules.ron"),
+            crate::demo::text("data/display.ron"),
+        );
         let mut form = TriggerForm::new();
         form.name = String::from("첫 레벨업");
         form.on = String::from("LevelReached(2)");

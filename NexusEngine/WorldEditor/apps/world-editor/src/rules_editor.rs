@@ -461,7 +461,7 @@ mod tests {
     use crate::game_data::{DISPLAY_PATH, RULES_PATH};
 
     fn repo_texts() -> (String, String) {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
+        let root = crate::demo::root();
         (
             std::fs::read_to_string(root.join(RULES_PATH)).unwrap(),
             std::fs::read_to_string(root.join(DISPLAY_PATH)).unwrap(),
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn accessory_slot_counts_are_edited_in_both_files() {
-        let (rules, display) = data_texts().unwrap();
+        let (rules, display) = crate::game_data::data_texts_in(&crate::demo::root()).unwrap();
         let mut rows = crate::game_data::accessory_rows(&rules, &display).unwrap();
         assert_eq!(
             rows.iter().map(|r| (r.kind, r.count)).collect::<Vec<_>>(),

@@ -29,42 +29,16 @@ use crate::trigger_file::{self, ConditionFile, EffectFile, Known};
 
 /// 프로젝트 설정 (작업 디렉터리 기준).
 pub(crate) const PROJECT_PATH: &str = "data/project.ron";
-const EMBEDDED_PROJECT: &str = include_str!("../../../projects/demo/data/project.ron");
+/// 엔진 기본 프로젝트 설정 — 새 프로젝트 템플릿과 같은 파일. 프로젝트에는 늘 이 파일이 있으므로(표지)
+/// 실제로는 거의 쓰이지 않는다.
+const EMBEDDED_PROJECT: &str = include_str!("../template/data/project.ron");
 
 /// 레벨 파일이 있는 폴더. 파일 이름이 곧 레벨 번호다 (`levels/village.level.ron` → `"village"`).
 pub(crate) const LEVEL_DIR: &str = "levels";
 const LEVEL_EXT: &str = ".level.ron";
 
-const EMBEDDED_LEVELS: &[(&str, &str)] = &[
-    (
-        "main",
-        include_str!("../../../projects/demo/levels/main.level.ron"),
-    ),
-    (
-        "village",
-        include_str!("../../../projects/demo/levels/village.level.ron"),
-    ),
-    (
-        "sample",
-        include_str!("../../../projects/demo/levels/sample.level.ron"),
-    ),
-    (
-        "house",
-        include_str!("../../../projects/demo/levels/house.level.ron"),
-    ),
-    (
-        "dungeon",
-        include_str!("../../../projects/demo/levels/dungeon.level.ron"),
-    ),
-    (
-        "iso_village",
-        include_str!("../../../projects/demo/levels/iso_village.level.ron"),
-    ),
-    (
-        "iso_snowtown",
-        include_str!("../../../projects/demo/levels/iso_snowtown.level.ron"),
-    ),
-];
+/// 내장 레벨 — **엔진은 레벨을 품지 않는다**(레벨은 프로젝트 내용). 자리만 남긴다.
+const EMBEDDED_LEVELS: &[(&str, &str)] = &[];
 
 const FORMAT_VERSION: u32 = 1;
 
@@ -556,8 +530,14 @@ impl Default for Levels {
 impl Levels {
     /// 설정과 레벨을 읽는다. 못 읽은 것은 경고로 돌려준다 (레벨이 없다고 에디터를 막지 않는다).
     pub(crate) fn load() -> (Self, Vec<String>) {
+        Self::load_in(Path::new(""))
+    }
+
+    /// `root` 프로젝트에서 읽는다 — 실행 중에는 작업 디렉터리가 프로젝트 루트라 `load` 를 쓰고,
+    /// 시험은 프로젝트 폴더를 직접 넘긴다.
+    pub(crate) fn load_in(root: &Path) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
-        let text = match std::fs::read_to_string(PROJECT_PATH) {
+        let text = match std::fs::read_to_string(root.join(PROJECT_PATH)) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => EMBEDDED_PROJECT.to_owned(),
             Err(e) => {
@@ -578,7 +558,7 @@ impl Levels {
                 }
             }
         };
-        let levels = load_levels(&mut warnings);
+        let levels = load_levels(root, &mut warnings);
         if !levels.contains_key(&project.startup_level) {
             warnings.push(format!(
                 "{PROJECT_PATH}: 시작 레벨 '{}' 이 없습니다",
@@ -786,7 +766,7 @@ pub(crate) fn read_level(text: &str) -> Result<LevelFile, String> {
 }
 
 /// `levels/` 를 읽는다. 디스크가 우선이고, 없는 것은 내장본으로 채운다.
-fn load_levels(warnings: &mut Vec<String>) -> BTreeMap<String, LevelFile> {
+fn load_levels(root: &Path, warnings: &mut Vec<String>) -> BTreeMap<String, LevelFile> {
     let mut out = BTreeMap::new();
     for (id, text) in EMBEDDED_LEVELS {
         match read_level(text) {
@@ -796,7 +776,7 @@ fn load_levels(warnings: &mut Vec<String>) -> BTreeMap<String, LevelFile> {
             Err(e) => warnings.push(format!("내장 레벨 '{id}': {e}")),
         }
     }
-    let Ok(dir) = std::fs::read_dir(LEVEL_DIR) else {
+    let Ok(dir) = std::fs::read_dir(root.join(LEVEL_DIR)) else {
         return out; // 폴더가 없으면 내장본만
     };
     let mut paths: Vec<PathBuf> = dir
@@ -936,9 +916,9 @@ mod tests {
 
     #[test]
     fn the_shipped_levels_and_project_are_valid() {
-        let project = read_project(EMBEDDED_PROJECT).expect("프로젝트 설정");
+        let project = read_project(crate::demo::text(PROJECT_PATH)).expect("프로젝트 설정");
         let mut ids = Vec::new();
-        for (id, text) in EMBEDDED_LEVELS {
+        for (id, text) in &crate::demo::files(LEVEL_DIR, LEVEL_EXT) {
             read_level(text).unwrap_or_else(|e| panic!("내장 레벨 '{id}': {e}"));
             ids.push((*id).to_owned());
         }
@@ -952,8 +932,8 @@ mod tests {
     /// 레벨이 가리키는 존 파일과 화면이 실제로 있는지 — 저장소에 들어가는 조합을 지킨다.
     #[test]
     fn levels_point_at_files_that_exist() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
-        for (id, text) in EMBEDDED_LEVELS {
+        let root = crate::demo::root();
+        for (id, text) in &crate::demo::files(LEVEL_DIR, LEVEL_EXT) {
             let level = read_level(text).unwrap();
             if let Some(zone) = &level.zone {
                 assert!(
@@ -977,7 +957,7 @@ mod tests {
     /// 바이트가 달라지면 diff 가 지저분해진다 (화면 파일·존 샘플과 같은 규칙).
     #[test]
     fn shipped_levels_are_already_in_editor_format() {
-        for (id, text) in EMBEDDED_LEVELS {
+        for (id, text) in &crate::demo::files(LEVEL_DIR, LEVEL_EXT) {
             let level = read_level(text).unwrap();
             assert_eq!(
                 to_ron(&level),
@@ -992,8 +972,8 @@ mod tests {
     #[test]
     #[ignore = "저장소의 레벨 파일을 덮어쓴다 — 필요할 때만 직접 실행"]
     fn regenerate_shipped_levels() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
-        for (id, text) in EMBEDDED_LEVELS {
+        let root = crate::demo::root();
+        for (id, text) in &crate::demo::files(LEVEL_DIR, LEVEL_EXT) {
             let level = read_level(text).unwrap();
             std::fs::write(root.join(level_path(id)), to_ron(&level)).unwrap();
         }
@@ -1002,7 +982,8 @@ mod tests {
     /// 시점은 적은 레벨만 바뀌고, 쿼터뷰(기본)는 파일에 적지 않는다 — 예전 레벨 파일이 그대로 읽힌다.
     #[test]
     fn the_view_is_written_only_when_it_is_not_the_quarter_view() {
-        let (_, text) = EMBEDDED_LEVELS[0];
+        // 메인 화면 레벨 — 시점을 적지 않은 레벨.
+        let text = crate::demo::text("levels/main.level.ron");
         let mut level = read_level(text).unwrap();
         assert_eq!(level.view, ViewMode::Quarter);
         assert!(!to_ron(&level).contains("view:"));
@@ -1097,7 +1078,7 @@ mod tests {
 
     #[test]
     fn a_zone_path_finds_its_level_on_both_systems() {
-        let (levels, _) = Levels::load();
+        let (levels, _) = Levels::load_in(&crate::demo::root());
         // 윈도우 구분자·대문자여도 같은 레벨을 찾는다.
         assert_eq!(
             levels.find_by_zone(Some(Path::new("zones\\Village.zone.ron"))),

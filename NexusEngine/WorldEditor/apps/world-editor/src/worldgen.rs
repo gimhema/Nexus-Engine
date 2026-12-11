@@ -74,8 +74,7 @@ use crate::map_piece::{MapPiece, PieceMarker};
 use crate::scene::{ItemKind, Scene, ZoneBounds};
 use crate::terrain::ArtLayer;
 
-/// 내장 규칙 — 디스크에 `data/worldgen.ron` 이 없어도 돈다.
-const EMBEDDED: &str = include_str!("../../../projects/demo/data/worldgen.ron");
+/// 월드 생성 규칙 — 프로젝트 내용이라 엔진에 내장하지 않는다. 생성 월드를 쓰는 레벨이 있을 때만 읽는다.
 const DISK_PATH: &str = "data/worldgen.ron";
 
 /// 맵 한 변 상한 — 존 파일과 같다.
@@ -234,7 +233,11 @@ pub(crate) struct GenRules {
 pub(crate) fn load() -> Result<GenRules, String> {
     let text = match std::fs::read_to_string(DISK_PATH) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => EMBEDDED.to_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "{DISK_PATH} 이(가) 없습니다 — 생성 월드를 쓰는 레벨은 이 파일(조각·바이옴 규칙)이 필요합니다"
+            ));
+        }
         Err(e) => return Err(format!("{DISK_PATH}: {e}")),
     };
     parse(&text, |path| crate::map_piece::load(Path::new(path)))
@@ -1779,7 +1782,7 @@ mod tests {
     /// 내장 규칙은 읽힌다 (조각 파일은 WorldCanvas 빌드 결과라 여기서는 크기만 맞는 가짜로).
     #[test]
     fn the_embedded_rules_parse() {
-        let f: GenFile = ron::from_str(EMBEDDED).unwrap();
+        let f: GenFile = ron::from_str(crate::demo::text("data/worldgen.ron")).unwrap();
         assert_eq!(f.version, 1);
         assert!(!f.pieces.is_empty());
     }

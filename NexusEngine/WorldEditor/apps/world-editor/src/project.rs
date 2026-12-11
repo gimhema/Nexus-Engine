@@ -45,6 +45,10 @@ const TEMPLATE: &[(&str, &str)] = &[
         include_str!("../template/data/display.ron"),
     ),
     (
+        "data/terrain.ron",
+        include_str!("../template/data/terrain.ron"),
+    ),
+    (
         "levels/main.level.ron",
         include_str!("../template/levels/main.level.ron"),
     ),

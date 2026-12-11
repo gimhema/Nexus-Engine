@@ -587,7 +587,7 @@ mod tests {
     /// 스탯 이름 바꾸기 (T5) — 수식·스킬·장비가 따라오고, 맞바꿔도 섞이지 않고, 게임 검사를 통과한다.
     #[test]
     fn renaming_stats_follows_formulas_skills_and_gear() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
+        let root = crate::demo::root();
         let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
         let (rules, display) = (read("data/rules.ron"), read("data/display.ron"));
         let mut form = crate::game_data::stat_form(&rules, &display).unwrap();
@@ -688,7 +688,7 @@ mod tests {
     fn shipped_form() -> StatForm {
         let (rules, display) = (
             crate::game_data::GameData::embedded_rules(),
-            include_str!("../../../projects/demo/data/display.ron"),
+            crate::demo::text("data/display.ron"),
         );
         crate::game_data::stat_form(rules, display).unwrap()
     }
@@ -696,7 +696,7 @@ mod tests {
     #[test]
     fn the_shipped_blocks_round_trip_through_the_form() {
         let rules = crate::game_data::GameData::embedded_rules();
-        let display = include_str!("../../../projects/demo/data/display.ron");
+        let display = crate::demo::text("data/display.ron");
         let form = shipped_form();
         assert_eq!(
             form.stats[0],
@@ -763,7 +763,7 @@ mod tests {
         // vit 를 빼면 수식이 깨진다 — 저장 검사가 막는다.
         let err = crate::game_data::patch_stat_form(
             crate::game_data::GameData::embedded_rules(),
-            include_str!("../../../projects/demo/data/display.ron"),
+            crate::demo::text("data/display.ron"),
             &form,
         )
         .unwrap_err();

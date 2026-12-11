@@ -57,25 +57,17 @@ const MAX_SKILL_RADIUS: f32 = 50.0;
 /// 단축키 칸 수 — 숫자키 1~9.
 pub(crate) const MAX_HOTBAR: usize = 9;
 
-const EMBEDDED_RULES: &str = include_str!("../../../projects/demo/data/rules.ron");
-const EMBEDDED_DISPLAY: &str = include_str!("../../../projects/demo/data/display.ron");
+/// 엔진 기본 규칙·표시 — 새 프로젝트 템플릿과 같은 파일이다. 프로젝트에 파일이 없을 때만 쓴다.
+/// **엔진은 게임 내용을 품지 않는다**(`project` 모듈 doc) — 데모 데이터는 데모 프로젝트에만 있다.
+const EMBEDDED_RULES: &str = include_str!("../template/data/rules.ron");
+const EMBEDDED_DISPLAY: &str = include_str!("../template/data/display.ron");
 
 /// 스크립트 경로의 기준 폴더.
 pub(crate) const DATA_DIR: &str = "data";
 
-/// 내장 스크립트 — 작업 디렉터리 밖에서 실행해도 기본 데이터가 돌게. 경로는 `data/` 기준.
-/// 디스크에 같은 경로의 파일이 있으면 그것이 우선한다 (다른 데이터 파일과 같은 규칙).
-const EMBEDDED_SCRIPTS: &[(&str, &str)] = &[
-    (
-        "scripts/goblin.rhai",
-        include_str!("../../../projects/demo/data/scripts/goblin.rhai"),
-    ),
-    // 일시정지 화면 버튼 스크립트 (P17).
-    (
-        "scripts/ui/pause.rhai",
-        include_str!("../../../projects/demo/data/scripts/ui/pause.rhai"),
-    ),
-];
+/// 내장 스크립트 — 경로는 `data/` 기준. **엔진은 스크립트를 품지 않는다** — 스크립트는 프로젝트 내용이다.
+/// 자리는 남겨 둔다(엔진 기본 스크립트가 생기면 여기에, 디스크의 같은 경로가 우선한다).
+const EMBEDDED_SCRIPTS: &[(&str, &str)] = &[];
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 파일 형식
@@ -1220,17 +1212,13 @@ impl GameData {
 
     /// `data/` 에 파일이 있으면 그것을, 없으면 실행 파일에 든 것을 읽는다.
     pub(crate) fn load() -> Result<Self, String> {
-        let rules = read_or_embedded(Path::new(RULES_PATH), EMBEDDED_RULES)?;
-        let display = read_or_embedded(Path::new(DISPLAY_PATH), EMBEDDED_DISPLAY)?;
-        Self::parse(&rules, &display)?.with_scripts(|path| {
-            match std::fs::read_to_string(Path::new(DATA_DIR).join(path)) {
-                Ok(text) => Ok(Some(text)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    Ok(embedded_script(path).map(str::to_owned))
-                }
-                Err(e) => Err(format!("{DATA_DIR}/{path}: {e}")),
-            }
-        })
+        Self::load_in(Path::new(""))
+    }
+
+    /// `root` 프로젝트에서 읽는다 — 시험은 프로젝트 폴더를 직접 넘긴다 (`Levels::load_in` 과 같다).
+    pub(crate) fn load_in(root: &Path) -> Result<Self, String> {
+        let (rules, display) = data_texts_in(root)?;
+        Self::parse(&rules, &display)?.with_scripts(|path| read_script_in(root, path))
     }
 
     /// 시험용 — 규칙 텍스트를 고치고 스크립트 본문을 직접 넘긴다 (`(data/ 기준 경로, 본문)`).
@@ -1240,27 +1228,30 @@ impl GameData {
         rules: &str,
         scripts: &[(&str, &str)],
     ) -> Result<Self, String> {
-        Self::parse(rules, EMBEDDED_DISPLAY)?.with_scripts(|path| {
+        Self::parse(rules, crate::demo::text("data/display.ron"))?.with_scripts(|path| {
             Ok(scripts
                 .iter()
                 .find(|(p, _)| *p == path)
                 .map(|(_, s)| (*s).to_owned())
-                .or_else(|| embedded_script(path).map(str::to_owned)))
+                .or_else(|| crate::demo::script(path).map(str::to_owned)))
         })
     }
 
-    /// 시험용 — 내장 규칙 텍스트.
+    /// 시험용 — 데모 프로젝트의 규칙 텍스트 (`crate::demo`).
     #[cfg(test)]
     pub(crate) fn embedded_rules() -> &'static str {
-        EMBEDDED_RULES
+        crate::demo::text("data/rules.ron")
     }
 
-    /// 실행 파일에 든 데이터 — 테스트와 비교 기준.
+    /// 시험용 — 데모 프로젝트의 게임 데이터 (`crate::demo`). 시험들의 비교 기준.
     #[cfg(test)]
     pub(crate) fn embedded() -> Self {
-        Self::parse(EMBEDDED_RULES, EMBEDDED_DISPLAY)
-            .and_then(|d| d.with_scripts(|path| Ok(embedded_script(path).map(str::to_owned))))
-            .expect("내장 게임 데이터가 잘못됐다")
+        Self::parse(
+            crate::demo::text("data/rules.ron"),
+            crate::demo::text("data/display.ron"),
+        )
+        .and_then(|d| d.with_scripts(|path| Ok(crate::demo::script(path).map(str::to_owned))))
+        .expect("내장 게임 데이터가 잘못됐다")
     }
 
     /// 두 파일을 읽고 **서로 가리키는 번호가 다 있는지**까지 확인한다.
@@ -2695,7 +2686,12 @@ fn embedded_script(path: &str) -> Option<&'static str> {
 /// 스크립트 본문 하나 — `data/` 기준 경로. 디스크가 우선, 없으면 내장본, 그것도 없으면 `None`.
 /// 데이터 파일과 같은 규칙이다: 있는데 못 읽으면 오류 (조용히 내장본으로 넘어가지 않는다).
 pub(crate) fn read_script(path: &str) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(Path::new(DATA_DIR).join(path)) {
+    read_script_in(Path::new(""), path)
+}
+
+/// [`read_script`] 를 `root` 프로젝트에서.
+pub(crate) fn read_script_in(root: &Path, path: &str) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(root.join(DATA_DIR).join(path)) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Ok(embedded_script(path).map(str::to_owned))
@@ -4439,9 +4435,14 @@ pub(crate) fn remove_trigger(
 
 /// 규칙·표시 파일의 지금 텍스트 — 디스크가 있으면 그것, 없으면 내장본 (읽기 규칙과 같다).
 pub(crate) fn data_texts() -> Result<(String, String), String> {
+    data_texts_in(Path::new(""))
+}
+
+/// [`data_texts`] 를 `root` 프로젝트에서.
+pub(crate) fn data_texts_in(root: &Path) -> Result<(String, String), String> {
     Ok((
-        read_or_embedded(Path::new(RULES_PATH), EMBEDDED_RULES)?,
-        read_or_embedded(Path::new(DISPLAY_PATH), EMBEDDED_DISPLAY)?,
+        read_or_embedded(&root.join(RULES_PATH), EMBEDDED_RULES)?,
+        read_or_embedded(&root.join(DISPLAY_PATH), EMBEDDED_DISPLAY)?,
     ))
 }
 
@@ -4482,12 +4483,12 @@ mod tests {
     #[test]
     fn only_equipment_with_parts_changes_the_look() {
         // 모자(2101)는 외형이 있는 장비, 숏소드(1101)는 파츠를 적지 않아 외형이 그대로다.
-        let display = EMBEDDED_DISPLAY.replacen(
+        let display = crate::demo::text("data/display.ron").replacen(
             "2101: (name: \"모자\", color: (0.95, 0.85, 0.40)),",
             "2101: (name: \"모자\", color: (0.95, 0.85, 0.40), parts: [(sheet: \"hat.sheet.ron\", tint: (1.0, 0.5, 0.5))]),",
             1,
         );
-        let data = GameData::parse(EMBEDDED_RULES, &display).unwrap();
+        let data = GameData::parse(crate::demo::text("data/rules.ron"), &display).unwrap();
         let items = data.sprite_sources().item_parts;
         // grim 장비(1201~2503)도 외형 파츠를 가진다 — 모자와 숏소드만 본다
         assert!(
@@ -4517,9 +4518,12 @@ mod tests {
              effects: [Damage(to: Enemies, power: "1200 + int * 10"), Buff(to: Enemies, id: 1), Heal(to: Caster, amount: 15)],
              tags: ["fire", "aoe"]),
         "#;
-        let rules =
-            EMBEDDED_RULES.replacen("    skills: {\n", &format!("    skills: {{\n{entry}"), 1);
-        let data = GameData::parse(&rules, EMBEDDED_DISPLAY).unwrap();
+        let rules = crate::demo::text("data/rules.ron").replacen(
+            "    skills: {\n",
+            &format!("    skills: {{\n{entry}"),
+            1,
+        );
+        let data = GameData::parse(&rules, crate::demo::text("data/display.ron")).unwrap();
         let def = data
             .skills
             .iter()
@@ -4540,7 +4544,7 @@ mod tests {
         );
 
         // 표 편집기 — 폼으로 읽고 다시 써도 새 칸이 남는다.
-        let forms = table_forms(&rules, EMBEDDED_DISPLAY).unwrap();
+        let forms = table_forms(&rules, crate::demo::text("data/display.ron")).unwrap();
         let line = forms.skills[&30].rules_entry(30);
         for want in [
             "aim: Caster",
@@ -4551,12 +4555,12 @@ mod tests {
         ] {
             assert!(line.contains(want), "{want} 없음 — {line}");
         }
-        let again = EMBEDDED_RULES.replacen(
+        let again = crate::demo::text("data/rules.ron").replacen(
             "    skills: {\n",
             &format!("    skills: {{\n        {line}\n"),
             1,
         );
-        let back = GameData::parse(&again, EMBEDDED_DISPLAY).unwrap();
+        let back = GameData::parse(&again, crate::demo::text("data/display.ron")).unwrap();
         let def2 = back
             .skills
             .iter()
@@ -4588,12 +4592,12 @@ mod tests {
             ),
             ("30: (range: 2.0, cooldown_ms: 1, tags: [\"a b\"]),", "표지"),
         ] {
-            let rules = EMBEDDED_RULES.replacen(
+            let rules = crate::demo::text("data/rules.ron").replacen(
                 "    skills: {\n",
                 &format!("    skills: {{\n        {bad}\n"),
                 1,
             );
-            let err = GameData::parse(&rules, EMBEDDED_DISPLAY).unwrap_err();
+            let err = GameData::parse(&rules, crate::demo::text("data/display.ron")).unwrap_err();
             assert!(err.contains(why), "{bad} → {err}");
         }
     }
@@ -4610,12 +4614,12 @@ mod tests {
         assert_eq!(data.slot_label(EquipSlot::Weapon.into(), 1), "무기");
 
         // 칸이 없는 종류를 끼는 아이템은 읽을 때 거절한다.
-        let rules = EMBEDDED_RULES.replacen(
+        let rules = crate::demo::text("data/rules.ron").replacen(
             "2101: Equipment(slot: Head,",
             "2101: Equipment(slot: Accessory(9),",
             1,
         );
-        let err = GameData::parse(&rules, EMBEDDED_DISPLAY).unwrap_err();
+        let err = GameData::parse(&rules, crate::demo::text("data/display.ron")).unwrap_err();
         assert!(err.contains("장신구 종류 9 의 칸이 없음"), "{err}");
     }
 
@@ -4648,34 +4652,36 @@ mod tests {
 
     #[test]
     fn item_parts_are_only_for_equipment_and_carry_no_slot() {
-        let potion = EMBEDDED_DISPLAY.replacen(
+        let potion = crate::demo::text("data/display.ron").replacen(
             "501: (name: \"빨간 포션\", color: (0.95, 0.30, 0.30)),",
             "501: (name: \"빨간 포션\", color: (0.95, 0.30, 0.30), parts: [(sheet: \"a.sheet.ron\")]),",
             1,
         );
-        let err = GameData::parse(EMBEDDED_RULES, &potion).unwrap_err();
+        let err = GameData::parse(crate::demo::text("data/rules.ron"), &potion).unwrap_err();
         assert!(err.contains("parts 는 장비에만"), "{err}");
 
-        let slotted = EMBEDDED_DISPLAY.replacen(
+        let slotted = crate::demo::text("data/display.ron").replacen(
             "2101: (name: \"모자\", color: (0.95, 0.85, 0.40)),",
             "2101: (name: \"모자\", color: (0.95, 0.85, 0.40), parts: [(sheet: \"a.sheet.ron\", slot: Some(Body))]),",
             1,
         );
-        let err = GameData::parse(EMBEDDED_RULES, &slotted).unwrap_err();
+        let err = GameData::parse(crate::demo::text("data/rules.ron"), &slotted).unwrap_err();
         assert!(err.contains("slot 을 적지 않음"), "{err}");
     }
 
     #[test]
     fn a_script_that_is_nowhere_stops_play_with_its_path() {
-        let rules = EMBEDDED_RULES.replace("scripts/goblin.rhai", "scripts/none.rhai");
-        let err = GameData::parse(&rules, EMBEDDED_DISPLAY)
+        let rules =
+            crate::demo::text("data/rules.ron").replace("scripts/goblin.rhai", "scripts/none.rhai");
+        let err = GameData::parse(&rules, crate::demo::text("data/display.ron"))
             .unwrap()
             .with_scripts(|_| Ok(None))
             .unwrap_err();
         assert!(err.contains("data/scripts/none.rhai 가 없음"), "{err}");
 
-        let rules = EMBEDDED_RULES.replace("scripts/goblin.rhai", "Scripts/Goblin.rhai");
-        let err = GameData::parse(&rules, EMBEDDED_DISPLAY).unwrap_err();
+        let rules = crate::demo::text("data/rules.ron")
+            .replace("scripts/goblin.rhai", "Scripts/Goblin.rhai");
+        let err = GameData::parse(&rules, crate::demo::text("data/display.ron")).unwrap_err();
         assert!(err.contains("액터 102: 스크립트 경로"), "{err}");
     }
 
@@ -4749,12 +4755,12 @@ mod tests {
     fn rules_file_has_no_display_fields_and_display_has_no_numbers() {
         // 두 파일이 서로의 일을 하지 않는지 — deny_unknown_fields 가 필드를 막고, 여기서는 반대쪽을 본다.
         assert!(
-            !EMBEDDED_RULES.contains("name:"),
+            !crate::demo::text("data/rules.ron").contains("name:"),
             "규칙 파일에 이름이 들어갔다"
         );
         for field in ["heal", "attack", "range", "chance"] {
             assert!(
-                !EMBEDDED_DISPLAY.contains(field),
+                !crate::demo::text("data/display.ron").contains(field),
                 "표시 파일에 수치({field})가 들어갔다"
             );
         }
@@ -4762,11 +4768,11 @@ mod tests {
 
     #[test]
     fn broken_references_are_reported_together() {
-        let rules = EMBEDDED_RULES
+        let rules = crate::demo::text("data/rules.ron")
             .replacen("basic_attack: Some(2)", "basic_attack: Some(77)", 1)
             .replacen("(item: 909, count: 1", "(item: 4040, count: 1", 1)
             .replacen("player_attack: 1", "player_attack: 99", 1);
-        let err = GameData::parse(&rules, EMBEDDED_DISPLAY).unwrap_err();
+        let err = GameData::parse(&rules, crate::demo::text("data/display.ron")).unwrap_err();
         for expected in [
             "없는 스킬 77",
             "없는 아이템 4040",
@@ -4779,16 +4785,17 @@ mod tests {
     #[test]
     fn a_basic_attack_that_costs_more_mp_than_the_actor_ever_has_is_refused() {
         // 슬라임 물기에 MP 를 매기면 MP 가 없는 슬라임은 영영 칠 수 없다.
-        let rules = EMBEDDED_RULES.replacen(
+        let rules = crate::demo::text("data/rules.ron").replacen(
             "2: (range: 1.5, cooldown_ms: 1200, damage_mult: 1.0),",
             "2: (range: 1.5, cooldown_ms: 1200, damage_mult: 1.0, mp_cost: 5),",
             1,
         );
         assert_ne!(
-            rules, EMBEDDED_RULES,
+            rules,
+            crate::demo::text("data/rules.ron"),
             "시험 전제: 스킬 2 줄을 찾았어야 한다"
         );
-        let err = GameData::parse(&rules, EMBEDDED_DISPLAY).unwrap_err();
+        let err = GameData::parse(&rules, crate::demo::text("data/display.ron")).unwrap_err();
         assert!(err.contains("액터 100") && err.contains("MP 5"), "{err}");
     }
 
@@ -4813,9 +4820,9 @@ mod tests {
                 "두 번" => "skills: [5, 5],",
                 _ => "skills: [1, 2, 3, 4, 5, 6, 1, 2, 3, 4],",
             };
-            let rules = EMBEDDED_RULES.replacen(bad, replacement, 1);
-            assert_ne!(rules, EMBEDDED_RULES, "시험 전제");
-            let err = GameData::parse(&rules, EMBEDDED_DISPLAY).unwrap_err();
+            let rules = crate::demo::text("data/rules.ron").replacen(bad, replacement, 1);
+            assert_ne!(rules, crate::demo::text("data/rules.ron"), "시험 전제");
+            let err = GameData::parse(&rules, crate::demo::text("data/display.ron")).unwrap_err();
             assert!(err.contains(expect), "'{expect}' 기대: {err}");
         }
     }
@@ -4843,17 +4850,25 @@ mod tests {
         // 실제 양은 쓸 때 수식으로 계산한다 (`play::tests::skill_formulas_scale_with_level_and_stats`).
         assert!(mend.is_heal());
 
-        let wide = EMBEDDED_RULES.replacen("radius: 2.5", "radius: 99.0", 1);
-        let err = GameData::parse(&wide, EMBEDDED_DISPLAY).unwrap_err();
+        let wide = crate::demo::text("data/rules.ron").replacen("radius: 2.5", "radius: 99.0", 1);
+        let err = GameData::parse(&wide, crate::demo::text("data/display.ron")).unwrap_err();
         assert!(err.contains("스킬 7") && err.contains("radius"), "{err}");
         // 회복 스킬을 기본 공격·클릭 공격으로 두면 쓸 수 없다.
-        let basic = EMBEDDED_RULES.replacen("basic_attack: Some(2)", "basic_attack: Some(8)", 1);
-        assert_ne!(basic, EMBEDDED_RULES, "시험 전제");
-        let err = GameData::parse(&basic, EMBEDDED_DISPLAY).unwrap_err();
+        let basic = crate::demo::text("data/rules.ron").replacen(
+            "basic_attack: Some(2)",
+            "basic_attack: Some(8)",
+            1,
+        );
+        assert_ne!(basic, crate::demo::text("data/rules.ron"), "시험 전제");
+        let err = GameData::parse(&basic, crate::demo::text("data/display.ron")).unwrap_err();
         assert!(err.contains("회복 스킬"), "{err}");
-        let click = EMBEDDED_RULES.replacen("player_attack: 1,", "player_attack: 8,", 1);
-        assert_ne!(click, EMBEDDED_RULES, "시험 전제");
-        let err = GameData::parse(&click, EMBEDDED_DISPLAY).unwrap_err();
+        let click = crate::demo::text("data/rules.ron").replacen(
+            "player_attack: 1,",
+            "player_attack: 8,",
+            1,
+        );
+        assert_ne!(click, crate::demo::text("data/rules.ron"), "시험 전제");
+        let err = GameData::parse(&click, crate::demo::text("data/display.ron")).unwrap_err();
         assert!(
             err.contains("player_attack") && err.contains("회복"),
             "{err}"
@@ -4873,9 +4888,13 @@ mod tests {
             0,
             "플레이어는 리스폰하지 않는다"
         );
-        let rules = EMBEDDED_RULES.replacen("respawn_ms: 10000,", "respawn_ms: 36000000,", 1);
-        assert_ne!(rules, EMBEDDED_RULES, "시험 전제");
-        let err = GameData::parse(&rules, EMBEDDED_DISPLAY).unwrap_err();
+        let rules = crate::demo::text("data/rules.ron").replacen(
+            "respawn_ms: 10000,",
+            "respawn_ms: 36000000,",
+            1,
+        );
+        assert_ne!(rules, crate::demo::text("data/rules.ron"), "시험 전제");
+        let err = GameData::parse(&rules, crate::demo::text("data/display.ron")).unwrap_err();
         assert!(err.contains("respawn_ms"), "{err}");
     }
 
@@ -4893,18 +4912,21 @@ mod tests {
                 protect_ms: 3000,
             }
         );
-        let bad = EMBEDDED_RULES.replacen("hp_percent: 100", "hp_percent: 0", 1);
+        let bad =
+            crate::demo::text("data/rules.ron").replacen("hp_percent: 100", "hp_percent: 0", 1);
         assert!(
-            GameData::parse(&bad, EMBEDDED_DISPLAY)
+            GameData::parse(&bad, crate::demo::text("data/display.ron"))
                 .unwrap_err()
                 .contains("revive")
         );
 
         // 줄이 없는 예전 파일도 읽히고(기본값), 설정 창이 저장하면 줄이 생긴다.
-        let old = EMBEDDED_RULES.replacen(LINE, "", 1);
-        assert_ne!(old, EMBEDDED_RULES, "시험 전제");
+        let old = crate::demo::text("data/rules.ron").replacen(LINE, "", 1);
+        assert_ne!(old, crate::demo::text("data/rules.ron"), "시험 전제");
         assert_eq!(
-            GameData::parse(&old, EMBEDDED_DISPLAY).unwrap().revive(),
+            GameData::parse(&old, crate::demo::text("data/display.ron"))
+                .unwrap()
+                .revive(),
             RevivePolicy {
                 protect_ms: 0,
                 ..data.revive()
@@ -4913,24 +4935,44 @@ mod tests {
         );
         let mut form = settings_form(&old).unwrap();
         form.revive = (500, 40, 10);
-        let text = patch_settings(&old, EMBEDDED_DISPLAY, &form).unwrap();
-        let back = GameData::parse(&text, EMBEDDED_DISPLAY).unwrap().revive();
+        let text = patch_settings(&old, crate::demo::text("data/display.ron"), &form).unwrap();
+        let back = GameData::parse(&text, crate::demo::text("data/display.ron"))
+            .unwrap()
+            .revive();
         assert_eq!((back.hp_per_mille, back.exp_loss_per_mille), (400, 100));
         // 줄이 있으면 그 줄만 바뀐다.
-        let text = patch_settings(EMBEDDED_RULES, EMBEDDED_DISPLAY, &form).unwrap();
+        let text = patch_settings(
+            crate::demo::text("data/rules.ron"),
+            crate::demo::text("data/display.ron"),
+            &form,
+        )
+        .unwrap();
         assert!(text.contains("revive: (delay_ms: 500, hp_percent: 40, exp_loss_percent: 10),"));
         assert_eq!(
             text.matches("revive:").count(),
-            EMBEDDED_RULES.matches("revive:").count()
+            crate::demo::text("data/rules.ron")
+                .matches("revive:")
+                .count()
         );
         // 보호 시간은 0 이 아닐 때만 적힌다.
         form.revive_protect_ms = 1500;
-        let text = patch_settings(EMBEDDED_RULES, EMBEDDED_DISPLAY, &form).unwrap();
+        let text = patch_settings(
+            crate::demo::text("data/rules.ron"),
+            crate::demo::text("data/display.ron"),
+            &form,
+        )
+        .unwrap();
         assert!(text.contains("exp_loss_percent: 10, protect_ms: 1500),"));
-        let back = GameData::parse(&text, EMBEDDED_DISPLAY).unwrap().revive();
+        let back = GameData::parse(&text, crate::demo::text("data/display.ron"))
+            .unwrap()
+            .revive();
         assert_eq!(back.protect_ms, 1500);
-        let bad = EMBEDDED_RULES.replacen("protect_ms: 3000", "protect_ms: 9000000", 1);
-        assert!(GameData::parse(&bad, EMBEDDED_DISPLAY).is_err());
+        let bad = crate::demo::text("data/rules.ron").replacen(
+            "protect_ms: 3000",
+            "protect_ms: 9000000",
+            1,
+        );
+        assert!(GameData::parse(&bad, crate::demo::text("data/display.ron")).is_err());
     }
 
     #[test]
@@ -4942,26 +4984,27 @@ mod tests {
             Some(Duration::from_secs(60)),
             "내장 데이터"
         );
-        let too_long = EMBEDDED_RULES.replacen(LINE, "ground_item_ms: 36000000,", 1);
+        let too_long =
+            crate::demo::text("data/rules.ron").replacen(LINE, "ground_item_ms: 36000000,", 1);
         assert!(
-            GameData::parse(&too_long, EMBEDDED_DISPLAY)
+            GameData::parse(&too_long, crate::demo::text("data/display.ron"))
                 .unwrap_err()
                 .contains("ground_item_ms")
         );
         // 0 = 영영 남는다.
-        let never = EMBEDDED_RULES.replacen(LINE, "ground_item_ms: 0,", 1);
+        let never = crate::demo::text("data/rules.ron").replacen(LINE, "ground_item_ms: 0,", 1);
         assert_eq!(
-            GameData::parse(&never, EMBEDDED_DISPLAY)
+            GameData::parse(&never, crate::demo::text("data/display.ron"))
                 .unwrap()
                 .ground_item_lifetime,
             None
         );
 
         // 줄이 없는 예전 파일은 남는 쪽, 설정 창이 저장하면 줄이 생긴다.
-        let old = EMBEDDED_RULES.replacen(LINE, "", 1);
-        assert_ne!(old, EMBEDDED_RULES, "시험 전제");
+        let old = crate::demo::text("data/rules.ron").replacen(LINE, "", 1);
+        assert_ne!(old, crate::demo::text("data/rules.ron"), "시험 전제");
         assert_eq!(
-            GameData::parse(&old, EMBEDDED_DISPLAY)
+            GameData::parse(&old, crate::demo::text("data/display.ron"))
                 .unwrap()
                 .ground_item_lifetime,
             None
@@ -4969,9 +5012,9 @@ mod tests {
         let mut form = settings_form(&old).unwrap();
         assert_eq!(form.ground_item_ms, 0);
         form.ground_item_ms = 5000;
-        let text = patch_settings(&old, EMBEDDED_DISPLAY, &form).unwrap();
+        let text = patch_settings(&old, crate::demo::text("data/display.ron"), &form).unwrap();
         assert_eq!(text.matches("ground_item_ms:").count(), 1);
-        let back = GameData::parse(&text, EMBEDDED_DISPLAY).unwrap();
+        let back = GameData::parse(&text, crate::demo::text("data/display.ron")).unwrap();
         assert_eq!(back.ground_item_lifetime, Some(Duration::from_secs(5)));
 
         // 월드에 들어간다 — 드롭이 5초 뒤 사라진다.
@@ -5007,55 +5050,64 @@ mod tests {
             data.faction_list(),
             [(1, "플레이어"), (100, "마을"), (201, "야생 몬스터")]
         );
-        let zero = EMBEDDED_DISPLAY.replacen(
+        let zero = crate::demo::text("data/display.ron").replacen(
             "1: (name: \"플레이어\"),\n        100",
             "0: (name: \"없음\"),\n        100",
             1,
         );
-        assert_ne!(zero, EMBEDDED_DISPLAY, "시험 전제");
+        assert_ne!(zero, crate::demo::text("data/display.ron"), "시험 전제");
         assert!(
-            GameData::parse(EMBEDDED_RULES, &zero)
+            GameData::parse(crate::demo::text("data/rules.ron"), &zero)
                 .unwrap_err()
                 .contains("표시 진영 0")
         );
-        let empty =
-            EMBEDDED_DISPLAY.replacen("201: (name: \"야생 몬스터\")", "201: (name: \" \")", 1);
+        let empty = crate::demo::text("data/display.ron").replacen(
+            "201: (name: \"야생 몬스터\")",
+            "201: (name: \" \")",
+            1,
+        );
         assert!(
-            GameData::parse(EMBEDDED_RULES, &empty)
+            GameData::parse(crate::demo::text("data/rules.ron"), &empty)
                 .unwrap_err()
                 .contains("이름이 비어")
         );
         // 규칙 파일에는 이름이 들어가지 않는다 — 반으로 나눈 표 규칙.
-        assert!(!EMBEDDED_RULES.contains("야생 몬스터\")"));
+        assert!(!crate::demo::text("data/rules.ron").contains("야생 몬스터\")"));
     }
 
     #[test]
     fn typos_are_errors_not_silent_defaults() {
         // 필드 이름을 틀리면 기본값으로 조용히 넘어가지 않는다.
-        let rules = EMBEDDED_RULES.replacen("aggro_range: 6.0", "agro_range: 6.0", 1);
-        assert!(GameData::parse(&rules, EMBEDDED_DISPLAY).is_err());
+        let rules =
+            crate::demo::text("data/rules.ron").replacen("aggro_range: 6.0", "agro_range: 6.0", 1);
+        assert!(GameData::parse(&rules, crate::demo::text("data/display.ron")).is_err());
     }
 
     #[test]
     fn a_missing_kind_default_is_reported() {
         // 종류별 기본 액터가 없으면 그 종류의 마커를 스폰할 수 없다.
-        let rules = EMBEDDED_RULES.replacen("        Player: 1,\n", "", 1);
-        let err = GameData::parse(&rules, EMBEDDED_DISPLAY).unwrap_err();
+        let rules = crate::demo::text("data/rules.ron").replacen("        Player: 1,\n", "", 1);
+        let err = GameData::parse(&rules, crate::demo::text("data/display.ron")).unwrap_err();
         assert!(err.contains("Player"), "{err}");
     }
 
     #[test]
     fn a_kind_default_pointing_at_nothing_is_reported() {
-        let rules = EMBEDDED_RULES.replacen("        Monster: 100,", "        Monster: 777,", 1);
-        let err = GameData::parse(&rules, EMBEDDED_DISPLAY).unwrap_err();
+        let rules = crate::demo::text("data/rules.ron").replacen(
+            "        Monster: 100,",
+            "        Monster: 777,",
+            1,
+        );
+        let err = GameData::parse(&rules, crate::demo::text("data/display.ron")).unwrap_err();
         assert!(err.contains("777"), "{err}");
     }
 
     #[test]
     fn an_actor_without_a_display_entry_is_reported() {
         // 이름이 없으면 인스펙터에서 고를 수 없다 — 데이터 누락이다.
-        let display = EMBEDDED_DISPLAY.replacen("        101: (", "        999: (", 1);
-        let err = GameData::parse(EMBEDDED_RULES, &display).unwrap_err();
+        let display =
+            crate::demo::text("data/display.ron").replacen("        101: (", "        999: (", 1);
+        let err = GameData::parse(crate::demo::text("data/rules.ron"), &display).unwrap_err();
         assert!(err.contains("101") && err.contains("999"), "{err}");
     }
 

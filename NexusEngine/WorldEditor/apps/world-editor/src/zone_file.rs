@@ -899,7 +899,7 @@ mod tests {
     fn committed_sample_matches_the_default_scene() {
         // 저장소의 샘플 파일이 기본 씬과 어긋나지 않게 한다. 기본 씬을 바꿨다면
         // 에디터에서 샘플을 다시 저장할 것 (파일 → 다른 이름으로 저장 → sample).
-        let sample = include_str!("../../../projects/demo/zones/sample.zone.ron");
+        let sample = crate::demo::text("zones/sample.zone.ron");
         assert_eq!(sample, to_ron(&Scene::server_default()));
     }
 
@@ -907,7 +907,7 @@ mod tests {
     fn committed_zones_are_in_the_editor_format() {
         // 손으로 고친 존 파일도 에디터가 저장하는 모양과 바이트까지 같아야 한다 —
         // 에디터에서 한 번 열어 저장하면 diff 가 생기는 일이 없게 (R6 의 집 안 존이 손으로 쓴 것이다).
-        for (name, text) in COMMITTED_ZONES {
+        for (name, text) in committed_zones() {
             let scene = from_ron(text).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(
                 to_ron(&scene),
@@ -991,36 +991,21 @@ mod tests {
         );
     }
 
-    const COMMITTED_ZONES: &[(&str, &str)] = &[
-        (
-            "village",
-            include_str!("../../../projects/demo/zones/village.zone.ron"),
-        ),
-        (
-            "house",
-            include_str!("../../../projects/demo/zones/house.zone.ron"),
-        ),
-        (
-            "dungeon",
-            include_str!("../../../projects/demo/zones/dungeon.zone.ron"),
-        ),
-        (
-            "iso_village",
-            include_str!("../../../projects/demo/zones/iso_village.zone.ron"),
-        ),
-        (
-            "iso_snowtown",
-            include_str!("../../../projects/demo/zones/iso_snowtown.zone.ron"),
-        ),
-    ];
+    /// 데모의 존 파일 — `(번호, 본문)` (`crate::demo`).
+    fn committed_zones() -> Vec<(&'static str, &'static str)> {
+        // 샘플은 따로(기본 씬과 바이트까지 같아야 한다), 생성 월드 껍데기(iso_world)는 칸이 없어 뺀다 — 예전 목록과 같다.
+        crate::demo::files("zones", ".zone.ron")
+            .into_iter()
+            .filter(|(id, _)| !matches!(*id, "sample" | "iso_world"))
+            .collect()
+    }
 
     /// 손으로 쓴 존 파일을 에디터 저장 모양으로 다시 쓴다 (R6-2 의 던전 존이 손으로 쓴 것이다).
     #[test]
     #[ignore = "저장소의 존 파일을 덮어쓴다 — 필요할 때만 직접 실행"]
     fn regenerate_committed_zones() {
-        let root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo/zones");
-        for (name, text) in COMMITTED_ZONES {
+        let root = crate::demo::root().join("zones");
+        for (name, text) in committed_zones() {
             let scene = from_ron(text).unwrap_or_else(|e| panic!("{name}: {e}"));
             std::fs::write(root.join(format!("{name}.zone.ron")), to_ron(&scene)).unwrap();
         }
@@ -1063,8 +1048,7 @@ mod tests {
     #[test]
     #[ignore = "샘플 파일을 덮어쓴다 — 필요할 때만 직접 실행"]
     fn regenerate_sample_zone() {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo/zones/sample.zone.ron");
+        let path = crate::demo::root().join("zones/sample.zone.ron");
         save(&Scene::server_default(), &path).unwrap();
     }
 
