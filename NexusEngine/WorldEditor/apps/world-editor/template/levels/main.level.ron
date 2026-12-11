@@ -1,0 +1,5 @@
+(
+    version: 1,
+    name: "시작 레벨",
+    zone: Some("zones/main.zone.ron"),
+)

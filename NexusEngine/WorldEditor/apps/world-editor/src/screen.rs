@@ -48,7 +48,7 @@ use crate::play::PlaySession;
 
 /// 테마 파일 (작업 디렉터리 기준). 없으면 내장본을 쓴다 — 다른 데이터 파일과 같은 규칙.
 pub(crate) const THEME_PATH: &str = "data/ui.ron";
-const EMBEDDED_THEME: &str = include_str!("../../../data/ui.ron");
+const EMBEDDED_THEME: &str = include_str!("../../../projects/demo/data/ui.ron");
 
 /// 화면 파일이 있는 폴더. 파일 이름이 곧 화면 번호다 (`ui/hud.ui.ron` → `"hud"`).
 pub(crate) const SCREEN_DIR: &str = "ui";
@@ -56,18 +56,36 @@ const SCREEN_EXT: &str = ".ui.ron";
 
 /// 실행 파일에 든 화면 — 디스크에 `ui/` 가 없어도 게임이 돈다 (데이터 파일과 같은 규칙).
 const EMBEDDED_SCREENS: &[(&str, &str)] = &[
-    ("hud", include_str!("../../../ui/hud.ui.ron")),
-    ("main_menu", include_str!("../../../ui/main_menu.ui.ron")),
-    ("settings", include_str!("../../../ui/settings.ui.ron")),
-    ("pause", include_str!("../../../ui/pause.ui.ron")),
-    ("loading", include_str!("../../../ui/loading.ui.ron")),
+    ("hud", include_str!("../../../projects/demo/ui/hud.ui.ron")),
+    (
+        "main_menu",
+        include_str!("../../../projects/demo/ui/main_menu.ui.ron"),
+    ),
+    (
+        "settings",
+        include_str!("../../../projects/demo/ui/settings.ui.ron"),
+    ),
+    (
+        "pause",
+        include_str!("../../../projects/demo/ui/pause.ui.ron"),
+    ),
+    (
+        "loading",
+        include_str!("../../../projects/demo/ui/loading.ui.ron"),
+    ),
     (
         "class_select",
-        include_str!("../../../ui/class_select.ui.ron"),
+        include_str!("../../../projects/demo/ui/class_select.ui.ron"),
     ),
-    ("npc", include_str!("../../../ui/npc.ui.ron")),
-    ("character", include_str!("../../../ui/character.ui.ron")),
-    ("customize", include_str!("../../../ui/customize.ui.ron")),
+    ("npc", include_str!("../../../projects/demo/ui/npc.ui.ron")),
+    (
+        "character",
+        include_str!("../../../projects/demo/ui/character.ui.ron"),
+    ),
+    (
+        "customize",
+        include_str!("../../../projects/demo/ui/customize.ui.ron"),
+    ),
 ];
 
 const FORMAT_VERSION: u32 = 1;
@@ -2477,7 +2495,7 @@ mod tests {
     use super::*;
 
     fn font_image() -> Image {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
         let theme = Screens::read_theme(EMBEDDED_THEME).unwrap();
         let bytes = std::fs::read(path.join(&theme.font.image)).expect("폰트 그림을 열 수 없다");
         Image::decode_png(&bytes).unwrap()
@@ -2572,7 +2590,7 @@ mod tests {
     #[test]
     #[ignore = "저장소의 화면 파일을 덮어쓴다 — 필요할 때만 직접 실행"]
     fn regenerate_shipped_screens() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
         for (id, text) in EMBEDDED_SCREENS {
             let screen = Screens::read_screen(text).unwrap();
             let path = root.join(screen_path(id));

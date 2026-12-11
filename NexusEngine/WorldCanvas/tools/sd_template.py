@@ -1233,8 +1233,8 @@ cell 56 {b['h']}
 """ + SWORD + layer_defs(b, layers(b)) + frames_text(b, layers(b), tail_sel=SEL_ISO if iso or real else SEL)
             + sheet_block("false") + f"""
 output
-    image ../../WorldEditor/assets/worldcanvas/template_{name}.png
-    sheet ../../WorldEditor/assets/worldcanvas/template_{name}.sheet.ron
+    image ../../WorldEditor/projects/demo/assets/worldcanvas/template_{name}.png
+    sheet ../../WorldEditor/projects/demo/assets/worldcanvas/template_{name}.sheet.ron
 end
 """)
 

@@ -149,6 +149,6 @@ map meadow_a
 end
 
 output
-    image ../../WorldEditor/assets/worldcanvas/world/meadow.png
-    maps  ../../WorldEditor/assets/worldcanvas/world
+    image ../../WorldEditor/projects/demo/assets/worldcanvas/world/meadow.png
+    maps  ../../WorldEditor/projects/demo/assets/worldcanvas/world
 end

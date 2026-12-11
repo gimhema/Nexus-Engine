@@ -101,6 +101,6 @@ map snow_node
 end
 
 output
-    image ../../WorldEditor/assets/worldcanvas/world/gen_snow.png
-    maps  ../../WorldEditor/assets/worldcanvas/world
+    image ../../WorldEditor/projects/demo/assets/worldcanvas/world/gen_snow.png
+    maps  ../../WorldEditor/projects/demo/assets/worldcanvas/world
 end

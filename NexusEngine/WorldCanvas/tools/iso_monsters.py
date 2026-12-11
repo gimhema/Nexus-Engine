@@ -2,7 +2,7 @@
 
     python3 tools/iso_monsters.py                  # 5종 .canvas 전부 생성
     python3 tools/iso_monsters.py goblin skeleton  # 지정한 몬스터만 생성
-    worldcanvas build sprites/iso_goblin.canvas    # → WorldEditor/assets/worldcanvas/iso_goblin.png · .sheet.ron
+    worldcanvas build sprites/iso_goblin.canvas    # → WorldEditor/projects/demo/assets/worldcanvas/iso_goblin.png · .sheet.ron
 
 규칙은 tools/iso_slime.py · tools/iso8.py 와 같다:
 - 모형 공간: 1 = 1픽셀(× SCALE), Z-up, 몬스터는 +X 를 보고 왼쪽이 +Y, 원점은 발밑.
@@ -927,8 +927,8 @@ def build_canvas_text(name, spec):
         "end",
         "",
         "output",
-        f"    image ../../WorldEditor/assets/worldcanvas/iso_{name}.png",
-        f"    sheet ../../WorldEditor/assets/worldcanvas/iso_{name}.sheet.ron",
+        f"    image ../../WorldEditor/projects/demo/assets/worldcanvas/iso_{name}.png",
+        f"    sheet ../../WorldEditor/projects/demo/assets/worldcanvas/iso_{name}.sheet.ron",
         "end",
         "",
     ]

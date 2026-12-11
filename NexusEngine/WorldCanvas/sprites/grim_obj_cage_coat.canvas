@@ -1679,6 +1679,6 @@ sheet
 end
 
 output
-    image ../../WorldEditor/assets/worldcanvas/grim_obj_cage_coat.png
-    sheet ../../WorldEditor/assets/worldcanvas/grim_obj_cage_coat.sheet.ron
+    image ../../WorldEditor/projects/demo/assets/worldcanvas/grim_obj_cage_coat.png
+    sheet ../../WorldEditor/projects/demo/assets/worldcanvas/grim_obj_cage_coat.sheet.ron
 end

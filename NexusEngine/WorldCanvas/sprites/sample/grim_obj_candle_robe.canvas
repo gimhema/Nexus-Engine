@@ -1313,6 +1313,6 @@ sheet
 end
 
 output
-    image ../../WorldEditor/assets/worldcanvas/grim_obj_candle_robe.png
-    sheet ../../WorldEditor/assets/worldcanvas/grim_obj_candle_robe.sheet.ron
+    image ../../WorldEditor/projects/demo/assets/worldcanvas/grim_obj_candle_robe.png
+    sheet ../../WorldEditor/projects/demo/assets/worldcanvas/grim_obj_candle_robe.sheet.ron
 end

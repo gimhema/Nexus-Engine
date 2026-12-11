@@ -35,6 +35,6 @@ map dungeon
 end
 
 output
-    image ../../WorldEditor/assets/worldcanvas/world/dungeon.png
-    maps  ../../WorldEditor/assets/worldcanvas/world
+    image ../../WorldEditor/projects/demo/assets/worldcanvas/world/dungeon.png
+    maps  ../../WorldEditor/projects/demo/assets/worldcanvas/world
 end

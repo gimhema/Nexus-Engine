@@ -29,25 +29,40 @@ use crate::trigger_file::{self, ConditionFile, EffectFile, Known};
 
 /// 프로젝트 설정 (작업 디렉터리 기준).
 pub(crate) const PROJECT_PATH: &str = "data/project.ron";
-const EMBEDDED_PROJECT: &str = include_str!("../../../data/project.ron");
+const EMBEDDED_PROJECT: &str = include_str!("../../../projects/demo/data/project.ron");
 
 /// 레벨 파일이 있는 폴더. 파일 이름이 곧 레벨 번호다 (`levels/village.level.ron` → `"village"`).
 pub(crate) const LEVEL_DIR: &str = "levels";
 const LEVEL_EXT: &str = ".level.ron";
 
 const EMBEDDED_LEVELS: &[(&str, &str)] = &[
-    ("main", include_str!("../../../levels/main.level.ron")),
-    ("village", include_str!("../../../levels/village.level.ron")),
-    ("sample", include_str!("../../../levels/sample.level.ron")),
-    ("house", include_str!("../../../levels/house.level.ron")),
-    ("dungeon", include_str!("../../../levels/dungeon.level.ron")),
+    (
+        "main",
+        include_str!("../../../projects/demo/levels/main.level.ron"),
+    ),
+    (
+        "village",
+        include_str!("../../../projects/demo/levels/village.level.ron"),
+    ),
+    (
+        "sample",
+        include_str!("../../../projects/demo/levels/sample.level.ron"),
+    ),
+    (
+        "house",
+        include_str!("../../../projects/demo/levels/house.level.ron"),
+    ),
+    (
+        "dungeon",
+        include_str!("../../../projects/demo/levels/dungeon.level.ron"),
+    ),
     (
         "iso_village",
-        include_str!("../../../levels/iso_village.level.ron"),
+        include_str!("../../../projects/demo/levels/iso_village.level.ron"),
     ),
     (
         "iso_snowtown",
-        include_str!("../../../levels/iso_snowtown.level.ron"),
+        include_str!("../../../projects/demo/levels/iso_snowtown.level.ron"),
     ),
 ];
 
@@ -57,6 +72,9 @@ const FORMAT_VERSION: u32 = 1;
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectFile {
     pub(crate) version: u32,
+    /// 프로젝트 이름 — 창 제목·프로젝트 브라우저에 보인다. 비면 폴더 이름.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) name: String,
     /// 게임을 시작할 때 여는 레벨 — 보통 메인 화면.
     pub(crate) startup_level: String,
     /// 캐릭터 컨셉 — 캐릭터 만들기에서 고를 수 있는 체형(템플릿). 적지 않으면 전부.
@@ -526,6 +544,7 @@ impl Default for Levels {
         Self {
             project: ProjectFile {
                 version: FORMAT_VERSION,
+                name: String::new(),
                 startup_level: String::new(),
                 characters: CharacterConcept::Any,
             },
@@ -933,7 +952,7 @@ mod tests {
     /// 레벨이 가리키는 존 파일과 화면이 실제로 있는지 — 저장소에 들어가는 조합을 지킨다.
     #[test]
     fn levels_point_at_files_that_exist() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
         for (id, text) in EMBEDDED_LEVELS {
             let level = read_level(text).unwrap();
             if let Some(zone) = &level.zone {
@@ -973,7 +992,7 @@ mod tests {
     #[test]
     #[ignore = "저장소의 레벨 파일을 덮어쓴다 — 필요할 때만 직접 실행"]
     fn regenerate_shipped_levels() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
         for (id, text) in EMBEDDED_LEVELS {
             let level = read_level(text).unwrap();
             std::fs::write(root.join(level_path(id)), to_ron(&level)).unwrap();

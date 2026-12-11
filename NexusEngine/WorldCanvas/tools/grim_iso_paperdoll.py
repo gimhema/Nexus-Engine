@@ -1,7 +1,7 @@
 """grim 종이 인형 8방향판 — 아이소메트릭 레벨용. grim_paperdoll.py 와 같은 파츠 키를 3D 모형으로 찍는다.
 
     cargo build --release --no-default-features        # target/release/worldcanvas 를 쓴다
-    python3 tools/grim_iso_paperdoll.py                # → WorldEditor/assets/worldcanvas/paperdoll/grim_iso/
+    python3 tools/grim_iso_paperdoll.py                # → WorldEditor/projects/demo/assets/worldcanvas/paperdoll/grim_iso/
     python3 tools/grim_iso_paperdoll.py --print=top_robe   # 파츠 하나의 원본 텍스트
     python3 tools/grim_iso_paperdoll.py --pitch=45     # 다른 시점 (폴더는 그대로 — 시험용)
 

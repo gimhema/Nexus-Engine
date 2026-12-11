@@ -1,7 +1,7 @@
 """아이소 8방향 슬라임 — 3D 모형으로 찍은 몬스터 시트 (WorldEditor 액터 100 슬라임·101 늪 슬라임의 Iso 시트).
 
     python3 tools/iso_slime.py              # sprites/iso_slime.canvas 를 쓴다 (생성기를 고친다)
-    worldcanvas build sprites/iso_slime.canvas   # → WorldEditor/assets/worldcanvas/iso_slime.png · .sheet.ron
+    worldcanvas build sprites/iso_slime.canvas   # → WorldEditor/projects/demo/assets/worldcanvas/iso_slime.png · .sheet.ron
 
 규칙은 tools/iso_objhead.py 와 같다 — 모형 공간 1 = 1픽셀(× SCALE), Z-up, +X 를 봄(눈이 +X 쪽), 원점 발밑,
 방향 k 는 45°·k 로 돌려 찍는다. 늪 슬라임은 같은 시트에 색을 곱한다(display.ron tint).
@@ -88,8 +88,8 @@ def text():
         for k in range(8):
             lines.append("        row " + " ".join(f"{state.lower()}_{k}_{i}" for i in range(len(frames))))
         lines.append("    end")
-    lines += ["end", "", "output", "    image ../../WorldEditor/assets/worldcanvas/iso_slime.png",
-              "    sheet ../../WorldEditor/assets/worldcanvas/iso_slime.sheet.ron", "end", ""]
+    lines += ["end", "", "output", "    image ../../WorldEditor/projects/demo/assets/worldcanvas/iso_slime.png",
+              "    sheet ../../WorldEditor/projects/demo/assets/worldcanvas/iso_slime.sheet.ron", "end", ""]
     return "\n".join(lines)
 
 

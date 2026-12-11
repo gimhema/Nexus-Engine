@@ -7,6 +7,10 @@
 # 에디터 F12 스크린샷
 /screenshots/
 /saves/
+# 프로젝트마다 생기는 로컬 파일 (저장·휴지통·스크린샷)
+/projects/*/saves/
+/projects/*/trash/
+/projects/*/screenshots/
 
 # 콘텐츠 브라우저의 휴지통 (P9) — 지운 리소스를 되살릴 수 있게 옮겨 두는 곳
 /trash/
@@ -18,5 +22,5 @@
 /CLAUDE.md
 /CLAUDE_LINUX.md
 # 받아온 팩·WorldCanvas 빌드 결과 — 데이터가 가리키지만 각자 받아 둔다 (CLAUDE.md 의 「애셋 폴더」)
-/assets/third_party/
-/assets/worldcanvas/
+/projects/*/assets/third_party/
+/projects/*/assets/worldcanvas/

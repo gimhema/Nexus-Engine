@@ -2110,7 +2110,7 @@ mod tests {
     use super::*;
 
     fn repo() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo")
     }
 
     #[test]
@@ -2320,7 +2320,7 @@ mod tests {
         assert!(!b.navigate("no/such/folder"));
         assert_eq!(b.folder, "");
         assert!(b.navigate("assets"));
-        assert!(b.navigate("assets/sprites"));
+        assert!(b.navigate("assets/worldcanvas"));
         b.go_back();
         assert_eq!(b.folder, "assets");
         b.go_back();

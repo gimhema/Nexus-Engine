@@ -1004,7 +1004,7 @@ mod tests {
 
     impl Sandbox {
         fn new(name: &str) -> Self {
-            let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo");
             let dir = std::env::temp_dir().join(format!("nexus-ops-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             for (folder, suffix) in [

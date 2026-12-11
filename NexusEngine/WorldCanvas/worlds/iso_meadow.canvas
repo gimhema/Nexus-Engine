@@ -40,6 +40,6 @@ map iso_meadow_a
 end
 
 output
-    image ../../WorldEditor/assets/worldcanvas/world/iso_meadow.png
-    maps  ../../WorldEditor/assets/worldcanvas/world
+    image ../../WorldEditor/projects/demo/assets/worldcanvas/world/iso_meadow.png
+    maps  ../../WorldEditor/projects/demo/assets/worldcanvas/world
 end

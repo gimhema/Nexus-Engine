@@ -15,7 +15,7 @@
 - 시트 배치는 `player.sheet.ron` 과 같다: Idle 2프레임(0행~) + Walk 4프레임(4행~), 방향 동·북·서·남.
 - 빛은 왼쪽 위. 모양마다 **안쪽 외곽선**을 둔다 — 옷이 몸의 실루엣을 넘지 않게.
 
-결과: `WorldEditor/assets/worldcanvas/paperdoll/<템플릿>/<파츠>.png` + `.sheet.ron`,
+결과: `WorldEditor/projects/demo/assets/worldcanvas/paperdoll/<템플릿>/<파츠>.png` + `.sheet.ron`,
 그리고 같은 폴더의 `catalog.ron`(이 템플릿에 맞는 파츠 목록과 앞뒤·자리).
 """
 

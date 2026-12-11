@@ -57,6 +57,6 @@ map village
 end
 
 output
-    image ../../WorldEditor/assets/worldcanvas/world/village.png
-    maps  ../../WorldEditor/assets/worldcanvas/world
+    image ../../WorldEditor/projects/demo/assets/worldcanvas/world/village.png
+    maps  ../../WorldEditor/projects/demo/assets/worldcanvas/world
 end

@@ -55,7 +55,7 @@ use serde::Deserialize;
 use crate::scene::ArtId;
 
 /// 내장 지형 데이터 — 디스크에 `data/terrain.ron` 이 없어도 돈다.
-const EMBEDDED: &str = include_str!("../../../data/terrain.ron");
+const EMBEDDED: &str = include_str!("../../../projects/demo/data/terrain.ron");
 
 /// 디스크에서 먼저 찾는 경로.
 const DISK_PATH: &str = "data/terrain.ron";
@@ -1146,7 +1146,7 @@ mod tests {
 
     /// 저장소 루트 — 그림 경로의 기준. 테스트는 크레이트 폴더에서 돌아간다.
     fn root() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo")
     }
 
     /// 파일 형식 한 줄을 바꿔 시험용 데이터를 만든다.

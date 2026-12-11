@@ -1427,6 +1427,6 @@ sheet
 end
 
 output
-    image ../../WorldEditor/assets/worldcanvas/grim_obj_candle.png
-    sheet ../../WorldEditor/assets/worldcanvas/grim_obj_candle.sheet.ron
+    image ../../WorldEditor/projects/demo/assets/worldcanvas/grim_obj_candle.png
+    sheet ../../WorldEditor/projects/demo/assets/worldcanvas/grim_obj_candle.sheet.ron
 end

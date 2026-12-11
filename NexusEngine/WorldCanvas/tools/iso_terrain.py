@@ -2,7 +2,7 @@
 
     python3 tools/iso_terrain.py            # sprites/iso_ground.canvas · iso_props.canvas 를 쓴다 (생성기를 고친다)
     python3 tools/iso_terrain.py --print    # 쓰지 않고 출력
-    worldcanvas build sprites/iso_ground.canvas   # → WorldEditor/assets/worldcanvas/iso_ground.png, 그림마다 px 출력
+    worldcanvas build sprites/iso_ground.canvas   # → WorldEditor/projects/demo/assets/worldcanvas/iso_ground.png, 그림마다 px 출력
 
 바닥: 풀·흙길·돌바닥·물 / 눈·눈 발자국·눈길·벽돌 / 가장자리 45장 — 흙길·눈길의 변을 풀·눈이 들쭉날쭉 덮고(`edged`),
 벽돌은 연석을 두른다. 마스크 비트 1 = -X · 2 = +X · 4 = -Y · 8 = +Y 쪽 이웃이 다른 바닥. 들쭉날쭉함(`wave`)은 칸 경계에서
@@ -662,7 +662,7 @@ def ground_canvas():
     keys = [k for k, *_ in GROUNDS]
     for i in range(0, len(keys), 8):
         lines.append("    row " + " ".join(keys[i:i + 8]))
-    lines += ["end", "", "output", "    image ../../WorldEditor/assets/worldcanvas/iso_ground.png", "end", ""]
+    lines += ["end", "", "output", "    image ../../WorldEditor/projects/demo/assets/worldcanvas/iso_ground.png", "end", ""]
     return "\n".join(lines)
 
 
@@ -683,7 +683,7 @@ def props_canvas():
                   f"    selout {OUTLINE} " + " ".join(sel), "end", ""]
     keys = [k for k, *_ in PROPS]
     lines += ["atlas", *["    row " + " ".join(keys[i:i + 6]) for i in range(0, len(keys), 6)], "end", "",
-              "output", "    image ../../WorldEditor/assets/worldcanvas/iso_props.png", "end", ""]
+              "output", "    image ../../WorldEditor/projects/demo/assets/worldcanvas/iso_props.png", "end", ""]
     return "\n".join(lines)
 
 

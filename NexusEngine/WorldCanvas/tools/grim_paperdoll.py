@@ -1,7 +1,7 @@
 """grim 종이 인형 — 오브젝트헤드 + 장비 외형. 공용 몸 하나에 겹치는 시트들을 만든다.
 
     cargo build --release --no-default-features    # target/release/worldcanvas 를 쓴다
-    python3 tools/grim_paperdoll.py                # → WorldEditor/assets/worldcanvas/paperdoll/grim/
+    python3 tools/grim_paperdoll.py                # → WorldEditor/projects/demo/assets/worldcanvas/paperdoll/grim/
     python3 tools/grim_paperdoll.py --print=top_robe   # 파츠 하나의 원본 텍스트 (tools/check_generators.py)
 
 아트 컨셉 (2026-11-15):

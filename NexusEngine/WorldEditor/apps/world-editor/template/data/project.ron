@@ -1,0 +1,9 @@
+// 프로젝트 설정 — 이 파일이 있는 폴더가 프로젝트 루트다(에디터가 프로젝트를 알아보는 표지).
+// 언리얼의 .uproject + Project Settings 의 '시작 맵' 에 해당한다.
+(
+    version: 1,
+    // 프로젝트 이름 — 에디터 창 제목과 프로젝트 브라우저에 보인다.
+    name: "{{name}}",
+    // 게임을 시작할 때 여는 레벨 (levels/<번호>.level.ron).
+    startup_level: "main",
+)

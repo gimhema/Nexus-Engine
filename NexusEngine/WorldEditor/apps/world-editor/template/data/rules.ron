@@ -1,0 +1,64 @@
+// 게임 규칙 — 수치는 코드가 아니라 여기에 둔다. 이름·색 같은 표시는 display.ron 에.
+// 번호(스킬·아이템·액터·진영)는 서버와 같은 ID 공간이다.
+(
+    version: 1,
+    // 결정적 난수의 시드 — 같은 시드·같은 입력이면 같은 결과.
+    seed: 1,
+
+    skills: {
+        1: (range: 2.0, cooldown_ms: 800, damage_mult: 1.0),   // 플레이어 기본 공격
+        2: (range: 1.5, cooldown_ms: 1200, damage_mult: 1.0),  // 몬스터 기본 공격
+    },
+
+    items: {},
+
+    actors: {
+        // 플레이어
+        1: (
+            move_speed: 4.0,
+            max_hp: 200,
+            attack: 20,
+            defense: 5,
+            faction: 1,
+            basic_attack: Some(1),
+        ),
+        // NPC — 죽지 않고, 공격받으면 반격한다.
+        10: (
+            move_speed: 1.5,
+            max_hp: 300,
+            attack: 25,
+            defense: 10,
+            immortal: true,
+            faction: 100,
+            ai: Defensive,
+        ),
+        // 몬스터 — 범위 안의 적대 진영을 먼저 공격한다.
+        100: (
+            move_speed: 2.0,
+            max_hp: 80,
+            attack: 18,
+            defense: 2,
+            faction: 201,
+            ai: Aggressive,
+            aggro_range: 6.0,
+            leash_range: 14.0,
+            basic_attack: Some(2),
+        ),
+    },
+
+    // 진영 관계 — 적지 않은 쌍은 중립이다.
+    relations: [
+        (a: 1, b: 201, relation: Hostile),
+        (a: 100, b: 201, relation: Hostile),
+    ],
+
+    // 마커 종류별 기본 액터.
+    default_actors: {
+        Player: 1,
+        Npc: 10,
+        Monster: 100,
+    },
+
+    // 플레이어가 클릭으로 공격할 때 쓰는 스킬.
+    player_attack: 1,
+)

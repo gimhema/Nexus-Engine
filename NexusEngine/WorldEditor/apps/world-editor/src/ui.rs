@@ -158,6 +158,8 @@ impl UiModel<'_> {
 /// 한 프레임 동안 UI 가 편집기에 요청한 것.
 #[derive(Debug, Default)]
 pub(crate) struct UiActions {
+    /// 다른 프로젝트로 — 프로젝트 브라우저로 다시 띄운다.
+    pub(crate) switch_project: bool,
     /// 이 경로의 존을 연다.
     pub(crate) open_zone: Option<PathBuf>,
     /// 이 경로로 저장한다.
@@ -681,6 +683,29 @@ impl EditorUi {
         };
         (frame, actions)
     }
+
+    /// 프로젝트 브라우저 한 프레임 — 프로젝트를 아직 열지 않았을 때 에디터 대신 뜬다.
+    /// 고른 프로젝트(이미 있는 폴더)를 돌려준다.
+    pub(crate) fn run_launcher(
+        &mut self,
+        target: &WindowTarget,
+        launcher: &mut crate::launcher::Launcher,
+    ) -> (UiFrame, Option<PathBuf>) {
+        let raw = self.state.take_egui_input(target.window());
+        let mut chosen = None;
+        let output = self.ctx.run_ui(raw, |ui| {
+            chosen = launcher.show(ui);
+        });
+        self.state
+            .handle_platform_output(target.window(), output.platform_output);
+        let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        let frame = UiFrame {
+            primitives,
+            textures_delta: output.textures_delta,
+            pixels_per_point: output.pixels_per_point,
+        };
+        (frame, chosen)
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -764,6 +789,14 @@ fn menu_bar(ui: &mut egui::Ui, model: &UiModel<'_>, actions: &mut UiActions) {
             ui.menu_button("파일", |ui| {
                 // 플레이 중에는 씬을 바꾸지 않는다 — 열기는 막고, 저장은 편집 상태를 저장하므로 둔다.
                 let editing = model.play.is_none();
+                if ui
+                    .add_enabled(editing, egui::Button::new("프로젝트 전환…"))
+                    .on_hover_text("에디터를 프로젝트 브라우저로 다시 연다")
+                    .clicked()
+                {
+                    actions.switch_project = true;
+                }
+                ui.separator();
                 if ui
                     .add_enabled(
                         editing,

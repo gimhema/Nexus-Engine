@@ -18,8 +18,8 @@
 //! end
 //!
 //! output
-//!     image ../../WorldEditor/assets/worldcanvas/world/meadow.png   // 타일셋
-//!     maps  ../../WorldEditor/assets/worldcanvas/world               // <맵 이름>.map.ron
+//!     image ../../WorldEditor/projects/demo/assets/worldcanvas/world/meadow.png   // 타일셋
+//!     maps  ../../WorldEditor/projects/demo/assets/worldcanvas/world               // <맵 이름>.map.ron
 //! end
 //! ```
 //!

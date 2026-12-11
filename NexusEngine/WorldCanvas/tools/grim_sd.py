@@ -987,8 +987,8 @@ def text():
         for view in "enws":
             lines.append("        row " + " ".join(f"{clip}_{view}_{i}" for i in range(n)))
         lines.append("    end")
-    lines += ["end", "", "output", f"    image ../../WorldEditor/assets/worldcanvas/{NAME}.png",
-              f"    sheet ../../WorldEditor/assets/worldcanvas/{NAME}.sheet.ron", "end", ""]
+    lines += ["end", "", "output", f"    image ../../WorldEditor/projects/demo/assets/worldcanvas/{NAME}.png",
+              f"    sheet ../../WorldEditor/projects/demo/assets/worldcanvas/{NAME}.sheet.ron", "end", ""]
     return "\n".join(lines)
 
 

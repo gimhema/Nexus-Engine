@@ -2,7 +2,7 @@
 
     python3 tools/iso_heroes.py                     # 3종 .canvas 전부 생성
     python3 tools/iso_heroes.py blade witch crimson # 지정한 캐릭터만 생성
-    worldcanvas build sprites/iso_hero_blade.canvas # → WorldEditor/assets/worldcanvas/iso_hero_blade.png · .sheet.ron
+    worldcanvas build sprites/iso_hero_blade.canvas # → WorldEditor/projects/demo/assets/worldcanvas/iso_hero_blade.png · .sheet.ron
 
 참고(WorldCanvas/reference/) 공통 분위기:
 - 흐르는 은발/백발 긴 머리카락(앞머리 + 양볼 옆머리 + 빈틈없이 풍성한 뒷머리)
@@ -866,8 +866,8 @@ def build_canvas_text(name, spec):
         "end",
         "",
         "output",
-        f"    image ../../WorldEditor/assets/worldcanvas/iso_hero_{name}.png",
-        f"    sheet ../../WorldEditor/assets/worldcanvas/iso_hero_{name}.sheet.ron",
+        f"    image ../../WorldEditor/projects/demo/assets/worldcanvas/iso_hero_{name}.png",
+        f"    sheet ../../WorldEditor/projects/demo/assets/worldcanvas/iso_hero_{name}.sheet.ron",
         "end",
         "",
     ]

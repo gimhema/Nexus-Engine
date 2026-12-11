@@ -57,8 +57,8 @@ const MAX_SKILL_RADIUS: f32 = 50.0;
 /// 단축키 칸 수 — 숫자키 1~9.
 pub(crate) const MAX_HOTBAR: usize = 9;
 
-const EMBEDDED_RULES: &str = include_str!("../../../data/rules.ron");
-const EMBEDDED_DISPLAY: &str = include_str!("../../../data/display.ron");
+const EMBEDDED_RULES: &str = include_str!("../../../projects/demo/data/rules.ron");
+const EMBEDDED_DISPLAY: &str = include_str!("../../../projects/demo/data/display.ron");
 
 /// 스크립트 경로의 기준 폴더.
 pub(crate) const DATA_DIR: &str = "data";
@@ -68,12 +68,12 @@ pub(crate) const DATA_DIR: &str = "data";
 const EMBEDDED_SCRIPTS: &[(&str, &str)] = &[
     (
         "scripts/goblin.rhai",
-        include_str!("../../../data/scripts/goblin.rhai"),
+        include_str!("../../../projects/demo/data/scripts/goblin.rhai"),
     ),
     // 일시정지 화면 버튼 스크립트 (P17).
     (
         "scripts/ui/pause.rhai",
-        include_str!("../../../data/scripts/ui/pause.rhai"),
+        include_str!("../../../projects/demo/data/scripts/ui/pause.rhai"),
     ),
 ];
 

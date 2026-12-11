@@ -1517,6 +1517,6 @@ sheet
 end
 
 output
-    image ../../WorldEditor/assets/worldcanvas/grim_obj_lantern.png
-    sheet ../../WorldEditor/assets/worldcanvas/grim_obj_lantern.sheet.ron
+    image ../../WorldEditor/projects/demo/assets/worldcanvas/grim_obj_lantern.png
+    sheet ../../WorldEditor/projects/demo/assets/worldcanvas/grim_obj_lantern.sheet.ron
 end

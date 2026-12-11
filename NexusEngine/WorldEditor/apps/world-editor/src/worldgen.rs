@@ -75,7 +75,7 @@ use crate::scene::{ItemKind, Scene, ZoneBounds};
 use crate::terrain::ArtLayer;
 
 /// 내장 규칙 — 디스크에 `data/worldgen.ron` 이 없어도 돈다.
-const EMBEDDED: &str = include_str!("../../../data/worldgen.ron");
+const EMBEDDED: &str = include_str!("../../../projects/demo/data/worldgen.ron");
 const DISK_PATH: &str = "data/worldgen.ron";
 
 /// 맵 한 변 상한 — 존 파일과 같다.

@@ -1373,6 +1373,6 @@ sheet
 end
 
 output
-    image ../../WorldEditor/assets/worldcanvas/grim_obj_bell_rags.png
-    sheet ../../WorldEditor/assets/worldcanvas/grim_obj_bell_rags.sheet.ron
+    image ../../WorldEditor/projects/demo/assets/worldcanvas/grim_obj_bell_rags.png
+    sheet ../../WorldEditor/projects/demo/assets/worldcanvas/grim_obj_bell_rags.sheet.ron
 end

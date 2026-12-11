@@ -235,8 +235,8 @@ def main():
         for view in "enws":
             lines.append("        row " + " ".join(f"{clip}_{view}_{i}" for i in range(n)))
         lines.append("    end")
-    lines += ["end", "", "output", "    image ../../WorldEditor/assets/worldcanvas/gloom_m.png",
-              "    sheet ../../WorldEditor/assets/worldcanvas/gloom_m.sheet.ron", "end", ""]
+    lines += ["end", "", "output", "    image ../../WorldEditor/projects/demo/assets/worldcanvas/gloom_m.png",
+              "    sheet ../../WorldEditor/projects/demo/assets/worldcanvas/gloom_m.sheet.ron", "end", ""]
     text = "\n".join(lines)
     if "--print" in sys.argv:  # tools/check_generators.py 가 비교한다
         sys.stdout.write(text)

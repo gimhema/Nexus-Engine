@@ -303,8 +303,8 @@ mod tests {
     use super::*;
     use crate::game_data::GameData;
 
-    const EMBEDDED_RULES_TEXT: &str = include_str!("../../../data/rules.ron");
-    const EMBEDDED_DISPLAY_TEXT: &str = include_str!("../../../data/display.ron");
+    const EMBEDDED_RULES_TEXT: &str = include_str!("../../../projects/demo/data/rules.ron");
+    const EMBEDDED_DISPLAY_TEXT: &str = include_str!("../../../projects/demo/data/display.ron");
 
     /// 싣는 트리거는 전부 폼을 거쳐 다시 써도 게임이 같은 내용으로 읽는다.
     #[test]

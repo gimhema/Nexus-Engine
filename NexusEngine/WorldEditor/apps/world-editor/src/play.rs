@@ -5272,8 +5272,10 @@ mod tests {
 
     /// 마을 존으로 새 게임.
     fn village() -> PlaySession {
-        let scene = crate::zone_file::from_ron(include_str!("../../../zones/village.zone.ron"))
-            .expect("마을 존");
+        let scene = crate::zone_file::from_ron(include_str!(
+            "../../../projects/demo/zones/village.zone.ron"
+        ))
+        .expect("마을 존");
         let mut s = PlaySession::start(
             &scene,
             Camera2d::default(),
@@ -5354,8 +5356,10 @@ mod tests {
     /// (마을은 횡스크롤이 되면서 맵이 존 경계와 같아져 샘플 존으로 본다.)
     #[test]
     fn the_play_map_covers_the_whole_zone_but_the_scene_does_not_change() {
-        let scene = crate::zone_file::from_ron(include_str!("../../../zones/sample.zone.ron"))
-            .expect("샘플 존");
+        let scene = crate::zone_file::from_ron(include_str!(
+            "../../../projects/demo/zones/sample.zone.ron"
+        ))
+        .expect("샘플 존");
         let before = (
             scene.tiles.width(),
             scene.tiles.origin(),
@@ -5438,8 +5442,8 @@ mod tests {
         None
     }
 
-    const VILLAGE: &str = include_str!("../../../zones/village.zone.ron");
-    const HOUSE: &str = include_str!("../../../zones/house.zone.ron");
+    const VILLAGE: &str = include_str!("../../../projects/demo/zones/village.zone.ron");
+    const HOUSE: &str = include_str!("../../../projects/demo/zones/house.zone.ron");
     /// 마을의 집 문 — `zones/village.zone.ron` (마을 왼쪽 끝).
     const HOUSE_DOOR: Vec2 = Vec2::new(-38.0, 0.6);
 
@@ -5500,8 +5504,10 @@ mod tests {
             "{:?}",
             data.check_clear(file)
         );
-        let scene = crate::zone_file::from_ron(include_str!("../../../zones/dungeon.zone.ron"))
-            .expect("던전 존");
+        let scene = crate::zone_file::from_ron(include_str!(
+            "../../../projects/demo/zones/dungeon.zone.ron"
+        ))
+        .expect("던전 존");
         let mut s = PlaySession::start(
             &scene,
             Camera2d::default(),
@@ -5629,8 +5635,10 @@ mod tests {
         assert_eq!(stored, [(0, String::from("빨간 포션"), 2)]);
         let save = s.save_data(String::new());
         assert_eq!(save.storage, [(0, ItemId(501), 2)]);
-        let scene =
-            crate::zone_file::from_ron(include_str!("../../../zones/village.zone.ron")).unwrap();
+        let scene = crate::zone_file::from_ron(include_str!(
+            "../../../projects/demo/zones/village.zone.ron"
+        ))
+        .unwrap();
         let back = PlaySession::start(
             &scene,
             Camera2d::default(),
@@ -5778,8 +5786,10 @@ mod tests {
         slay_slime(&mut s);
         let save = s.save_data(String::new());
         assert_eq!(save.quests, [(QuestId(1), Some((0, vec![1])), 0)]);
-        let scene =
-            crate::zone_file::from_ron(include_str!("../../../zones/village.zone.ron")).unwrap();
+        let scene = crate::zone_file::from_ron(include_str!(
+            "../../../projects/demo/zones/village.zone.ron"
+        ))
+        .unwrap();
         let back = PlaySession::start(
             &scene,
             Camera2d::default(),
@@ -5836,7 +5846,10 @@ mod tests {
     const VILLAGE_ZONE: &str = "zones/village.zone.ron";
 
     fn village_with(save: Option<SaveData>) -> PlaySession {
-        let mut s = village_from(include_str!("../../../zones/village.zone.ron"), save);
+        let mut s = village_from(
+            include_str!("../../../projects/demo/zones/village.zone.ron"),
+            save,
+        );
         s.set_view(crate::level::Levels::load().0.view_of("village"));
         s
     }

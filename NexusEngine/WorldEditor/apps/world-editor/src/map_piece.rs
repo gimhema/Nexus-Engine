@@ -165,7 +165,7 @@ pub(crate) fn load(path: &Path) -> Result<MapPiece, String> {
 fn resolve(path: &Path) -> PathBuf {
     if path.is_relative() && !path.exists() {
         let alt = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
+            .join("../../projects/demo")
             .join(path);
         if alt.exists() {
             return alt;

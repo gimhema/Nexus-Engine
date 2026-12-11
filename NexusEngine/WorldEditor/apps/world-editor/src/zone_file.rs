@@ -899,7 +899,7 @@ mod tests {
     fn committed_sample_matches_the_default_scene() {
         // 저장소의 샘플 파일이 기본 씬과 어긋나지 않게 한다. 기본 씬을 바꿨다면
         // 에디터에서 샘플을 다시 저장할 것 (파일 → 다른 이름으로 저장 → sample).
-        let sample = include_str!("../../../zones/sample.zone.ron");
+        let sample = include_str!("../../../projects/demo/zones/sample.zone.ron");
         assert_eq!(sample, to_ron(&Scene::server_default()));
     }
 
@@ -992,16 +992,25 @@ mod tests {
     }
 
     const COMMITTED_ZONES: &[(&str, &str)] = &[
-        ("village", include_str!("../../../zones/village.zone.ron")),
-        ("house", include_str!("../../../zones/house.zone.ron")),
-        ("dungeon", include_str!("../../../zones/dungeon.zone.ron")),
+        (
+            "village",
+            include_str!("../../../projects/demo/zones/village.zone.ron"),
+        ),
+        (
+            "house",
+            include_str!("../../../projects/demo/zones/house.zone.ron"),
+        ),
+        (
+            "dungeon",
+            include_str!("../../../projects/demo/zones/dungeon.zone.ron"),
+        ),
         (
             "iso_village",
-            include_str!("../../../zones/iso_village.zone.ron"),
+            include_str!("../../../projects/demo/zones/iso_village.zone.ron"),
         ),
         (
             "iso_snowtown",
-            include_str!("../../../zones/iso_snowtown.zone.ron"),
+            include_str!("../../../projects/demo/zones/iso_snowtown.zone.ron"),
         ),
     ];
 
@@ -1009,7 +1018,8 @@ mod tests {
     #[test]
     #[ignore = "저장소의 존 파일을 덮어쓴다 — 필요할 때만 직접 실행"]
     fn regenerate_committed_zones() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zones");
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo/zones");
         for (name, text) in COMMITTED_ZONES {
             let scene = from_ron(text).unwrap_or_else(|e| panic!("{name}: {e}"));
             std::fs::write(root.join(format!("{name}.zone.ron")), to_ron(&scene)).unwrap();
@@ -1053,7 +1063,8 @@ mod tests {
     #[test]
     #[ignore = "샘플 파일을 덮어쓴다 — 필요할 때만 직접 실행"]
     fn regenerate_sample_zone() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zones/sample.zone.ron");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo/zones/sample.zone.ron");
         save(&Scene::server_default(), &path).unwrap();
     }
 

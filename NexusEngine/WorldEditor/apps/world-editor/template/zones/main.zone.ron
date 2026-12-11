@@ -1,0 +1,33 @@
+// Nexus WorldEditor 존 파일 — 형식 1. 단위: 미터, 방향: 라디안(0 = +X, 반시계 +).
+(
+    version: 1,
+    bounds: (
+        min: (-32.0, -32.0),
+        max: (32.0, 32.0),
+    ),
+    tiles: (
+        origin: (-32.0, -32.0),
+        tile_size: 1.0,
+        width: 64,
+        height: 64,
+        runs: [],
+    ),
+    markers: [
+        (
+            name: "플레이어 스폰",
+            kind: Player,
+            actor: 0,
+            pos: (0.0, 0.0),
+            size: 1.0,
+            orientation: 0.0,
+        ),
+        (
+            name: "몬스터",
+            kind: Monster,
+            actor: 0,
+            pos: (8.0, 4.0),
+            size: 0.8,
+            orientation: 0.0,
+        ),
+    ],
+)

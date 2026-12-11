@@ -28,11 +28,13 @@ mod economy;
 mod edit;
 mod game_data;
 mod grid;
+mod launcher;
 mod level;
 mod level_editor;
 mod map_piece;
 mod palette;
 mod play;
+mod project;
 mod quest_designer;
 mod quest_file;
 mod ramp_tint;
@@ -164,8 +166,10 @@ enum ViewRequest {
 
 /// 게임을 실행한다 (T7).
 pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
+    // 게임은 브라우저 없이 — 프로젝트를 못 찾으면 이유를 알리고 끝낸다.
+    let dir = project::enter(&project::for_game()?)?;
     let config = WindowConfig {
-        title: String::from("Nexus"),
+        title: project::name_of(&dir),
         ..WindowConfig::default()
     };
     let editor = Editor {
@@ -180,7 +184,22 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
 
 /// 에디터를 실행한다.
 pub fn run_editor() -> Result<(), Box<dyn std::error::Error>> {
-    let config = WindowConfig::default();
+    let mut config = WindowConfig::default();
+    let mut editor = Editor::default();
+
+    // 지정된 프로젝트(인자·환경변수·작업 디렉터리)를 열고, 없거나 못 열면 프로젝트 브라우저로.
+    let opened = project::for_editor().and_then(|dir| dir.map(|d| project::enter(&d)).transpose());
+    match opened {
+        Ok(Some(dir)) => {
+            println!("프로젝트 — {}", dir.display());
+            config.title = format!("{} — {}", config.title, project::name_of(&dir));
+        }
+        Ok(None) => editor.launcher = Some(launcher::Launcher::new(None)),
+        Err(e) => {
+            eprintln!("{e}");
+            editor.launcher = Some(launcher::Launcher::new(Some(e)));
+        }
+    }
 
     println!(
         "WorldEditor 시작 — {}x{}, 시뮬레이션 {}Hz",
@@ -192,7 +211,7 @@ pub fn run_editor() -> Result<(), Box<dyn std::error::Error>> {
          | Ctrl+Z/Y = 실행 취소/다시 | Esc = 선택 해제 | Home | F5 = 플레이 | F12"
     );
 
-    nexus_platform::run(config, Editor::default())?;
+    nexus_platform::run(config, editor)?;
 
     println!("WorldEditor 종료");
     Ok(())
@@ -316,6 +335,10 @@ struct Editor {
     script_cursor: Option<Vec2>,
     /// 스크립트가 누르고 있는 수식 키 (Shift, Ctrl) — 다음 포인터 단계까지 유지된다.
     script_mods: (bool, bool),
+
+    // ── 프로젝트 ─────────────────────────────────────────────────────────
+    /// 프로젝트를 아직 열지 않았으면 프로젝트 브라우저 — 이 동안은 데이터를 읽지 않고 브라우저만 그린다.
+    launcher: Option<launcher::Launcher>,
 }
 
 impl Default for Editor {
@@ -371,6 +394,7 @@ impl Default for Editor {
             manual_shot_requested: false,
             pending_shot: None,
             exit_requested: false,
+            launcher: None,
             script: None,
             script_cursor: None,
             script_mods: (false, false),
@@ -1842,6 +1866,9 @@ impl Editor {
         if let Some(path) = &actions.save_zone {
             self.save_zone(path.clone());
         }
+        if actions.switch_project {
+            self.switch_project();
+        }
         if let Some(path) = &actions.open_zone {
             self.open_zone(path.clone());
         }
@@ -2990,41 +3017,14 @@ impl Editor {
 
         self.exit_requested |= exit_after;
     }
-}
 
-impl App for Editor {
-    fn init(&mut self, target: &WindowTarget) -> Result<(), String> {
-        let (sounds, note) = sound::Sounds::open();
-        self.sounds = sounds;
-        if let Some(note) = note {
-            println!("{note}");
-        }
-        let (width, height) = target.size();
-
-        // WindowTarget 은 Clone + Send + Sync + 'static 이므로 wgpu 서피스 타깃으로
-        // 그대로 넘길 수 있다. 플랫폼 분기는 wgpu 내부에 있다.
-        let mut renderer =
-            WgpuRenderer::new(target.clone(), width, height).map_err(|e| e.to_string())?;
-
-        let info = renderer.device_info();
-        println!(
-            "렌더러 초기화 — {} | {:?} | {} | {}x{} @ {:.2}x",
-            info.name,
-            info.backend,
-            if info.is_integrated {
-                "통합 GPU"
-            } else {
-                "외장 GPU"
-            },
-            width,
-            height,
-            target.scale_factor(),
-        );
-
-        let ui = EditorUi::new(target, renderer.max_texture_side());
-        println!("{}", ui.font_note());
-
-        self.camera.viewport = (width, height);
+    /// 프로젝트 데이터를 읽는다 — 작업 디렉터리가 프로젝트 루트여야 한다 (`project::enter`).
+    /// 시작할 때 한 번, 또는 프로젝트 브라우저에서 고른 뒤 한 번.
+    fn load_project(&mut self) {
+        let Some(mut owned) = self.renderer.take() else {
+            return;
+        };
+        let renderer = &mut owned;
         self.pending_view = Some(ViewRequest::Zone);
         // 선택(NEXUS_SELECT)은 이름으로 찾으므로 존을 먼저 읽는다.
         if let Some(path) = std::env::var_os(ENV_ZONE) {
@@ -3050,12 +3050,12 @@ impl App for Editor {
             }
         };
         // 실패해도 에디터는 돌아간다 — 마커가 지면 사각형만 남을 뿐이다.
-        match SpriteLibrary::load(&mut renderer, &sources, &mut warnings) {
+        match SpriteLibrary::load(renderer, &sources, &mut warnings) {
             Ok(s) => self.sprites = Some(s),
             Err(e) => warnings.push(format!("스프라이트 시트 로드 실패: {e}")),
         }
         // 지형 그림(타일 아트·건물). 실패하면 그림 없이 돈다 — 규칙 색만 보인다.
-        match Terrain::load(&mut renderer) {
+        match Terrain::load(renderer) {
             Ok(t) => {
                 warnings.extend(
                     t.missing
@@ -3067,7 +3067,7 @@ impl App for Editor {
             Err(e) => warnings.push(format!("지형 그림을 읽지 못했습니다 — {e}")),
         }
         // UI 테마·화면 파일. 실패하면 화면 없이 돈다 (에디터 패널은 그대로 보인다).
-        let (screens, ui_warnings) = Screens::load(&mut renderer);
+        let (screens, ui_warnings) = Screens::load(renderer);
         self.screens = screens;
         warnings.extend(ui_warnings);
         // 레벨 목록·프로젝트 설정 (P7). 없어도 F5 로 지금 씬을 플레이할 수 있다.
@@ -3078,16 +3078,114 @@ impl App for Editor {
             self.notify(warning, true);
         }
 
-        self.renderer = Some(renderer);
-        self.ui = Some(ui);
-        self.target = Some(target.clone());
-
         println!(
             "기본 존 로드 — 경계 {:?}~{:?} m, 마커 {}개",
             self.scene.zone.min.to_array(),
             self.scene.zone.max.to_array(),
             self.scene.items.len()
         );
+
+        self.renderer = Some(owned);
+    }
+
+    /// 다른 프로젝트로 — 에디터를 프로젝트 브라우저로 다시 띄우고 이 창을 닫는다 (`project::relaunch`).
+    /// 저장하지 않은 존이 있으면 막는다 — 다시 띄우면 사라진다.
+    fn switch_project(&mut self) {
+        if self.editing.history().state_id() != self.saved_state {
+            self.notify(
+                String::from("저장하지 않은 변경이 있습니다 — 존을 저장한 뒤 프로젝트를 바꾸세요"),
+                true,
+            );
+            return;
+        }
+        match project::relaunch(None) {
+            Ok(()) => self.exit_requested = true,
+            Err(e) => self.notify(e, true),
+        }
+    }
+
+    /// 프로젝트 브라우저 프레임 — 프로젝트를 고르면 그 자리에서 열고 에디터로 넘어간다.
+    fn render_launcher(&mut self) {
+        let (Some(ui), Some(target), Some(launcher)) = (
+            self.ui.as_mut(),
+            self.target.as_ref(),
+            self.launcher.as_mut(),
+        ) else {
+            return;
+        };
+        let (mut frame, chosen) = ui.run_launcher(target, launcher);
+        self.texture_carry.apply_to(&mut frame);
+        let mut ui_frame = Some(frame);
+        self.commands.clear();
+        self.schedule_capture();
+        if let Some(renderer) = self.renderer.as_mut()
+            && let Err(e) = draw(renderer, &self.commands, &mut ui_frame)
+        {
+            eprintln!("프레임 스킵: {e}");
+        }
+        if let Some(frame) = ui_frame {
+            self.texture_carry.stash(frame);
+        }
+        self.collect_capture();
+
+        if let Some(dir) = chosen {
+            match project::enter(&dir) {
+                Ok(dir) => {
+                    println!("프로젝트 — {}", dir.display());
+                    self.launcher = None;
+                    self.load_project();
+                }
+                Err(e) => {
+                    if let Some(launcher) = self.launcher.as_mut() {
+                        launcher.fail(e);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl App for Editor {
+    fn init(&mut self, target: &WindowTarget) -> Result<(), String> {
+        let (sounds, note) = sound::Sounds::open();
+        self.sounds = sounds;
+        if let Some(note) = note {
+            println!("{note}");
+        }
+        let (width, height) = target.size();
+
+        // WindowTarget 은 Clone + Send + Sync + 'static 이므로 wgpu 서피스 타깃으로
+        // 그대로 넘길 수 있다. 플랫폼 분기는 wgpu 내부에 있다.
+        let renderer =
+            WgpuRenderer::new(target.clone(), width, height).map_err(|e| e.to_string())?;
+
+        let info = renderer.device_info();
+        println!(
+            "렌더러 초기화 — {} | {:?} | {} | {}x{} @ {:.2}x",
+            info.name,
+            info.backend,
+            if info.is_integrated {
+                "통합 GPU"
+            } else {
+                "외장 GPU"
+            },
+            width,
+            height,
+            target.scale_factor(),
+        );
+
+        let ui = EditorUi::new(target, renderer.max_texture_side());
+        println!("{}", ui.font_note());
+
+        self.camera.viewport = (width, height);
+        self.renderer = Some(renderer);
+        self.ui = Some(ui);
+        self.target = Some(target.clone());
+
+        // 프로젝트 브라우저가 떠 있으면 아직 읽을 데이터가 없다 — 고른 뒤에 `load_project`.
+        if self.launcher.is_none() {
+            self.load_project();
+        }
 
         self.auto_shot = screenshot::plan_from_env();
         if let Some(plan) = &self.auto_shot {
@@ -3156,6 +3254,10 @@ impl App for Editor {
     fn render(&mut self, alpha: f32) {
         self.frame_index += 1;
         self.update_fps();
+        if self.launcher.is_some() {
+            self.render_launcher();
+            return;
+        }
 
         let (mut ui_frame, viewport) = match self.run_ui() {
             Some((frame, actions)) => {

@@ -1,6 +1,6 @@
 """SD2 종이 인형 — sd_template 체형을 에디터 캐릭터 만들기용 몸·파츠 시트로 내보낸다.
 
-    python3 tools/sd_paperdoll.py            # PAPERDOLL 전부 → WorldEditor/assets/worldcanvas/paperdoll/sd2_<체형>/
+    python3 tools/sd_paperdoll.py            # PAPERDOLL 전부 → WorldEditor/projects/demo/assets/worldcanvas/paperdoll/sd2_<체형>/
     python3 tools/sd_paperdoll.py elf_f      # 하나만
 
 tools/paperdoll.py 의 종이 인형 체계와 같은 형식이다 (그쪽 머리말·WorldEditor `appearance.rs`):

@@ -1643,6 +1643,6 @@ sheet
 end
 
 output
-    image ../../WorldEditor/assets/worldcanvas/grim_obj_cage.png
-    sheet ../../WorldEditor/assets/worldcanvas/grim_obj_cage.sheet.ron
+    image ../../WorldEditor/projects/demo/assets/worldcanvas/grim_obj_cage.png
+    sheet ../../WorldEditor/projects/demo/assets/worldcanvas/grim_obj_cage.sheet.ron
 end
