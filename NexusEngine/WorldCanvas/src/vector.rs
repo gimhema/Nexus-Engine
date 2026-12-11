@@ -264,9 +264,7 @@ fn inside_nonzero(px: f32, py: f32, edges: &[([f32; 2], [f32; 2])]) -> bool {
             if b[1] > py && (b[0] - a[0]) * (py - a[1]) - (px - a[0]) * (b[1] - a[1]) > 0.0 {
                 wind += 1;
             }
-        } else if b[1] <= py
-            && (b[0] - a[0]) * (py - a[1]) - (px - a[0]) * (b[1] - a[1]) < 0.0
-        {
+        } else if b[1] <= py && (b[0] - a[0]) * (py - a[1]) - (px - a[0]) * (b[1] - a[1]) < 0.0 {
             wind -= 1;
         }
     }
@@ -473,12 +471,8 @@ pub fn render(bm: &mut Bitmap, pal: &Palette, vb: &VectorBlock) {
                                 }
                                 if hits > 0 {
                                     let cov = hits as f32 / 16.0;
-                                    let mut c = sample_fill(
-                                        fill,
-                                        px as f32 + 0.5,
-                                        row_y0 + 0.5,
-                                        0.5,
-                                    );
+                                    let mut c =
+                                        sample_fill(fill, px as f32 + 0.5, row_y0 + 0.5, 0.5);
                                     c[3] = (c[3] as f32 * cov).round() as u8;
                                     let idx = (py * w + px) as usize;
                                     buf[idx] = blend_over(buf[idx], c);

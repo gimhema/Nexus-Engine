@@ -193,8 +193,11 @@ impl Bitmap {
         let rows: Vec<Vec<u8>> = self.px.chunks(w.max(1)).rev().map(<[u8]>::to_vec).collect();
         self.px = rows.concat();
         if let Some(buf) = &mut self.rgba {
-            let rrows: Vec<Vec<[u8; 4]>> =
-                buf.chunks(w.max(1)).rev().map(<[[u8; 4]]>::to_vec).collect();
+            let rrows: Vec<Vec<[u8; 4]>> = buf
+                .chunks(w.max(1))
+                .rev()
+                .map(<[[u8; 4]]>::to_vec)
+                .collect();
             *buf = rrows.concat();
         }
     }

@@ -686,9 +686,9 @@ fn parse_model(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::mod
             }
             "cyl_decal" => {
                 if iw.len() != 7 && iw.len() != 8 {
-                    return Err(inner.err(
-                        "형식: cyl_decal <램프> <부품> <cx> <cy> <z0> <z1> [반복수]",
-                    ));
+                    return Err(
+                        inner.err("형식: cyl_decal <램프> <부품> <cx> <cy> <z0> <z1> [반복수]")
+                    );
                 }
                 m.decals.push(Decal {
                     ramp: iw[1].to_owned(),
@@ -802,9 +802,7 @@ fn parse_vector(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::ve
                         i += 1;
                     }
                     other => {
-                        return Err(inner.err(format!(
-                            "경로 명령은 M·L·Q·C·Z 중 하나: {other}"
-                        )));
+                        return Err(inner.err(format!("경로 명령은 M·L·Q·C·Z 중 하나: {other}")));
                     }
                 }
             }
@@ -825,9 +823,10 @@ fn parse_vector(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::ve
                 });
             }
             "stroke" => {
-                let d_pos = iw.iter().position(|&t| t == "d").ok_or_else(|| {
-                    inner.err("형식: stroke <#rrggbb[aa]> <w0> <w1> d M ...")
-                })?;
+                let d_pos = iw
+                    .iter()
+                    .position(|&t| t == "d")
+                    .ok_or_else(|| inner.err("형식: stroke <#rrggbb[aa]> <w0> <w1> d M ..."))?;
                 if d_pos != 4 {
                     return Err(inner.err("형식: stroke <#rrggbb[aa]> <w0> <w1> d M ..."));
                 }
@@ -912,7 +911,9 @@ fn parse_vector(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::ve
             }
             "path" => {
                 let d_pos = iw.iter().position(|&t| t == "d").ok_or_else(|| {
-                    inner.err("형식: path [fill #색] [grad #끝 x0 y0 x1 y1] [stroke #색 두께] d M ...")
+                    inner.err(
+                        "형식: path [fill #색] [grad #끝 x0 y0 x1 y1] [stroke #색 두께] d M ...",
+                    )
                 })?;
                 let mut fill = Fill::None;
                 let mut stroke = None;

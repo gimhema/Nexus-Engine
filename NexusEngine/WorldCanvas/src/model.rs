@@ -114,15 +114,7 @@ pub enum ShadeStyle {
 }
 
 impl ShadeStyle {
-    pub const NAMES: [&str; 7] = [
-        "classic",
-        "anime",
-        "vn",
-        "watercolor",
-        "cel",
-        "pop",
-        "airy",
-    ];
+    pub const NAMES: [&str; 7] = ["classic", "anime", "vn", "watercolor", "cel", "pop", "airy"];
 
     #[must_use]
     pub fn from_name(s: &str) -> Option<Self> {
@@ -926,7 +918,7 @@ pub fn render_with_decals(
                         let lo = lat_off as f32 / 10.0;
                         let u = 0.5 + lon / ls;
                         let vv = 0.5 - (lat - lo) / ts;
-                        (u >= 0.0 && u < 1.0 && vv >= 0.0 && vv < 1.0).then_some((u, vv))
+                        ((0.0..1.0).contains(&u) && (0.0..1.0).contains(&vv)).then_some((u, vv))
                     }
                     DecalKind::Cylindrical {
                         cx,
@@ -1464,16 +1456,25 @@ fn render_rgba_aa(
                         ShadeStyle::Pop => {
                             let seg = if (ang * 4.5).cos() > 0.05 { 1.0 } else { 0.0 };
                             let sharp = ((fall - 0.25) / 0.25).clamp(0.0, 1.0);
-                            (lerp_rgb(cols[0], [255, 255, 255, 255], 0.35), seg * sharp * 0.95)
+                            (
+                                lerp_rgb(cols[0], [255, 255, 255, 255], 0.35),
+                                seg * sharp * 0.95,
+                            )
                         }
                         ShadeStyle::Watercolor => {
                             let seg = ((ang * 2.5).cos() + 0.5).clamp(0.0, 1.0);
-                            (lerp_rgb(cols[0], [255, 252, 255, 255], 0.40), seg * fall * 0.65)
+                            (
+                                lerp_rgb(cols[0], [255, 252, 255, 255], 0.40),
+                                seg * fall * 0.65,
+                            )
                         }
                         ShadeStyle::Airy => {
                             let seg = ((ang * 3.0).cos() + 0.45).clamp(0.0, 1.0);
                             let double_ring = (fall * 1.3).clamp(0.0, 1.0);
-                            (lerp_rgb(cols[0], [255, 255, 255, 255], 0.55), seg * double_ring * 0.88)
+                            (
+                                lerp_rgb(cols[0], [255, 255, 255, 255], 0.55),
+                                seg * double_ring * 0.88,
+                            )
                         }
                         ShadeStyle::Vn | ShadeStyle::Classic | ShadeStyle::Anime => {
                             let seg = ((ang * 3.0).cos() + 0.35).clamp(0.0, 1.0);
@@ -1520,7 +1521,7 @@ fn render_rgba_aa(
                     let lo = lat_off as f32 / 10.0;
                     let u = 0.5 + lon / ls;
                     let vv = 0.5 - (lat - lo) / ts;
-                    (u >= 0.0 && u < 1.0 && vv >= 0.0 && vv < 1.0).then_some((u, vv))
+                    ((0.0..1.0).contains(&u) && (0.0..1.0).contains(&vv)).then_some((u, vv))
                 }
                 DecalKind::Cylindrical {
                     cx,
@@ -1728,7 +1729,8 @@ fn render_rgba_aa(
                         if nb[3] < 40 {
                             continue;
                         }
-                        let lum = 0.299 * nb[0] as f32 + 0.587 * nb[1] as f32 + 0.114 * nb[2] as f32;
+                        let lum =
+                            0.299 * nb[0] as f32 + 0.587 * nb[1] as f32 + 0.114 * nb[2] as f32;
                         if lum > 205.0 {
                             let w_k = if dx == 0 && dy == 0 {
                                 0.35
@@ -1953,7 +1955,11 @@ mod tests {
         m.oy = 12;
         render(&mut b, &m, &[Vec::new(), b"abcde".to_vec()]);
         assert_eq!(b.get(12, 11), Some(b'.'), "가림막 자리는 비어 있다");
-        assert_ne!(b.get(12, 4), Some(b'.'), "가림막 밖으로 나온 뒤쪽 구는 그린다");
+        assert_ne!(
+            b.get(12, 4),
+            Some(b'.'),
+            "가림막 밖으로 나온 뒤쪽 구는 그린다"
+        );
     }
 
     #[test]
@@ -1994,7 +2000,10 @@ mod tests {
         render(&mut b, &m, &[b"abcde".to_vec()]);
         let top_w = (0..32).filter(|&x| b.get(x, 14) != Some(b'.')).count();
         let bot_w = (0..32).filter(|&x| b.get(x, 26) != Some(b'.')).count();
-        assert!(top_w > bot_w, "리본은 끝으로 갈수록 가늘어진다: {top_w} vs {bot_w}");
+        assert!(
+            top_w > bot_w,
+            "리본은 끝으로 갈수록 가늘어진다: {top_w} vs {bot_w}"
+        );
     }
 
     #[test]
@@ -2022,7 +2031,11 @@ mod tests {
         decal_bm.rect(1, 1, 2, 2, b'X');
         let pal = Palette::default();
         render_with_decals(&mut b, &pal, &m, &[b"abcde".to_vec()], &[decal_bm]);
-        assert_eq!(b.get(12, 12), Some(b'X'), "구면 정중앙에 데칼 색 X 가 투영된다");
+        assert_eq!(
+            b.get(12, 12),
+            Some(b'X'),
+            "구면 정중앙에 데칼 색 X 가 투영된다"
+        );
     }
 
     #[test]
