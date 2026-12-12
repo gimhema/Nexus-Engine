@@ -64,8 +64,16 @@ pub(crate) fn load_client() -> Result<ClientConfig, String> {
             path.display()
         )
     })?;
-    let file: ClientFile =
-        ron::from_str(&text).map_err(|e| format!("{}: 읽을 수 없음 — {e}", path.display()))?;
+    let file: ClientFile = ron::from_str(&text)
+        // 원문 오류는 파일 내용(secret)을 되풀이할 수 있어 위치만 알린다.
+        .map_err(|e| {
+            format!(
+                "{}: 읽을 수 없음 — {}행 {}열 근처",
+                path.display(),
+                e.span.start.line,
+                e.span.start.col
+            )
+        })?;
     if file.client_id.trim().is_empty() {
         return Err(format!("{}: client_id 가 비어 있습니다", path.display()));
     }

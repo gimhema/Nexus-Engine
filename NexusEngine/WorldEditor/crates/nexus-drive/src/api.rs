@@ -208,6 +208,18 @@ pub(crate) fn upload(
         .agent()
         .put(&location)
         .header("Authorization", &auth)
-        .send(bytes)?;
+        .send(bytes)
+        // 업로드 세션 주소(upload_id)는 인증 없이 쓸 수 있는 값이라 오류 문장에 싣지 않는다.
+        .map_err(|e| DriveError::Net(format!("업로드 전송 실패 ({})", error_kind(&e))))?;
     json(resp)
+}
+
+/// 오류 종류만 — 주소가 섞일 수 있는 원문 대신.
+fn error_kind(e: &ureq::Error) -> &'static str {
+    match e {
+        ureq::Error::Timeout(_) => "시간 초과",
+        ureq::Error::Io(_) => "연결 끊김",
+        ureq::Error::HostNotFound => "서버를 찾지 못함",
+        _ => "네트워크 오류",
+    }
 }
