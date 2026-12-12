@@ -10,4 +10,8 @@
     // 캐릭터 컨셉 — 캐릭터 만들기에서 고를 수 있는 체형. Any = 카탈로그 전부,
     // ObjectHead = 머리가 사물(등불·새장·종·촛대 …)인 오브젝트헤드 템플릿만.
     characters: ObjectHead,
+    // 애셋 드라이브 링크 — 드라이브 WorldAssets/sprites 는 assets/sprites 대신 WorldCanvas 원본 폴더와 맞춘다.
+    drive_links: {
+        "sprites": "../../../WorldCanvas/sprites",
+    },
 )

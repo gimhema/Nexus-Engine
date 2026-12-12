@@ -13,9 +13,9 @@
 //! 루트 밖을 막는 것은 `nexus_drive::Rooted` 다(파일 ID 를 밖에서 받지 않고, 이름은 검사를 통과해야 경로가 된다).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 use nexus_drive::{
     ClientConfig, DriveError, Entry, EntryKind, RemotePath, Rooted, Session, check_name, md5_hex,
@@ -75,21 +75,58 @@ pub(crate) fn load_client() -> Result<ClientConfig, String> {
     })
 }
 
-/// 프로젝트의 드라이브 루트 이름.
-pub(crate) fn drive_root() -> String {
-    std::fs::read_to_string(crate::level::PROJECT_PATH)
+/// 프로젝트의 드라이브 설정 — `(루트 이름, 경로 대응)`.
+pub(crate) fn drive_config() -> (String, Mapper) {
+    let project = std::fs::read_to_string(crate::level::PROJECT_PATH)
         .ok()
-        .and_then(|t| crate::level::read_project(&t).ok())
-        .and_then(|p| p.drive_root)
+        .and_then(|t| crate::level::read_project(&t).ok());
+    let root = project
+        .as_ref()
+        .and_then(|p| p.drive_root.clone())
         .filter(|r| !r.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_ROOT.to_owned())
+        .unwrap_or_else(|| DEFAULT_ROOT.to_owned());
+    let links = project.map(|p| p.drive_links).unwrap_or_default();
+    (root, Mapper::new(PathBuf::from(LOCAL_ROOT), links))
 }
 
-/// 원격 경로와 짝인 로컬 경로 — 이름은 이미 검사를 통과했다.
-fn local_path(base: &Path, path: &RemotePath) -> PathBuf {
-    path.parts()
-        .iter()
-        .fold(base.to_path_buf(), |p, n| p.join(n))
+/// 원격 경로 ↔ 로컬 경로 대응.
+///
+/// 기본은 루트 ↔ `assets/`. **링크**(`data/project.ron` 의 `drive_links: {"sprites": "../../../WorldCanvas/sprites"}`)는
+/// 루트 바로 아래 폴더 하나를 다른 로컬 폴더에 잇는다 — 그 이름은 `assets/` 쪽에서 가려진다(`assets/sprites` 는 쓰지 않는다).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Mapper {
+    base: PathBuf,
+    links: Vec<(String, PathBuf)>,
+}
+
+impl Mapper {
+    /// 이름이 쓸 수 없는 링크는 버린다.
+    pub(crate) fn new(base: PathBuf, links: impl IntoIterator<Item = (String, String)>) -> Self {
+        let links = links
+            .into_iter()
+            .filter(|(name, dir)| check_name(name).is_ok() && !dir.trim().is_empty())
+            .map(|(name, dir)| (name, PathBuf::from(dir)))
+            .collect();
+        Self { base, links }
+    }
+
+    /// 루트 바로 아래 링크 이름이면 그 로컬 폴더.
+    fn link(&self, name: &str) -> Option<&Path> {
+        self.links
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, d)| d.as_path())
+    }
+
+    /// 원격 경로와 짝인 로컬 경로 — 이름은 이미 검사를 통과했다.
+    pub(crate) fn local(&self, path: &RemotePath) -> PathBuf {
+        let parts = path.parts();
+        let (start, rest) = match parts.first().and_then(|n| self.link(n)) {
+            Some(dir) => (dir.to_path_buf(), &parts[1..]),
+            None => (self.base.clone(), parts),
+        };
+        rest.iter().fold(start, |p, n| p.join(n))
+    }
 }
 
 // ── 작업 스레드 ──────────────────────────────────────────────────────────────
@@ -150,14 +187,14 @@ impl std::fmt::Debug for Reply {
 }
 
 impl Worker {
-    fn spawn(base: PathBuf) -> Self {
+    fn spawn(mapper: Arc<Mutex<Mapper>>) -> Self {
         let (jobs, job_rx) = channel();
         let (reply_tx, replies) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         std::thread::Builder::new()
             .name("asset-drive".into())
-            .spawn(move || run_worker(&job_rx, &reply_tx, &flag, &base))
+            .spawn(move || run_worker(&job_rx, &reply_tx, &flag, &mapper))
             .expect("애셋 드라이브 스레드를 띄우지 못했습니다");
         Self {
             jobs,
@@ -175,11 +212,17 @@ struct DriveState {
     pending: Option<(Session, String)>,
 }
 
-fn run_worker(jobs: &Receiver<Job>, tx: &Sender<Reply>, cancel: &Arc<AtomicBool>, base: &Path) {
+fn run_worker(
+    jobs: &Receiver<Job>,
+    tx: &Sender<Reply>,
+    cancel: &Arc<AtomicBool>,
+    mapper: &Mutex<Mapper>,
+) {
     let mut state = DriveState::default();
     while let Ok(job) = jobs.recv() {
         cancel.store(false, Ordering::Relaxed);
-        if let Err(e) = handle(job, &mut state, tx, cancel, base) {
+        let base = mapper.lock().map(|m| m.clone()).unwrap_or_default();
+        if let Err(e) = handle(job, &mut state, tx, cancel, &base) {
             let _ = tx.send(Reply::Failed(e.to_string()));
         }
     }
@@ -191,7 +234,7 @@ fn handle(
     st: &mut DriveState,
     tx: &Sender<Reply>,
     cancel: &Arc<AtomicBool>,
-    base: &Path,
+    base: &Mapper,
 ) -> nexus_drive::Result<()> {
     match job {
         Job::Login { config, root } => {
@@ -275,7 +318,7 @@ fn handle(
                     done: i,
                     total,
                 });
-                let data = std::fs::read(local_path(base, path))?;
+                let data = std::fs::read(base.local(path))?;
                 bytes += data.len() as u64;
                 r.upload(&path.parent(), path.name().unwrap_or_default(), &data)?;
             }
@@ -376,11 +419,11 @@ fn collect_remote(
 }
 
 fn collect_local(
-    base: &Path,
+    base: &Mapper,
     dir: &RemotePath,
     out: &mut Vec<RemotePath>,
 ) -> nexus_drive::Result<()> {
-    let Ok(read) = std::fs::read_dir(local_path(base, dir)) else {
+    let Ok(read) = std::fs::read_dir(base.local(dir)) else {
         return Ok(());
     };
     let mut names: Vec<(String, bool)> = read
@@ -391,7 +434,16 @@ fn collect_local(
             Some((name, is_dir))
         })
         .filter(|(n, _)| check_name(n).is_ok() && !n.ends_with(PART_SUFFIX))
+        // 루트에서는 링크 이름이 `assets/` 쪽을 가린다 — 링크 폴더는 아래에서 따로 넣는다.
+        .filter(|(n, _)| !dir.is_root() || base.link(n).is_none())
         .collect();
+    if dir.is_root() {
+        for (link, local) in &base.links {
+            if local.is_dir() {
+                names.push((link.clone(), true));
+            }
+        }
+    }
     names.sort();
     for (name, is_dir) in names {
         let path = dir.join(&name)?;
@@ -404,8 +456,8 @@ fn collect_local(
     Ok(())
 }
 
-fn download_one(r: &mut Rooted, base: &Path, path: &RemotePath) -> nexus_drive::Result<u64> {
-    let dest = local_path(base, path);
+fn download_one(r: &mut Rooted, base: &Mapper, path: &RemotePath) -> nexus_drive::Result<u64> {
+    let dest = base.local(path);
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -556,8 +608,27 @@ pub(crate) fn merge(remote: &[Entry], local: &[LocalEntry]) -> Vec<Row> {
     rows
 }
 
-/// 로컬 폴더를 읽는다 (파일은 MD5 까지). 없으면 빈 목록.
-fn scan_local(dir: &Path) -> Vec<LocalEntry> {
+/// 원격 경로와 짝인 로컬 폴더를 읽는다 (파일은 MD5 까지). 루트에서는 링크가 `assets/` 의 같은 이름을 가린다.
+fn scan_local(map: &Mapper, cwd: &RemotePath) -> Vec<LocalEntry> {
+    let mut entries = scan_dir(&map.local(cwd));
+    if cwd.is_root() {
+        entries.retain(|e| map.link(&e.name).is_none());
+        for (name, dir) in &map.links {
+            if dir.is_dir() {
+                entries.push(LocalEntry {
+                    name: name.clone(),
+                    is_dir: true,
+                    size: 0,
+                    md5: None,
+                });
+            }
+        }
+    }
+    entries
+}
+
+/// 폴더 하나를 읽는다. 없으면 빈 목록.
+fn scan_dir(dir: &Path) -> Vec<LocalEntry> {
     let Ok(read) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -596,6 +667,8 @@ struct Confirm {
 pub(crate) struct AssetDrive {
     open: bool,
     worker: Option<Worker>,
+    /// 경로 대응 — 작업 스레드와 함께 본다.
+    mapper: Arc<Mutex<Mapper>>,
     status: Status,
     root: String,
     cwd: RemotePath,
@@ -614,6 +687,7 @@ impl Default for AssetDrive {
         Self {
             open: false,
             worker: None,
+            mapper: Arc::default(),
             status: Status::LoggedOut,
             root: DEFAULT_ROOT.to_owned(),
             cwd: RemotePath::root(),
@@ -632,9 +706,7 @@ impl Default for AssetDrive {
 impl AssetDrive {
     pub(crate) fn open(&mut self) {
         self.open = true;
-        if self.status == Status::LoggedOut {
-            self.root = drive_root();
-        }
+        self.reload_config();
         self.rescan_local();
     }
 
@@ -643,18 +715,28 @@ impl AssetDrive {
         std::mem::take(&mut self.changed)
     }
 
-    fn base() -> PathBuf {
-        PathBuf::from(LOCAL_ROOT)
+    /// `data/project.ron` 의 루트 이름·링크를 다시 읽는다. 루트 이름은 로그아웃 상태에서만 바꾼다.
+    fn reload_config(&mut self) {
+        let (root, mapper) = drive_config();
+        if self.status == Status::LoggedOut {
+            self.root = root;
+        }
+        if let Ok(mut m) = self.mapper.lock() {
+            *m = mapper;
+        }
+    }
+
+    fn map(&self) -> Mapper {
+        self.mapper.lock().map(|m| m.clone()).unwrap_or_default()
     }
 
     fn rescan_local(&mut self) {
-        self.local = scan_local(&local_path(&Self::base(), &self.cwd));
+        self.local = scan_local(&self.map(), &self.cwd);
     }
 
     fn send(&mut self, job: Job, busy: &str) {
-        let worker = self
-            .worker
-            .get_or_insert_with(|| Worker::spawn(Self::base()));
+        let mapper = self.mapper.clone();
+        let worker = self.worker.get_or_insert_with(|| Worker::spawn(mapper));
         if worker.jobs.send(job).is_ok() {
             self.busy = Some(busy.to_owned());
             self.progress = None;
@@ -753,7 +835,7 @@ impl AssetDrive {
         match load_client() {
             Ok(config) => {
                 self.client_error = None;
-                self.root = drive_root();
+                self.reload_config();
                 self.status = Status::LoggingIn {
                     url: None,
                     opened: false,
@@ -960,10 +1042,7 @@ impl AssetDrive {
                     goto = Some(p);
                 }
             }
-            ui.weak(format!(
-                "  ↔  {}",
-                local_path(&Self::base(), &self.cwd).display()
-            ));
+            ui.weak(format!("  ↔  {}", self.map().local(&self.cwd).display()));
         });
         let rows = merge(self.remote.as_deref().unwrap_or(&[]), &self.local);
         let mut job: Option<(Job, Option<String>)> = None;
@@ -1125,30 +1204,56 @@ mod tests {
     }
 
     #[test]
-    fn local_paths_stay_under_the_assets_folder() {
-        let p = RemotePath::parse("sprites/iso/slime.png").unwrap();
-        assert_eq!(
-            local_path(Path::new("assets"), &p),
-            Path::new("assets")
-                .join("sprites")
-                .join("iso")
-                .join("slime.png")
+    fn links_send_one_root_folder_elsewhere() {
+        let map = Mapper::new(
+            PathBuf::from("assets"),
+            [
+                ("sprites".to_owned(), "../canvas/sprites".to_owned()),
+                ("../bad".to_owned(), "x".to_owned()),
+            ],
         );
+        let p = RemotePath::parse("sprites/iso/slime.canvas").unwrap();
+        assert_eq!(
+            map.local(&p),
+            Path::new("../canvas/sprites")
+                .join("iso")
+                .join("slime.canvas")
+        );
+        let q = RemotePath::parse("tiles/grass.png").unwrap();
+        assert_eq!(
+            map.local(&q),
+            Path::new("assets").join("tiles").join("grass.png")
+        );
+        assert_eq!(map.links.len(), 1, "쓸 수 없는 링크 이름은 버린다");
         assert!(RemotePath::parse("sprites/../../etc").is_err());
     }
 
     #[test]
-    fn local_upload_walk_skips_partial_downloads() {
+    fn local_walk_skips_partials_and_follows_links() {
         let dir = std::env::temp_dir().join(format!("nexus-drive-walk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write(dir.join("a.png"), b"a").unwrap();
-        std::fs::write(dir.join("sub").join("b.png"), b"b").unwrap();
-        std::fs::write(dir.join("c.png.drive-part"), b"c").unwrap();
+        let assets = dir.join("assets");
+        let canvas = dir.join("canvas");
+        std::fs::create_dir_all(assets.join("sub")).unwrap();
+        std::fs::create_dir_all(assets.join("sprites")).unwrap();
+        std::fs::create_dir_all(&canvas).unwrap();
+        std::fs::write(assets.join("a.png"), b"a").unwrap();
+        std::fs::write(assets.join("sub").join("b.png"), b"b").unwrap();
+        std::fs::write(assets.join("c.png.drive-part"), b"c").unwrap();
+        // 링크에 가려진 assets/sprites 는 쓰지 않는다.
+        std::fs::write(assets.join("sprites").join("hidden.png"), b"h").unwrap();
+        std::fs::write(canvas.join("hero.canvas"), b"x").unwrap();
+        let map = Mapper::new(
+            assets,
+            [("sprites".to_owned(), canvas.to_string_lossy().into_owned())],
+        );
         let mut out = Vec::new();
-        collect_local(&dir, &RemotePath::root(), &mut out).unwrap();
+        collect_local(&map, &RemotePath::root(), &mut out).unwrap();
         let names: Vec<String> = out.iter().map(ToString::to_string).collect();
-        assert_eq!(names, ["/a.png", "/sub/b.png"]);
+        assert_eq!(names, ["/a.png", "/sprites/hero.canvas", "/sub/b.png"]);
+        let root = scan_local(&map, &RemotePath::root());
+        assert!(root.iter().any(|e| e.name == "sprites" && e.is_dir));
+        assert_eq!(root.iter().filter(|e| e.name == "sprites").count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

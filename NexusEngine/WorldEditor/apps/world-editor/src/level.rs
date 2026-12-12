@@ -57,6 +57,9 @@ pub(crate) struct ProjectFile {
     /// 애셋 드라이브의 루트 폴더 이름 — 구글 드라이브에서 이 이름의 폴더 아래만 다룬다. 적지 않으면 `WorldAssets`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) drive_root: Option<String>,
+    /// 애셋 드라이브 링크 — 루트 바로 아래 폴더 이름 → 짝인 로컬 폴더(프로젝트 루트 기준). 이 이름은 `assets/` 대신 그 폴더와 맞춘다.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) drive_links: BTreeMap<String, String>,
 }
 
 /// 게임의 캐릭터 컨셉 — 캐릭터 만들기가 보여 줄 종이 인형 템플릿을 고른다 (`appearance::Catalog`).
@@ -525,6 +528,7 @@ impl Default for Levels {
                 startup_level: String::new(),
                 characters: CharacterConcept::Any,
                 drive_root: None,
+                drive_links: BTreeMap::new(),
             },
             levels: BTreeMap::new(),
         }

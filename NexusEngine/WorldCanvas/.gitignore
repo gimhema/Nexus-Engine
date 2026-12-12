@@ -6,3 +6,7 @@
 /CLAUDE.md
 # 파이썬 생성기의 바이트코드 캐시
 __pycache__/
+
+# 스프라이트 원본·결과물 — 게임 애셋이라 구글 드라이브(WorldAssets)에서 관리한다
+# (엔진 시험은 tests/fixtures/sprites 를 쓴다 — 그쪽은 추적한다)
+/sprites/
