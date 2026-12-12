@@ -18,10 +18,18 @@ required-features = ["view"]
 [features]
 default = ["view"]
 # 뷰어(GUI). CLI 만 쓸 때는 --no-default-features 로 빌드 시간을 줄인다.
-view = ["dep:eframe"]
+view = ["dep:eframe", "dep:gltf", "dep:bytemuck"]
 
 [dependencies]
 png = "0.18"
+# 3D 원본(.model.ron) 읽기와 glTF(.glb) 쓰기. 뷰어의 에이전트 출력(stream-json)·대화 내역에도 쓴다.
+serde      = { version = "1", features = ["derive"] }
+ron        = "0.10"
+serde_json = "1"
+glam       = { version = "0.33", features = ["bytemuck"] }
+# 3D 뷰 — glTF 2.0(.glb/.gltf, 블렌더·3ds Max 호환) 로드와 wgpu 렌더링.
+gltf      = { version = "1.4", optional = true }
+bytemuck  = { version = "1", optional = true, features = ["derive"] }
 # WorldEditor 와 같은 egui 0.36 + wgpu 계열.
 eframe = { version = "0.36", optional = true, default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
 

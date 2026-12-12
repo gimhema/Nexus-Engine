@@ -17,6 +17,7 @@ pub mod error;
 pub mod export;
 pub mod import;
 pub mod lint;
+pub mod mesh3d;
 pub mod model;
 pub mod parse;
 pub mod preview;

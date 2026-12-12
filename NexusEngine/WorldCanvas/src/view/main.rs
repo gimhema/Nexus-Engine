@@ -12,7 +12,10 @@
 //! | 변수 | 뜻 |
 //! |---|---|
 //! | `WORLDCANVAS_SELECT=player` | 시작할 때 이 원본을 고른다 (파일 이름, 확장자 없이) |
-//! | `WORLDCANVAS_TAB=anim\|sheet\|images` | 시작 탭 |
+//! | `WORLDCANVAS_TAB=anim\|sheet\|images\|model` | 시작 탭 |
+//! | `WORLDCANVAS_MODELS=models` | 3D 모델(.glb/.gltf) 폴더 |
+//! | `WORLDCANVAS_SELECT_MODEL=hero` | 시작할 때 고를 3D 모델 |
+//! | `WORLDCANVAS_PROMPT=...` | 프롬프트 입력창 초기값 |
 //! | `WORLDCANVAS_ZOOM=4` | 시작 배율 |
 //! | `WORLDCANVAS_VIEW=value\|silhouette` | 명도만 / 실루엣만 보기 (생략하면 색) |
 //! | `WORLDCANVAS_ONION=1` | 애니메이션 탭에 이전 프레임 잔상 |
@@ -21,6 +24,12 @@
 //! | `WORLDCANVAS_FONT=/path/font.ttc` | 한글 폰트 직접 지정 |
 
 #![forbid(unsafe_code)]
+
+mod agent;
+mod chat;
+mod model3d;
+mod render3d;
+mod view3d;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -66,6 +75,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             install_font(&cc.egui_ctx);
+            match &cc.wgpu_render_state {
+                Some(rs) => render3d::install(rs),
+                None => eprintln!("wgpu 렌더러가 없음 — 3D 탭을 쓸 수 없음"),
+            }
             Ok(Box::new(Viewer::new(target)))
         }),
     )
@@ -103,6 +116,8 @@ enum Tab {
     Anim,
     Sheet,
     Images,
+    /// glTF 3D 모델.
+    Model,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +204,10 @@ struct Viewer {
     screenshot_frame: u64,
     /// 원본을 고른 뒤 처음 읽혔을 때 탭을 문서에 맞춘다 (시트 → 애니메이션, 아틀라스 → 시트).
     auto_tab: bool,
+    /// 우측 대화 패널 — 프롬프트 입력과 에이전트 연동.
+    chat: chat::Chat,
+    /// 3D 탭 — models/ 의 glTF.
+    view3d: view3d::View3d,
 }
 
 impl Viewer {
@@ -198,6 +217,7 @@ impl Viewer {
             Some("sheet") => Some(Tab::Sheet),
             Some("images") => Some(Tab::Images),
             Some("anim") => Some(Tab::Anim),
+            Some("model") => Some(Tab::Model),
             _ => None,
         };
         let mut v = Self {
@@ -225,6 +245,8 @@ impl Viewer {
                 .and_then(|f| f.parse().ok())
                 .unwrap_or(15),
             auto_tab: tab.is_none(),
+            chat: chat::Chat::new(),
+            view3d: view3d::View3d::new(),
         };
         v.rescan();
         if let Some(want) = env("WORLDCANVAS_SELECT")
@@ -345,7 +367,9 @@ fn try_load_cached_sheet(
     let sheet = doc.sheet.as_ref()?;
     let output = doc.output.as_ref()?;
     let png_path = path.parent().unwrap_or(Path::new("")).join(&output.image);
-    let png_mod = std::fs::metadata(&png_path).and_then(|m| m.modified()).ok()?;
+    let png_mod = std::fs::metadata(&png_path)
+        .and_then(|m| m.modified())
+        .ok()?;
     if let Some(src_mod) = source_modified
         && png_mod < src_mod
     {
@@ -374,7 +398,8 @@ fn try_load_cached_sheet(
                 let sx = col as u32 * cw;
                 let mut cell = Rgba8::new(cw, ch);
                 for y in 0..ch {
-                    let src_off = ((sy + y) as usize * composite_rgba.width as usize + sx as usize) * 4;
+                    let src_off =
+                        ((sy + y) as usize * composite_rgba.width as usize + sx as usize) * 4;
                     let dst_off = (y as usize * cw as usize) * 4;
                     let len = cw as usize * 4;
                     cell.data[dst_off..dst_off + len]
@@ -404,7 +429,11 @@ fn try_load_cached_sheet(
 }
 
 /// 원본을 읽어 텍스처까지 만든다 (최신 빌드 PNG 가 있으면 즉시 로드, 없으면 멀티스레드 병렬 렌더).
-fn load(ctx: &egui::Context, path: &Path, source_modified: Option<SystemTime>) -> Result<Loaded, String> {
+fn load(
+    ctx: &egui::Context,
+    path: &Path,
+    source_modified: Option<SystemTime>,
+) -> Result<Loaded, String> {
     let doc = parse::parse_file(path).map_err(|e| e.to_string())?;
     if let Some(cached) = try_load_cached_sheet(ctx, path, &doc, source_modified) {
         return Ok(cached);
@@ -487,6 +516,10 @@ impl eframe::App for Viewer {
             self.last_poll = Instant::now();
             self.rescan();
             self.refresh(&ctx);
+            self.view3d.rescan();
+            if self.tab == Tab::Model {
+                self.view3d.refresh();
+            }
         }
         self.tick_clock(ui.input(|i| i.time));
         // 보기 방식이 바뀌었으면 고른 원본의 텍스처를 다시 만든다 (다른 원본은 고를 때)
@@ -517,11 +550,27 @@ impl eframe::App for Viewer {
         egui::Panel::left("sources")
             .default_size(190.0)
             .show(ui, |ui| self.source_list(ui));
-        egui::CentralPanel::default_margins().show(ui, |ui| self.content(ui));
+        let busy = self.chat.poll();
+        egui::Panel::right("chat")
+            .default_size(340.0)
+            .min_size(240.0)
+            .show(ui, |ui| self.chat.ui(ui));
+        egui::Panel::bottom("prompt").show(ui, |ui| self.chat.input_ui(ui));
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            if self.tab == Tab::Model {
+                let bg = match self.background {
+                    Background::Light => [0.85, 0.86, 0.89, 1.0],
+                    _ => [0.12, 0.13, 0.16, 1.0],
+                };
+                self.view3d.content(ui, bg);
+            } else {
+                self.content(ui);
+            }
+        });
 
         self.handle_screenshot(&ctx);
         // 재생 중이 아니어도 파일 감시는 계속한다.
-        if self.playing || self.screenshot.is_some() {
+        if self.playing || self.screenshot.is_some() || busy {
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(POLL);
@@ -535,6 +584,7 @@ impl Viewer {
             ui.selectable_value(&mut self.tab, Tab::Anim, "애니메이션");
             ui.selectable_value(&mut self.tab, Tab::Sheet, "시트 / 아틀라스");
             ui.selectable_value(&mut self.tab, Tab::Images, "그림");
+            ui.selectable_value(&mut self.tab, Tab::Model, "3D 모델");
             ui.separator();
             ui.label("배율");
             ui.add(egui::Slider::new(&mut self.zoom, 1..=16).suffix("x"));
@@ -580,16 +630,34 @@ impl Viewer {
             if src.error.is_some() {
                 text = text.color(Color32::from_rgb(0xe0, 0x60, 0x50));
             }
-            if ui.selectable_label(i == self.selected, text).clicked() {
+            if ui
+                .selectable_label(self.tab != Tab::Model && i == self.selected, text)
+                .clicked()
+            {
                 clicked = Some(i);
             }
         }
         if let Some(i) = clicked {
             self.selected = i;
             self.auto_tab = true;
+            if self.tab == Tab::Model {
+                self.tab = Tab::Anim;
+            }
         }
         if self.sources.is_empty() {
             ui.label("`.canvas` 파일이 없음");
+        }
+        ui.add_space(12.0);
+        ui.heading("3D 모델");
+        ui.label(
+            egui::RichText::new(self.view3d.dir().display().to_string())
+                .small()
+                .weak(),
+        );
+        ui.separator();
+        if self.view3d.list_ui(ui, self.tab == Tab::Model) {
+            self.tab = Tab::Model;
+            self.view3d.refresh();
         }
     }
 
@@ -625,7 +693,7 @@ impl Viewer {
             .show(ui, |ui| match tab {
                 Tab::Anim => anim_tab(ui, loaded, zoom, bg, clock, onion),
                 Tab::Sheet => sheet_tab(ui, loaded, zoom, bg),
-                Tab::Images => images_tab(ui, loaded, zoom, bg),
+                Tab::Images | Tab::Model => images_tab(ui, loaded, zoom, bg),
             });
     }
 }

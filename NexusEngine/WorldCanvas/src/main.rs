@@ -41,6 +41,12 @@ worldcanvas — 텍스트 원본(.canvas)으로 픽셀 스프라이트 시트를
                                                 참고 PNG 는 줄이고(--downscale)·색을 묶어(--colors) 잰다
   import  <시트.png> --cell WxH -o <원본.canvas> [--directions N] [--clip 상태:프레임:ms:loop|once]...
                                                 기존 PNG 를 원본 형식으로 가져오기
+
+3D 모델 (glTF 2.0 .glb — 블렌더·3ds Max 에서 열 수 있다. 형식은 MODEL_GUIDE.md)
+  model   <원본.model.ron>… [-o 파일.glb]       텍스트 원본(도형·뼈·키프레임)을 .glb 로 (기본: 같은 폴더 <이름>.glb)
+  blender <스크립트.py> [-o 파일.glb]           블렌더를 백그라운드로 돌려 스크립트가 만든 장면을 .glb 로
+                                                스크립트는 sys.argv 의 '--' 뒤 첫 인자를 출력 경로로 받는다
+                                                (tools/blender/template_model.py). 블렌더 위치: WORLDCANVAS_BLENDER
 ";
 
 fn main() -> ExitCode {
@@ -138,6 +144,8 @@ fn run(raw: &[String]) -> Result<()> {
         "import" => cmd_import(&args),
         "analyze" => cmd_analyze(&args),
         "profile" => cmd_profile(&args),
+        "model" => cmd_model(&args),
+        "blender" => cmd_blender(&args),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
             Ok(())
@@ -740,5 +748,113 @@ fn cmd_import(a: &Args) -> Result<()> {
     }
     write(Path::new(out), text.as_bytes())?;
     println!("{out}");
+    Ok(())
+}
+
+/// `x.model.ron` → `x.glb` (같은 폴더).
+fn glb_path_for(src: &Path) -> PathBuf {
+    let name = src.file_name().unwrap_or_default().to_string_lossy();
+    let stem = name
+        .strip_suffix(".model.ron")
+        .or_else(|| name.strip_suffix(".ron"))
+        .unwrap_or(&name);
+    src.with_file_name(format!("{stem}.glb"))
+}
+
+fn cmd_model(a: &Args) -> Result<()> {
+    let srcs: Vec<&str> = a.positional.iter().map(String::as_str).collect();
+    if srcs.is_empty() {
+        return Err(Error::new("원본(.model.ron)을 하나 이상 적는다"));
+    }
+    let out_flag = a.flag(&["-o", "--out"]);
+    if out_flag.is_some() && srcs.len() > 1 {
+        return Err(Error::new("-o 는 원본이 하나일 때만"));
+    }
+    for src in srcs {
+        let text = std::fs::read_to_string(src).map_err(|e| Error::new(format!("{src}: {e}")))?;
+        let built = worldcanvas::mesh3d::build(&text).map_err(|e| Error::new(format!("{src}:{e}")))?;
+        let out = out_flag.map_or_else(|| glb_path_for(Path::new(src)), PathBuf::from);
+        write(&out, &built.glb)?;
+        println!(
+            "{} — 삼각형 {} · 뼈 {} · 애니메이션 {} · {} 바이트",
+            out.display(),
+            built.triangles,
+            built.bones,
+            built.animations,
+            built.glb.len()
+        );
+    }
+    Ok(())
+}
+
+/// 블렌더 실행 파일 — `WORLDCANVAS_BLENDER`, PATH, 흔한 설치 위치 순.
+fn find_blender() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("WORLDCANVAS_BLENDER") {
+        return Some(PathBuf::from(p));
+    }
+    let exe = if cfg!(windows) { "blender.exe" } else { "blender" };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let p = dir.join(exe);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let roots = [
+        "C:/Program Files/Blender Foundation",
+        "/Applications/Blender.app/Contents/MacOS",
+        "/usr/bin",
+        "/snap/bin",
+    ];
+    let mut found: Vec<PathBuf> = roots
+        .iter()
+        .flat_map(|r| {
+            let r = Path::new(r);
+            let direct = std::iter::once(r.join(exe));
+            let versions = std::fs::read_dir(r)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(move |e| e.path().join(exe));
+            direct.chain(versions)
+        })
+        .filter(|p| p.is_file())
+        .collect();
+    // 이름순 마지막 = 대개 최신 버전.
+    found.sort();
+    found.pop()
+}
+
+fn cmd_blender(a: &Args) -> Result<()> {
+    let script = a.pos(0, "블렌더 스크립트(.py)")?;
+    let out = a.flag(&["-o", "--out"]).map_or_else(
+        || Path::new(script).with_extension("glb"),
+        PathBuf::from,
+    );
+    let blender = find_blender().ok_or_else(|| {
+        Error::new("블렌더를 찾지 못함 — 설치하거나 WORLDCANVAS_BLENDER=블렌더 실행 파일 경로 로 지정")
+    })?;
+    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| Error::new(format!("{}: {e}", dir.display())))?;
+    }
+    let out_abs = std::path::absolute(&out).unwrap_or_else(|_| out.clone());
+    let status = std::process::Command::new(&blender)
+        .args(["--background", "--factory-startup", "--python-exit-code", "1", "--python"])
+        .arg(script)
+        .arg("--")
+        .arg(&out_abs)
+        .status()
+        .map_err(|e| Error::new(format!("{} 실행 실패: {e}", blender.display())))?;
+    if !status.success() {
+        return Err(Error::new(format!("블렌더 스크립트 실패 ({status})")));
+    }
+    if !out_abs.is_file() {
+        return Err(Error::new(format!(
+            "스크립트가 {} 를 만들지 않음 — '--' 뒤 첫 인자로 내보냈는지 확인",
+            out_abs.display()
+        )));
+    }
+    println!("{}", out.display());
     Ok(())
 }
