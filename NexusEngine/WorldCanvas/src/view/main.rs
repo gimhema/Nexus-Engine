@@ -269,26 +269,27 @@ impl Viewer {
             .unwrap_or(0);
     }
 
-    /// 바뀐 원본을 다시 읽는다.
+    /// 선택된 원본만 바뀐 경우 다시 읽는다 (폴더 내 다른 파일은 선택할 때 지연 로드해 시작 속도 대폭 단축).
     fn refresh(&mut self, ctx: &egui::Context) {
-        for src in &mut self.sources {
-            // 원본과 그것이 `use` 하는 공용 팔레트 중 가장 늦게 바뀐 시각.
-            let modified = std::iter::once(src.path.clone())
-                .chain(parse::dependencies(&src.path))
-                .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
-                .max();
-            if modified.is_some() && modified == src.modified {
-                continue;
+        let Some(src) = self.sources.get_mut(self.selected) else {
+            return;
+        };
+        // 원본과 그것이 `use` 하는 공용 팔레트 중 가장 늦게 바뀐 시각.
+        let modified = std::iter::once(src.path.clone())
+            .chain(parse::dependencies(&src.path))
+            .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+            .max();
+        if src.loaded.is_some() && modified.is_some() && modified == src.modified {
+            return;
+        }
+        src.modified = modified;
+        match load(ctx, &src.path, modified) {
+            Ok(mut l) => {
+                l.set_mode(ctx, self.mode);
+                src.loaded = Some(l);
+                src.error = None;
             }
-            src.modified = modified;
-            match load(ctx, &src.path) {
-                Ok(mut l) => {
-                    l.set_mode(ctx, self.mode);
-                    src.loaded = Some(l);
-                    src.error = None;
-                }
-                Err(e) => src.error = Some(e),
-            }
+            Err(e) => src.error = Some(e),
         }
     }
 
@@ -334,15 +335,88 @@ impl Viewer {
     }
 }
 
-/// 원본을 읽어 텍스처까지 만든다.
-fn load(ctx: &egui::Context, path: &Path) -> Result<Loaded, String> {
+/// 이미 빌드된 최신 시트 PNG 가 원본보다 새것이면 즉시 잘라 읽어 뷰어 시작·전환을 0.1초로 단축한다.
+fn try_load_cached_sheet(
+    ctx: &egui::Context,
+    path: &Path,
+    doc: &Document,
+    source_modified: Option<SystemTime>,
+) -> Option<Loaded> {
+    let sheet = doc.sheet.as_ref()?;
+    let output = doc.output.as_ref()?;
+    let png_path = path.parent().unwrap_or(Path::new("")).join(&output.image);
+    let png_mod = std::fs::metadata(&png_path).and_then(|m| m.modified()).ok()?;
+    if let Some(src_mod) = source_modified
+        && png_mod < src_mod
+    {
+        return None;
+    }
+    let bytes = std::fs::read(&png_path).ok()?;
+    let composite_rgba = export::decode_png(&bytes).ok()?;
+    let (cw, ch) = doc.cell;
+    if cw == 0
+        || ch == 0
+        || composite_rgba.width != sheet.columns() * cw
+        || composite_rgba.height != sheet.rows() * ch
+    {
+        return None;
+    }
+
+    let key = path.display().to_string();
+    let (mut images, mut ghosts, mut rgba) = (HashMap::new(), HashMap::new(), HashMap::new());
+    for (k, clip) in sheet.clips.iter().enumerate() {
+        for (d, row) in clip.rows.iter().enumerate() {
+            let sy = (sheet.clip_row(k) + d as u32) * ch;
+            for (col, name) in row.iter().enumerate() {
+                if rgba.contains_key(name) {
+                    continue;
+                }
+                let sx = col as u32 * cw;
+                let mut cell = Rgba8::new(cw, ch);
+                for y in 0..ch {
+                    let src_off = ((sy + y) as usize * composite_rgba.width as usize + sx as usize) * 4;
+                    let dst_off = (y as usize * cw as usize) * 4;
+                    let len = cw as usize * 4;
+                    cell.data[dst_off..dst_off + len]
+                        .copy_from_slice(&composite_rgba.data[src_off..src_off + len]);
+                }
+                images.insert(name.clone(), texture(ctx, &format!("{key}#{name}"), &cell));
+                ghosts.insert(
+                    name.clone(),
+                    texture(ctx, &format!("{key}#{name}~"), &preview::ghost_image(&cell)),
+                );
+                rgba.insert(name.clone(), cell);
+            }
+        }
+    }
+    let composite = Some(texture(ctx, &key, &composite_rgba));
+    Some(Loaded {
+        doc: doc.clone(),
+        images,
+        ghosts,
+        composite,
+        placed: Vec::new(),
+        rgba,
+        composite_rgba: Some(composite_rgba),
+        mode: Mode::Color,
+        key,
+    })
+}
+
+/// 원본을 읽어 텍스처까지 만든다 (최신 빌드 PNG 가 있으면 즉시 로드, 없으면 멀티스레드 병렬 렌더).
+fn load(ctx: &egui::Context, path: &Path, source_modified: Option<SystemTime>) -> Result<Loaded, String> {
     let doc = parse::parse_file(path).map_err(|e| e.to_string())?;
-    let mut r = Resolver::new(&doc);
+    if let Some(cached) = try_load_cached_sheet(ctx, path, &doc, source_modified) {
+        return Ok(cached);
+    }
+    let resolved = Resolver::resolve_all_parallel(&doc).map_err(|e| e.to_string())?;
     let key = path.display().to_string();
     let (mut images, mut ghosts, mut rgba) = (HashMap::new(), HashMap::new(), HashMap::new());
     for img in &doc.images {
-        let bm = r.get(&img.name).map_err(|e| e.to_string())?;
-        let pixels = export::bitmap_rgba(&bm, &doc.palette);
+        let bm = resolved
+            .get(&img.name)
+            .ok_or_else(|| format!("`{}` 이(가) 없음", img.name))?;
+        let pixels = export::bitmap_rgba(bm, &doc.palette);
         images.insert(
             img.name.clone(),
             texture(ctx, &format!("{key}#{}", img.name), &pixels),
@@ -368,11 +442,15 @@ fn load(ctx: &egui::Context, path: &Path) -> Result<Loaded, String> {
             (Some(img), Vec::new())
         }
         (_, Some(atlas)) => {
-            let (img, placed) = export::build_atlas(&doc, atlas).map_err(|e| e.to_string())?;
+            let (img, placed) =
+                export::build_atlas_from_map(&doc, atlas, &resolved).map_err(|e| e.to_string())?;
             (Some(img), placed)
         }
         (Some(_), None) => (
-            Some(export::build_sheet(&doc).map_err(|e| e.to_string())?),
+            Some(
+                export::build_sheet_from_map(&doc, &resolved, |_| true)
+                    .map_err(|e| e.to_string())?,
+            ),
             Vec::new(),
         ),
         (None, None) => (None, Vec::new()),
@@ -401,7 +479,11 @@ fn texture(ctx: &egui::Context, name: &str, img: &Rgba8) -> TextureHandle {
 impl eframe::App for Viewer {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.last_poll.elapsed() >= POLL || self.frames == 0 {
+        let need_load = self
+            .sources
+            .get(self.selected)
+            .is_some_and(|s| s.loaded.is_none() && s.error.is_none());
+        if self.last_poll.elapsed() >= POLL || self.frames == 0 || need_load {
             self.last_poll = Instant::now();
             self.rescan();
             self.refresh(&ctx);

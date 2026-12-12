@@ -166,6 +166,13 @@ pub fn dependencies(path: &Path) -> Vec<PathBuf> {
                     out.push(dep.clone());
                     todo.push(dep);
                 }
+            } else if let Some(rest) = text.strip_prefix("image ")
+                && let Some(first) = rest.split_whitespace().next()
+            {
+                let dep = dir.join(first);
+                if !out.contains(&dep) && out.len() < 64 {
+                    out.push(dep);
+                }
             }
         }
     }
@@ -240,6 +247,7 @@ fn parse_in(src: &str, dir: Option<PathBuf>) -> Result<Document> {
     // frame 이 없는 문서(부품만 모은 아틀라스)는 cell 이 필요 없다.
     doc.cell = cell.unwrap_or((0, 0));
     doc.palette = palette.unwrap_or_default();
+    doc.base_dir = p.dir;
     validate(&doc)?;
     Ok(doc)
 }
@@ -965,6 +973,116 @@ fn parse_vector(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::ve
     Ok(VectorBlock { cmds })
 }
 
+/// `deform` … `end` — 2D RGBA 연속 변형 ([`crate::deform`]).
+fn parse_deform(p: &mut Parser<'_>, l: Line<'_>, w: &[&str]) -> Result<crate::deform::DeformBlock> {
+    use crate::deform::{DeformBlock, DeformCmd, fixed};
+    arity(&l, w, 1, "deform")?;
+    let mut cmds = Vec::new();
+    while let Some(inner) = p.block_line(l, "deform")? {
+        let iw = inner.words();
+        let num = |s: &str| fixed(s).ok_or_else(|| inner.err(format!("수가 아님: {s}")));
+        match iw[0] {
+            "pivot" => {
+                arity(&inner, &iw, 3, "pivot <px> <py>")?;
+                cmds.push(DeformCmd::Pivot {
+                    px: num(iw[1])?,
+                    py: num(iw[2])?,
+                });
+            }
+            "breathe" => {
+                arity(&inner, &iw, 5, "breathe <y_top> <y_bot> <dy> <sx%>")?;
+                cmds.push(DeformCmd::Breathe {
+                    y_top: num(iw[1])?,
+                    y_bot: num(iw[2])?,
+                    dy: num(iw[3])?,
+                    sx: num(iw[4])?,
+                });
+            }
+            "head" => {
+                arity(&inner, &iw, 8, "head <cx> <cy> <rx> <ry> <deg> <dx> <dy>")?;
+                cmds.push(DeformCmd::Head {
+                    cx: num(iw[1])?,
+                    cy: num(iw[2])?,
+                    rx: num(iw[3])?,
+                    ry: num(iw[4])?,
+                    deg: num(iw[5])?,
+                    dx: num(iw[6])?,
+                    dy: num(iw[7])?,
+                });
+            }
+            "sway" => {
+                if !(6..=7).contains(&iw.len()) {
+                    return Err(inner.err("형식: sway <y0> <y1> <amp_x> <amp_y> <phase> [side_min_dx]"));
+                }
+                cmds.push(DeformCmd::Sway {
+                    y0: num(iw[1])?,
+                    y1: num(iw[2])?,
+                    amp_x: num(iw[3])?,
+                    amp_y: num(iw[4])?,
+                    phase: num(iw[5])?,
+                    side_min_dx: if iw.len() == 7 { num(iw[6])? } else { 0 },
+                });
+            }
+            "wave" => {
+                arity(&inner, &iw, 7, "wave <cx> <cy> <rx> <ry> <dx> <dy>")?;
+                cmds.push(DeformCmd::Wave {
+                    cx: num(iw[1])?,
+                    cy: num(iw[2])?,
+                    rx: num(iw[3])?,
+                    ry: num(iw[4])?,
+                    dx: num(iw[5])?,
+                    dy: num(iw[6])?,
+                });
+            }
+            "body" => {
+                arity(&inner, &iw, 6, "body <dx> <dy> <lean_deg> <sx%> <sy%>")?;
+                cmds.push(DeformCmd::Body {
+                    dx: num(iw[1])?,
+                    dy: num(iw[2])?,
+                    lean_deg: num(iw[3])?,
+                    sx: num(iw[4])?,
+                    sy: num(iw[5])?,
+                });
+            }
+            "stride" => {
+                if !(8..=9).contains(&iw.len()) {
+                    return Err(inner.err(
+                        "형식: stride <hip_y> <foot_y> <l_dx> <l_dy> <r_dx> <r_dy> <split_x> [max_x]",
+                    ));
+                }
+                cmds.push(DeformCmd::Stride {
+                    hip_y: num(iw[1])?,
+                    foot_y: num(iw[2])?,
+                    l_dx: num(iw[3])?,
+                    l_dy: num(iw[4])?,
+                    r_dx: num(iw[5])?,
+                    r_dy: num(iw[6])?,
+                    split_x: num(iw[7])?,
+                    max_x: if iw.len() == 9 { num(iw[8])? } else { 0 },
+                });
+            }
+            "limb" => {
+                arity(&inner, &iw, 8, "limb <cx> <cy> <rx> <ry> <deg> <dx> <dy>")?;
+                cmds.push(DeformCmd::Limb {
+                    cx: num(iw[1])?,
+                    cy: num(iw[2])?,
+                    rx: num(iw[3])?,
+                    ry: num(iw[4])?,
+                    deg: num(iw[5])?,
+                    dx: num(iw[6])?,
+                    dy: num(iw[7])?,
+                });
+            }
+            other => {
+                return Err(inner.err(format!(
+                    "deform 명령은 pivot·breathe·head·sway·wave·body·stride·limb 중 하나: {other}"
+                )));
+            }
+        }
+    }
+    Ok(DeformBlock { cmds })
+}
+
 fn parse_op(p: &mut Parser<'_>, l: Line<'_>) -> Result<Op> {
     let w = l.words();
     let op = match w[0] {
@@ -1148,6 +1266,26 @@ fn parse_op(p: &mut Parser<'_>, l: Line<'_>) -> Result<Op> {
         }
         "model" => Op::Model(parse_model(p, l, &w)?),
         "vector" => Op::Vector(parse_vector(p, l, &w)?),
+        "image" => {
+            // image <경로> [x y [w h]]
+            let (x, y, size) = match w.len() {
+                2 => (0, 0, None),
+                4 => (int(&l, w[2])?, int(&l, w[3])?, None),
+                6 => (
+                    int(&l, w[2])?,
+                    int(&l, w[3])?,
+                    Some((positive(&l, w[4])?, positive(&l, w[5])?)),
+                ),
+                _ => return Err(l.err("형식: image <경로.png> [<x> <y> [<가로> <세로>]]")),
+            };
+            Op::Image(crate::deform::ImageOp {
+                path: w[1].to_owned(),
+                x,
+                y,
+                size,
+            })
+        }
+        "deform" => Op::Deform(parse_deform(p, l, &w)?),
         "mask" => {
             if w.len() != 2 {
                 return Err(l.err("형식: mask <색들> … end"));

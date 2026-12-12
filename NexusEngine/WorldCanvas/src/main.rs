@@ -279,7 +279,8 @@ fn cmd_show(a: &Args) -> Result<()> {
 
 fn cmd_preview(a: &Args) -> Result<()> {
     let path = a.pos(0, "원본 파일")?;
-    let doc = load(path)?;
+    let tag = |e: Error| Error::new(format!("{path}:{e}"));
+    let doc = parse_file(Path::new(path)).map_err(tag)?;
     let scale = match a.flag(&["--scale"]) {
         Some(s) => s
             .parse()
@@ -506,7 +507,8 @@ fn cmd_verify(a: &Args) -> Result<()> {
 
 fn cmd_build(a: &Args) -> Result<()> {
     let path = a.pos(0, "원본 파일")?;
-    let doc = load(path)?;
+    let tag = |e: Error| Error::new(format!("{path}:{e}"));
+    let doc = parse_file(Path::new(path)).map_err(tag)?;
     let output = doc
         .output
         .as_ref()
@@ -519,7 +521,6 @@ fn cmd_build(a: &Args) -> Result<()> {
         None => dir.join(p),
     };
     let image_path = place(&output.image);
-    let tag = |e: Error| Error::new(format!("{path}:{e}"));
 
     if doc.tiles.is_some() {
         let img = world::build_tileset(&doc).map_err(tag)?;
@@ -565,24 +566,26 @@ fn cmd_build(a: &Args) -> Result<()> {
         Some(r) => r.clone(),
         None => export::relative(&image_path, sheet_path.parent().unwrap_or(Path::new(""))),
     };
-    let img: Rgba8 = export::build_sheet(&doc).map_err(tag)?;
+    let resolved = Resolver::resolve_all_parallel(&doc).map_err(tag)?;
+    let img: Rgba8 = export::build_sheet_from_map(&doc, &resolved, |_| true).map_err(tag)?;
     let source = Path::new(path)
         .file_name()
         .unwrap_or_default()
         .to_string_lossy();
     write(&image_path, &export::encode_png(&img)?)?;
     // 발광 마스크 — 팔레트에 glow 가 있으면 `<그림>.emissive.png` 를 옆에
-    let emissive_ref = match export::build_emissive(&doc).map_err(tag)? {
-        Some(glow) => {
-            let glow_path = export::emissive_path(&image_path);
-            write(&glow_path, &export::encode_png(&glow)?)?;
-            println!("{}", glow_path.display());
-            Some(export::relative(
-                &glow_path,
-                sheet_path.parent().unwrap_or(Path::new("")),
-            ))
-        }
-        None => None,
+    let emissive_ref = if !doc.palette.glow().is_empty() {
+        let glow =
+            export::build_sheet_from_map(&doc, &resolved, |k| doc.palette.is_glow(k)).map_err(tag)?;
+        let glow_path = export::emissive_path(&image_path);
+        write(&glow_path, &export::encode_png(&glow)?)?;
+        println!("{}", glow_path.display());
+        Some(export::relative(
+            &glow_path,
+            sheet_path.parent().unwrap_or(Path::new("")),
+        ))
+    } else {
+        None
     };
     write(
         &sheet_path,

@@ -11,6 +11,7 @@
 pub mod analyze;
 pub mod bitmap;
 pub mod color;
+pub mod deform;
 pub mod doc;
 pub mod error;
 pub mod export;

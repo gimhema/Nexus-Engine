@@ -4,6 +4,7 @@ members = [
     "crates/nexus-assets",
     "crates/nexus-audio",
     "crates/nexus-core",
+    "crates/nexus-drive",
     "crates/nexus-platform",
     "crates/nexus-render",
     "crates/nexus-render-wgpu",
@@ -23,6 +24,7 @@ rust-version = "1.95"
 nexus-assets     = { path = "crates/nexus-assets" }
 nexus-audio      = { path = "crates/nexus-audio" }
 nexus-core       = { path = "crates/nexus-core" }
+nexus-drive      = { path = "crates/nexus-drive" }
 nexus-platform   = { path = "crates/nexus-platform" }
 nexus-render     = { path = "crates/nexus-render" }
 nexus-render-wgpu = { path = "crates/nexus-render-wgpu" }
@@ -52,6 +54,14 @@ ron               = "0.12"
 #   unicode-xid-ident: 한글 식별자 허용 (끄면 문법 오류)
 #   f32_float: FLOAT = f32 — sim 의 f32 와 같아야 결정성이 깨지지 않는다
 #   no_time: timestamp() 제거 — 벽시계는 결정성을 깬다
+# 애셋 드라이브 (구글 드라이브). nexus-drive 만 쓴다 — 시스템 패키지가 필요 없도록 rustls 기반.
+ureq              = "3"
+serde_json        = "1"
+sha2              = "0.10"
+md-5              = "0.10"
+base64            = "0.22"
+getrandom         = "0.3"
+webbrowser        = "1"
 rhai              = { version = "1.26", features = ["unicode-xid-ident", "f32_float", "no_time"] }
 
 # 워크스페이스 공통 린트. 크레이트별 개별 설정은 두지 않는다.

@@ -5,6 +5,7 @@
 //! 결과 픽셀은 [`crate::resolve`] 가 계산한다.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use crate::color::Palette;
 
@@ -30,6 +31,8 @@ pub struct Document {
     /// 맵 조각 — 한 글자가 한 칸. 문자의 뜻은 [`Self::tiles`].
     pub maps: Vec<MapDef>,
     pub output: Option<OutputDef>,
+    /// 원본 파일이 놓인 폴더 — `image` 등 상대 경로 참조 기준.
+    pub base_dir: Option<PathBuf>,
 }
 
 impl Document {
@@ -172,6 +175,10 @@ pub enum Op {
     Model(crate::model::Model),
     /// 2D 안티에일리어싱 벡터 드로잉 — [`crate::vector`].
     Vector(crate::vector::VectorBlock),
+    /// 외부 PNG 이미지를 RGBA 레이어에 합성 — [`crate::deform`].
+    Image(crate::deform::ImageOp),
+    /// 2D RGBA 레이어 연속 변형 (호흡·머리 끄덕임·바람 물결) — [`crate::deform`].
+    Deform(crate::deform::DeformBlock),
     /// 왼쪽 절반을 오른쪽에 좌우 대칭으로 복사한다. 가로가 홀수면 가운데 열은 그대로.
     Mirror,
     /// `(x, y, 가로, 세로)` 사각형에 내접하는 채운 타원.
@@ -285,6 +292,8 @@ impl Op {
             | Self::Light { .. }
             | Self::Model(_)
             | Self::Vector(_)
+            | Self::Image(_)
+            | Self::Deform(_)
             | Self::Pattern { .. } => Vec::new(),
         }
     }
@@ -407,6 +416,8 @@ impl fmt::Display for Op {
                 write!(f, "speckle {} {} {percent} {seed}", ch(a), ch(b))
             }
             Self::Vector(vb) => write!(f, "{vb}"),
+            Self::Image(im) => write!(f, "{im}"),
+            Self::Deform(df) => write!(f, "{df}"),
         }
     }
 }

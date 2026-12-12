@@ -3,10 +3,10 @@
 //! 한 번 계산한 그림은 캐시한다 — 걷기 프레임 여럿이 같은 바탕을 쓰는 게 보통이다.
 //! 바탕·스탬프가 돌고 돌면(`a = b`, `b = a`) 오류로 끊는다.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::bitmap::Bitmap;
-use crate::doc::{Document, Op};
+use crate::doc::{Document, ImageKind, Op};
 use crate::error::{Error, Result};
 
 #[derive(Debug)]
@@ -34,6 +34,103 @@ impl<'a> Resolver<'a> {
             stack: Vec::new(),
             soft,
         }
+    }
+
+    /// 문서의 모든 그림을 병렬로 계산한다 (의존 부품·바탕을 먼저 푼 뒤 독립 프레임들을 멀티스레드로 렌더).
+    pub fn resolve_all_parallel(doc: &'a Document) -> Result<HashMap<String, Bitmap>> {
+        fn collect_deps<'b>(ops: &'b [crate::doc::OpAt], deps: &mut HashSet<&'b str>) {
+            for at in ops {
+                match &at.op {
+                    Op::Stamp { name, .. }
+                    | Op::StampRot { name, .. }
+                    | Op::Pattern { name, .. } => {
+                        deps.insert(name.as_str());
+                    }
+                    Op::Model(m) => {
+                        for d in &m.decals {
+                            deps.insert(d.part.as_str());
+                        }
+                    }
+                    Op::Mask { ops, .. } => collect_deps(ops, deps),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut prereqs: HashSet<&str> = HashSet::new();
+        for img in &doc.images {
+            if img.kind == ImageKind::Part {
+                prereqs.insert(img.name.as_str());
+            }
+            if let Some(base) = &img.base {
+                prereqs.insert(base.as_str());
+            }
+            collect_deps(&img.ops, &mut prereqs);
+        }
+
+        // 1단계: 부품·바탕·스탬프 대상 등 선행 그림을 순차 계산 (순환 참조·오류 검출 보존).
+        let mut base_resolver = Self::new(doc);
+        for img in &doc.images {
+            if prereqs.contains(img.name.as_str()) {
+                base_resolver.get(&img.name)?;
+            }
+        }
+
+        let remaining: Vec<&str> = doc
+            .images
+            .iter()
+            .filter(|img| !base_resolver.done.contains_key(&img.name))
+            .map(|img| img.name.as_str())
+            .collect();
+
+        if remaining.len() <= 2 {
+            for name in remaining {
+                base_resolver.get(name)?;
+            }
+            return Ok(base_resolver.done);
+        }
+
+        // 2단계: 남은 독립 프레임들을 가용 CPU 스레드 수만큼 병렬 렌더.
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(remaining.len())
+            .max(1);
+        let chunk_size = remaining.len().div_ceil(threads);
+        let shared = &base_resolver.done;
+        let soft = &base_resolver.soft;
+
+        let mut merged = base_resolver.done.clone();
+        let results: Vec<Result<Vec<(String, Bitmap)>>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for chunk in remaining.chunks(chunk_size) {
+                handles.push(s.spawn(move || {
+                    let mut local = Self {
+                        doc,
+                        done: shared.clone(),
+                        stack: Vec::new(),
+                        soft: soft.clone(),
+                    };
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &name in chunk {
+                        let bm = local.get(name)?;
+                        out.push((name.to_owned(), bm));
+                    }
+                    Ok(out)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("worker panicked"))
+                .collect()
+        });
+
+        for res in results {
+            for (name, bm) in res? {
+                merged.insert(name, bm);
+            }
+        }
+        Ok(merged)
     }
 
     /// 이름의 최종 그림.
@@ -119,12 +216,20 @@ impl<'a> Resolver<'a> {
                 crate::model::render_with_decals(bm, &self.doc.palette, m, &ramps, &decal_maps);
             }
             Op::Vector(vb) => crate::vector::render(bm, &self.doc.palette, vb),
+            Op::Image(im) => {
+                crate::deform::render_image(bm, &self.doc.palette, self.doc.base_dir.as_deref(), im)?;
+            }
+            Op::Deform(df) => crate::deform::render_deform(bm, &self.doc.palette, df),
             Op::Mirror => bm.mirror(),
             Op::Ellipse { x, y, w, h, c } => bm.ellipse(*x, *y, *w, *h, *c),
             Op::Poly { c, points } => bm.poly(points, *c),
             Op::Stamp { name, x, y } => {
                 let src = self.get(name)?;
-                bm.stamp(&src, *x, *y, &self.soft);
+                if src.has_rgba() || bm.has_rgba() {
+                    bm.stamp_rgba(&src, *x, *y, &self.doc.palette);
+                } else {
+                    bm.stamp(&src, *x, *y, &self.soft);
+                }
             }
             Op::StampRot {
                 name,

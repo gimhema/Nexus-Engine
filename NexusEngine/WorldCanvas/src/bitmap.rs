@@ -272,6 +272,52 @@ impl Bitmap {
         }
     }
 
+    /// 32비트 RGBA 레이어를 가진 비트맵을 `(x, y)` 에 알파 합성한다.
+    pub fn stamp_rgba(&mut self, src: &Self, x: i32, y: i32, pal: &Palette) {
+        let (bw, bh) = (self.w as i32, self.h as i32);
+        let dst = self.ensure_rgba(pal);
+        for sy in 0..src.h as i32 {
+            let dy = y + sy;
+            if dy < 0 || dy >= bh {
+                continue;
+            }
+            for sx in 0..src.w as i32 {
+                let dx = x + sx;
+                if dx < 0 || dx >= bw {
+                    continue;
+                }
+                let Some(sp) = src.pixel_rgba(sx as u32, sy as u32, pal) else {
+                    continue;
+                };
+                if sp[3] == 0 {
+                    continue;
+                }
+                let idx = dy as usize * bw as usize + dx as usize;
+                let dp = dst[idx];
+                let sa = sp[3] as f32 / 255.0;
+                if sa >= 1.0 {
+                    dst[idx] = sp;
+                } else {
+                    let da = dp[3] as f32 / 255.0;
+                    let oa = sa + da * (1.0 - sa);
+                    if oa > 1e-6 {
+                        let mix = |sc: u8, dc: u8| -> u8 {
+                            ((sc as f32 * sa + dc as f32 * da * (1.0 - sa)) / oa)
+                                .round()
+                                .clamp(0.0, 255.0) as u8
+                        };
+                        dst[idx] = [
+                            mix(sp[0], dp[0]),
+                            mix(sp[1], dp[1]),
+                            mix(sp[2], dp[2]),
+                            (oa * 255.0).round().clamp(0.0, 255.0) as u8,
+                        ];
+                    }
+                }
+            }
+        }
+    }
+
     fn put_over(&mut self, x: i32, y: i32, c: u8, soft: &[u8]) {
         if soft.contains(&c) && self.get(x, y).is_some_and(|d| d != TRANSPARENT) {
             return;

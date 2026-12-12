@@ -9,6 +9,7 @@ default-run = "world-editor"
 nexus-assets.workspace   = true
 nexus-audio.workspace    = true
 nexus-core.workspace     = true
+nexus-drive.workspace    = true
 nexus-platform.workspace = true
 nexus-render.workspace   = true
 nexus-sim.workspace      = true

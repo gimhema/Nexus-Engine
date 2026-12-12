@@ -54,6 +54,9 @@ pub(crate) struct ProjectFile {
     /// 캐릭터 컨셉 — 캐릭터 만들기에서 고를 수 있는 체형(템플릿). 적지 않으면 전부.
     #[serde(default, skip_serializing_if = "is_any_character")]
     pub(crate) characters: CharacterConcept,
+    /// 애셋 드라이브의 루트 폴더 이름 — 구글 드라이브에서 이 이름의 폴더 아래만 다룬다. 적지 않으면 `WorldAssets`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) drive_root: Option<String>,
 }
 
 /// 게임의 캐릭터 컨셉 — 캐릭터 만들기가 보여 줄 종이 인형 템플릿을 고른다 (`appearance::Catalog`).
@@ -521,6 +524,7 @@ impl Default for Levels {
                 name: String::new(),
                 startup_level: String::new(),
                 characters: CharacterConcept::Any,
+                drive_root: None,
             },
             levels: BTreeMap::new(),
         }

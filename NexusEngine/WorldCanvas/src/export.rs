@@ -4,6 +4,7 @@
 //! 배치 규칙도 엔진과 같다 — **행 = 클립 시작 행 + 방향, 열 = 프레임.**
 //! 클립은 적은 순서대로 `directions` 행씩 차지한다.
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::bitmap::Bitmap;
@@ -117,35 +118,58 @@ pub fn build_emissive(doc: &Document) -> Result<Option<Rgba8>> {
     build_sheet_with(doc, |k| doc.palette.is_glow(k)).map(Some)
 }
 
-fn build_sheet_with(doc: &Document, keep: impl Fn(u8) -> bool + Copy) -> Result<Rgba8> {
+/// 이미 계산된 비트맵 맵에서 시트 한 장을 조립한다 (중복 렌더 방지용).
+pub fn build_sheet_from_map(
+    doc: &Document,
+    resolved: &HashMap<String, Bitmap>,
+    keep: impl Fn(u8) -> bool + Copy,
+) -> Result<Rgba8> {
     let sheet = doc
         .sheet
         .as_ref()
         .ok_or_else(|| Error::new("sheet 블록이 없어 시트를 만들 수 없음"))?;
     let (cw, ch) = doc.cell;
     let mut out = Rgba8::new(sheet.columns() * cw, sheet.rows() * ch);
-    let mut r = Resolver::new(doc);
     for (k, clip) in sheet.clips.iter().enumerate() {
         for (d, row) in clip.rows.iter().enumerate() {
             let sheet_row = sheet.clip_row(k) + d as u32;
             for (col, name) in row.iter().enumerate() {
-                let bm = r.get(name)?;
-                out.draw_only(&bm, &doc.palette, col as u32 * cw, sheet_row * ch, keep);
+                let bm = resolved
+                    .get(name)
+                    .ok_or_else(|| Error::new(format!("`{name}` 이(가) 없음")))?;
+                out.draw_only(bm, &doc.palette, col as u32 * cw, sheet_row * ch, keep);
             }
         }
     }
     Ok(out)
 }
 
-/// 아틀라스 한 장과 그림별 자리.
-pub fn build_atlas(doc: &Document, atlas: &AtlasDef) -> Result<(Rgba8, Vec<Placed>)> {
+fn build_sheet_with(doc: &Document, keep: impl Fn(u8) -> bool + Copy) -> Result<Rgba8> {
+    let resolved = Resolver::resolve_all_parallel(doc)?;
+    build_sheet_from_map(doc, &resolved, keep)
+}
+
+/// 아틀라스 한 장과 그림별 자리 (이미 계산된 비트맵 맵에서 조립).
+pub fn build_atlas_from_map(
+    doc: &Document,
+    atlas: &AtlasDef,
+    resolved: &HashMap<String, Bitmap>,
+) -> Result<(Rgba8, Vec<Placed>)> {
     let (placed, w, h) = atlas.place(doc);
     let mut out = Rgba8::new(w, h);
-    let mut r = Resolver::new(doc);
     for p in &placed {
-        out.draw(&r.get(&p.name)?, &doc.palette, p.x, p.y);
+        let bm = resolved
+            .get(&p.name)
+            .ok_or_else(|| Error::new(format!("`{}` 이(가) 없음", p.name)))?;
+        out.draw(bm, &doc.palette, p.x, p.y);
     }
     Ok((out, placed))
+}
+
+/// 아틀라스 한 장과 그림별 자리.
+pub fn build_atlas(doc: &Document, atlas: &AtlasDef) -> Result<(Rgba8, Vec<Placed>)> {
+    let resolved = Resolver::resolve_all_parallel(doc)?;
+    build_atlas_from_map(doc, atlas, &resolved)
 }
 
 /// 결과 그림 — 시트든 아틀라스든 타일셋이든.
@@ -161,10 +185,7 @@ pub fn build_image(doc: &Document) -> Result<Rgba8> {
 
 /// 모든 그림을 한 번씩 계산해 본다 — `check` 용.
 pub fn resolve_all(doc: &Document) -> Result<()> {
-    let mut r = Resolver::new(doc);
-    for img in &doc.images {
-        r.get(&img.name)?;
-    }
+    let _ = Resolver::resolve_all_parallel(doc)?;
     Ok(())
 }
 

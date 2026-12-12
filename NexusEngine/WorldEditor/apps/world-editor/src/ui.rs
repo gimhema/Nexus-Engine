@@ -240,6 +240,7 @@ pub(crate) struct UiActions {
     open_trigger_editor: bool,
     open_economy: bool,
     open_storyboard: bool,
+    open_asset_drive: bool,
     /// 게임 규칙 설정 창을 연다 (UI 내부에서 소비).
     open_rules: bool,
     /// 팔레트 창에서 고른 그림 조각 — 편집기가 `terrain.ron` 에 추가하고 붓으로 삼는다.
@@ -299,6 +300,8 @@ pub(crate) struct EditorUi {
     trigger_editor: crate::trigger_editor::TriggerEditor,
     economy: crate::economy::EconomyManager,
     storyboard: crate::storyboard::StoryboardWindow,
+    /// 애셋 드라이브 (구글 드라이브 연동).
+    asset_drive: crate::asset_drive::AssetDrive,
 }
 
 /// 존 열기 / 다른 이름으로 저장 창.
@@ -374,6 +377,7 @@ impl EditorUi {
             trigger_editor: crate::trigger_editor::TriggerEditor::default(),
             economy: crate::economy::EconomyManager::default(),
             storyboard: crate::storyboard::StoryboardWindow::default(),
+            asset_drive: crate::asset_drive::AssetDrive::default(),
         }
     }
 
@@ -409,6 +413,10 @@ impl EditorUi {
 
     pub(crate) fn economy_mut(&mut self) -> &mut crate::economy::EconomyManager {
         &mut self.economy
+    }
+
+    pub(crate) fn asset_drive_mut(&mut self) -> &mut crate::asset_drive::AssetDrive {
+        &mut self.asset_drive
     }
 
     pub(crate) fn storyboard_mut(&mut self) -> &mut crate::storyboard::StoryboardWindow {
@@ -543,6 +551,7 @@ impl EditorUi {
         let trigger_editor = &mut self.trigger_editor;
         let economy = &mut self.economy;
         let storyboard = &mut self.storyboard;
+        let asset_drive = &mut self.asset_drive;
 
         let output = self.ctx.run_ui(raw, |ui| {
             if !model.game {
@@ -559,6 +568,9 @@ impl EditorUi {
             }
             if std::mem::take(&mut actions.open_economy) {
                 economy.open();
+            }
+            if std::mem::take(&mut actions.open_asset_drive) {
+                asset_drive.open();
             }
             if std::mem::take(&mut actions.open_storyboard) {
                 storyboard.open();
@@ -598,6 +610,10 @@ impl EditorUi {
             economy.show(ui);
             storyboard.show(ui);
             trash.show(ui.ctx());
+            asset_drive.show(ui.ctx());
+            if asset_drive.take_changed() {
+                content.refresh();
+            }
             if actions.toggle_content {
                 content.toggle();
             }
@@ -821,6 +837,14 @@ fn menu_bar(ui: &mut egui::Ui, model: &UiModel<'_>, actions: &mut UiActions) {
                     .clicked()
                 {
                     actions.screenshot = true;
+                }
+                ui.separator();
+                if ui
+                    .button("애셋 드라이브…")
+                    .on_hover_text("구글 드라이브의 애셋 폴더와 assets/ 를 비교하고 받거나 올린다")
+                    .clicked()
+                {
+                    actions.open_asset_drive = true;
                 }
             });
             ui.menu_button("편집", |ui| {

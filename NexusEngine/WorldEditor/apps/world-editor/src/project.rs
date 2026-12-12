@@ -253,7 +253,7 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 /// 사용자 설정 폴더 — 의존성을 늘리지 않으려고 OS 규약을 직접 따른다.
-fn config_dir() -> Option<PathBuf> {
+pub(crate) fn config_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Nexus"))
     } else {

@@ -190,6 +190,12 @@
     <Filter Include="헤더 파일\protocol_shared\Packets">
       <UniqueIdentifier>{6AA8D490-366D-43B4-BC93-0A9E55E7E781}</UniqueIdentifier>
     </Filter>
+    <Filter Include="소스 파일\Resource">
+      <UniqueIdentifier>{c4b3578c-7420-47d0-8c9d-f81f81e0af2b}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="헤더 파일\Resource">
+      <UniqueIdentifier>{fa425e1b-8304-4019-b1de-392596dd7f26}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp">
@@ -323,6 +329,15 @@
     </ClCompile>
     <ClCompile Include="protocol_shared\Packets\Packet-Spawn.cpp">
       <Filter>소스 파일\protocol_shared\Packets</Filter>
+    </ClCompile>
+    <ClCompile Include="Resource\TableBase.cpp">
+      <Filter>소스 파일\Resource</Filter>
+    </ClCompile>
+    <ClCompile Include="Resource\ObjectBase.cpp">
+      <Filter>소스 파일\Resource</Filter>
+    </ClCompile>
+    <ClCompile Include="Resource\ResourceController.cpp">
+      <Filter>소스 파일\Resource</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
@@ -502,6 +517,15 @@
     </ClInclude>
     <ClInclude Include="protocol_shared\Packets\Packet-Spawn.h">
       <Filter>헤더 파일\protocol_shared\Packets</Filter>
+    </ClInclude>
+    <ClInclude Include="Resource\TableBase.h">
+      <Filter>헤더 파일\Resource</Filter>
+    </ClInclude>
+    <ClInclude Include="Resource\ObjectBase.h">
+      <Filter>헤더 파일\Resource</Filter>
+    </ClInclude>
+    <ClInclude Include="Resource\ResourceController.h">
+      <Filter>헤더 파일\Resource</Filter>
     </ClInclude>
   </ItemGroup>
 </Project>

@@ -19,6 +19,7 @@
 
 mod actor_editor;
 mod appearance;
+mod asset_drive;
 mod asset_ops;
 mod backdrop;
 mod class_file;
@@ -2353,6 +2354,11 @@ impl Editor {
             Step::QuestDesigner => {
                 if let Some(ui) = self.ui.as_mut() {
                     ui.quest_designer_mut().open();
+                }
+            }
+            Step::AssetDrive => {
+                if let Some(ui) = self.ui.as_mut() {
+                    ui.asset_drive_mut().open();
                 }
             }
             Step::Storyboard => {

@@ -56,6 +56,7 @@
 //! questdesigner               퀘스트 디자이너 열기 (R5)
 //! triggers                    트리거 편집기 열기 (T5)
 //! economy | economyrun        재화 매니저 열기 / 레벨마다 경제 시뮬레이션까지 돌리기 (R7)
+//! drive                       애셋 드라이브 창 열기 (구글 드라이브 연동)
 //! storyboard                  스토리보드 열기 — 퀘스트 선행·플래그를 켜는 곳/읽는 곳 그래프 (R8)
 //! contentop delete|duplicate|rename [새이름]  고른 항목에 파일 작업 확인 창 (P9)
 //! contentconfirm              확인 창의 "실행"
@@ -207,6 +208,8 @@ pub(crate) enum Step {
     TriggerEditor,
     /// 스토리보드 열기 (R8).
     Storyboard,
+    /// 애셋 드라이브 창 열기.
+    AssetDrive,
     /// 재화 매니저 열기 — `run` 이면 시뮬레이션까지 돌린다 (R7).
     Economy {
         run: bool,
@@ -459,6 +462,7 @@ fn parse_step(text: &str) -> Result<Step, String> {
         "questdesigner" => return Ok(Step::QuestDesigner),
         "triggers" => return Ok(Step::TriggerEditor),
         "storyboard" => return Ok(Step::Storyboard),
+        "drive" => return Ok(Step::AssetDrive),
         "economy" => return Ok(Step::Economy { run: false }),
         "economyrun" => return Ok(Step::Economy { run: true }),
         "contentopen" => return Ok(Step::ContentOpen),
@@ -700,6 +704,7 @@ mod tests {
         assert_eq!(parse("slot 2").unwrap(), [Step::SaveSlot(2)]);
         assert_eq!(parse("economyrun").unwrap(), [Step::Economy { run: true }]);
         assert_eq!(parse("storyboard").unwrap(), [Step::Storyboard]);
+        assert_eq!(parse("drive").unwrap(), [Step::AssetDrive]);
         assert!(parse("slot 9").is_err());
         assert_eq!(
             parse("askplay; continue new").unwrap(),
