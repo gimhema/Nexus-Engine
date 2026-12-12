@@ -3,8 +3,14 @@
 //! `prepare` 에서 화면 밖 텍스처(4x MSAA + 깊이)에 그리고, `paint` 에서 egui 렌더 패스에
 //! 그 결과를 사각형으로 옮긴다. egui 패스에는 깊이 버퍼가 없어서 이렇게 나눈다.
 //!
-//! 그리기마다 동적 오프셋 유니폼(모델 행렬·관절 시작 번호·스킨 여부)을 두고, 관절 행렬은
-//! 스토리지 버퍼 하나에 모든 스킨 것을 이어 붙인다 — 스킨 메시는 정점 셰이더에서 4관절 가중합.
+//! 그리는 순서: 격자 → 불투명·알파 마스크 → 외곽선(뒷면을 법선 방향으로 부풀림) →
+//! 반투명(먼 것부터) → 뼈대선.
+//!
+//! - 그리기마다 동적 오프셋 유니폼(모델 행렬·관절 시작 번호·스킨 여부), 관절 행렬은 스토리지 버퍼 하나.
+//! - 재질마다 유니폼 + 텍스처 4장(기본색·노멀·그늘·발광) 바인드 그룹.
+//! - 셰이딩: 조명(기본) · 툰(MToon 식 명암 경계·그늘색·림) · 조명 없음.
+//! - 텍스처는 밉맵을 CPU 에서 만들어 올린다. 한 그림을 sRGB(색)·선형(노멀) 두 방식으로 본다.
+//! - 모프는 가중치가 바뀐 메시만 정점을 다시 계산해 올린다.
 
 use std::sync::Arc;
 
@@ -13,38 +19,87 @@ use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
-use crate::model3d::{Model, Vertex};
+use crate::model3d::{AlphaMode, Material, Model, OutlineMode, Vertex};
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
 
 const SHADER: &str = r"
-struct U { view_proj: mat4x4<f32>, light: vec4<f32> };
+struct U { view_proj: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32>, viewport: vec4<f32> };
 struct D { model: mat4x4<f32>, joint_base: u32, skinned: u32, p0: u32, p1: u32 };
+struct M {
+    base: vec4<f32>, emissive: vec4<f32>, shade: vec4<f32>, rim: vec4<f32>,
+    outline: vec4<f32>, params: vec4<f32>, flags: vec4<u32>,
+};
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<uniform> d: D;
 @group(0) @binding(2) var<storage, read> joint_mats: array<mat4x4<f32>>;
-@group(1) @binding(0) var tex: texture_2d<f32>;
-@group(1) @binding(1) var samp: sampler;
+@group(1) @binding(0) var t_base: texture_2d<f32>;
+@group(1) @binding(1) var t_normal: texture_2d<f32>;
+@group(1) @binding(2) var t_shade: texture_2d<f32>;
+@group(1) @binding(3) var t_emissive: texture_2d<f32>;
+@group(1) @binding(4) var samp: sampler;
+@group(1) @binding(5) var<uniform> m: M;
 
-struct VIn { @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>,
-             @location(2) uv: vec2<f32>, @location(3) color: vec4<f32>,
-             @location(4) joints: vec4<u32>, @location(5) weights: vec4<f32> };
-struct VOut { @builtin(position) clip: vec4<f32>, @location(0) normal: vec3<f32>,
-              @location(1) uv: vec2<f32>, @location(2) color: vec4<f32> };
+struct VIn {
+    @location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) tangent: vec4<f32>,
+    @location(3) uv: vec2<f32>, @location(4) color: vec4<f32>,
+    @location(5) joints: vec4<u32>, @location(6) weights: vec4<f32>,
+};
+struct VOut {
+    @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>, @location(2) tangent: vec4<f32>,
+    @location(3) uv: vec2<f32>, @location(4) color: vec4<f32>,
+};
 
-@vertex fn vs(v: VIn) -> VOut {
-    var m = d.model;
+fn skin(v: VIn) -> mat4x4<f32> {
     if (d.skinned == 1u) {
         let b = d.joint_base;
-        m = joint_mats[b + v.joints.x] * v.weights.x + joint_mats[b + v.joints.y] * v.weights.y
-          + joint_mats[b + v.joints.z] * v.weights.z + joint_mats[b + v.joints.w] * v.weights.w;
+        return joint_mats[b + v.joints.x] * v.weights.x + joint_mats[b + v.joints.y] * v.weights.y
+             + joint_mats[b + v.joints.z] * v.weights.z + joint_mats[b + v.joints.w] * v.weights.w;
     }
+    return d.model;
+}
+
+@vertex fn vs(v: VIn) -> VOut {
+    let mm = skin(v);
+    let w = mm * vec4<f32>(v.pos, 1.0);
     var o: VOut;
-    o.clip = u.view_proj * m * vec4<f32>(v.pos, 1.0);
-    o.normal = (m * vec4<f32>(v.normal, 0.0)).xyz;
-    o.uv = v.uv; o.color = v.color;
+    o.clip = u.view_proj * w;
+    o.world = w.xyz;
+    o.normal = (mm * vec4<f32>(v.normal, 0.0)).xyz;
+    o.tangent = vec4<f32>((mm * vec4<f32>(v.tangent.xyz, 0.0)).xyz, v.tangent.w);
+    o.uv = v.uv;
+    o.color = v.color;
+    return o;
+}
+
+// 외곽선 — 뒷면만 그리면서 법선 방향으로 부풀린다.
+// flags.z: 0 없음 · 1 월드(미터) · 2 화면(높이 비율). 툰 재질이 아니면 viewport.z 두께(월드)를 쓴다.
+@vertex fn vs_outline(v: VIn) -> VOut {
+    let mm = skin(v);
+    var w = mm * vec4<f32>(v.pos, 1.0);
+    let n = normalize((mm * vec4<f32>(v.normal, 0.0)).xyz + vec3<f32>(1e-6));
+    var mode = m.flags.z;
+    var width = m.outline.w;
+    if (m.flags.x == 0u) { mode = 1u; width = u.viewport.z; }
+    var o: VOut;
+    if (mode == 1u) {
+        w = vec4<f32>(w.xyz + n * width, 1.0);
+        o.clip = u.view_proj * w;
+    } else {
+        o.clip = u.view_proj * w;
+        let cn = (u.view_proj * vec4<f32>(n, 0.0)).xy;
+        let dir = normalize(cn + vec2<f32>(1e-6));
+        let aspect = u.viewport.y / max(u.viewport.x, 1.0);
+        o.clip = vec4<f32>(o.clip.xy + dir * vec2<f32>(aspect, 1.0) * width * 2.0 * o.clip.w, o.clip.zw);
+    }
+    o.world = w.xyz;
+    o.normal = n;
+    o.tangent = vec4<f32>(0.0);
+    o.uv = v.uv;
+    o.color = v.color;
     return o;
 }
 
@@ -54,16 +109,68 @@ fn to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
 
-@fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
-    let base = i.color * textureSample(tex, samp, i.uv);
-    var lit = base.rgb;
-    if (length(i.normal) > 0.01) {
-        let n = normalize(i.normal);
-        let l = normalize(u.light.xyz);
-        let sky = mix(0.18, 0.35, n.y * 0.5 + 0.5);
-        lit = base.rgb * (sky + 0.65 * max(dot(n, l), 0.0));
+fn base_color(i: VOut) -> vec4<f32> {
+    let c = m.base * i.color * textureSample(t_base, samp, i.uv);
+    if (m.emissive.w >= 0.0 && c.a < m.emissive.w) { discard; }
+    return c;
+}
+
+fn out_alpha(a: f32) -> f32 { return select(1.0, a, m.params.w > 0.5); }
+
+@fragment fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let base = base_color(i);
+    // 법선 0 = 격자·뼈대선: 색 그대로.
+    if (length(i.normal) < 0.01) {
+        return vec4<f32>(to_srgb(clamp(base.rgb, vec3<f32>(0.0), vec3<f32>(1.0))), out_alpha(base.a));
     }
-    return vec4<f32>(to_srgb(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0))), base.a);
+    var n = normalize(i.normal);
+    if (!front) { n = -n; }
+    if (m.flags.w == 1u && length(i.tangent.xyz) > 0.01) {
+        var tn = textureSample(t_normal, samp, i.uv).xyz * 2.0 - 1.0;
+        tn = vec3<f32>(tn.xy * m.params.y, tn.z);
+        let t = normalize(i.tangent.xyz - n * dot(n, i.tangent.xyz));
+        let b = cross(n, t) * i.tangent.w;
+        n = normalize(t * tn.x + b * tn.y + n * tn.z);
+    }
+    let l = normalize(u.light.xyz);
+    let ndl = dot(n, l);
+    let emis = m.emissive.rgb * textureSample(t_emissive, samp, i.uv).rgb;
+    let mode = u32(u.eye.w + 0.5);
+    var col: vec3<f32>;
+    if (mode == 2u || m.flags.y == 1u) {
+        col = base.rgb;
+    } else if (mode == 1u) {
+        var shade = base.rgb * vec3<f32>(0.62, 0.56, 0.72);
+        var toony = 0.9;
+        var shift = 0.0;
+        var rim = vec3<f32>(0.0);
+        var rim_pow = 5.0;
+        if (m.flags.x == 1u) {
+            shade = m.shade.rgb * textureSample(t_shade, samp, i.uv).rgb;
+            toony = m.shade.w;
+            shift = m.params.x;
+            rim = m.rim.rgb;
+            rim_pow = m.rim.w;
+        }
+        let lo = -1.0 + toony;
+        let hi = 1.0 - toony;
+        let t = clamp((ndl + shift - lo) / max(hi - lo, 1e-3), 0.0, 1.0);
+        col = mix(shade, base.rgb, t);
+        let v = normalize(u.eye.xyz - i.world);
+        col += rim * pow(clamp(1.0 - dot(n, v), 0.0, 1.0), max(rim_pow, 1e-3));
+    } else {
+        let sky = mix(0.18, 0.35, n.y * 0.5 + 0.5);
+        col = base.rgb * (sky + 0.65 * max(ndl, 0.0));
+    }
+    col += emis;
+    return vec4<f32>(to_srgb(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0))), out_alpha(base.a));
+}
+
+@fragment fn fs_outline(i: VOut) -> @location(0) vec4<f32> {
+    let base = base_color(i);
+    var c = base.rgb * 0.22;
+    if (m.flags.x == 1u) { c = m.outline.rgb; }
+    return vec4<f32>(to_srgb(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
 }
 ";
 
@@ -88,11 +195,23 @@ fn lin(c: vec3<f32>) -> vec3<f32> {
 }
 ";
 
+/// 셰이딩 방식.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shading {
+    Lit,
+    Toon,
+    Unlit,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
     view_proj: [f32; 16],
     light: [f32; 4],
+    /// xyz 카메라 위치, w 셰이딩 (0 조명 · 1 툰 · 2 조명 없음).
+    eye: [f32; 4],
+    /// 화면 너비·높이, 기본 외곽선 두께(월드), 예비.
+    viewport: [f32; 4],
 }
 
 /// 그리기 하나의 유니폼 — 동적 오프셋으로 고른다.
@@ -103,6 +222,24 @@ struct DrawUniform {
     joint_base: u32,
     skinned: u32,
     pad: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MaterialUniform {
+    base: [f32; 4],
+    /// rgb 발광, w 알파 마스크 기준 (음수 = 마스크 없음).
+    emissive: [f32; 4],
+    /// rgb 그늘색, w 경계 날카로움.
+    shade: [f32; 4],
+    /// rgb 림색, w 림 지수.
+    rim: [f32; 4],
+    /// rgb 외곽선 색, w 두께.
+    outline: [f32; 4],
+    /// x 명암 경계 이동, y 노멀 세기, w 반투명이면 1.
+    params: [f32; 4],
+    /// x 툰 재질, y 조명 없음, z 외곽선 방식, w 노멀맵 있음.
+    flags: [u32; 4],
 }
 
 /// 동적 오프셋 간격 (wgpu 기본 제한 256).
@@ -120,34 +257,60 @@ struct GpuMesh {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     count: u32,
-    texture: Option<usize>,
+    material: usize,
     node: usize,
+    gltf_mesh: usize,
     skin: Option<usize>,
+    /// 기본 자세 중심 (반투명 정렬용, 메시 공간).
+    center: Vec3,
+    /// 마지막으로 올린 모프 가중치.
+    weights: Vec<f32>,
+}
+
+struct GpuMaterial {
+    bind: wgpu::BindGroup,
+    alpha: AlphaMode,
+    double_sided: bool,
+    /// 툰 재질의 외곽선 방식 (툰이 아니면 `None` = 기본 외곽선 대상).
+    toon_outline: Option<OutlineMode>,
 }
 
 struct GpuModel {
     generation: u64,
     meshes: Vec<GpuMesh>,
-    textures: Vec<wgpu::BindGroup>,
+    materials: Vec<GpuMaterial>,
     grid: Option<(wgpu::Buffer, u32)>,
+}
+
+struct Pipelines {
+    opaque_cull: wgpu::RenderPipeline,
+    opaque_both: wgpu::RenderPipeline,
+    blend: wgpu::RenderPipeline,
+    outline: wgpu::RenderPipeline,
+    line: wgpu::RenderPipeline,
+    bone: wgpu::RenderPipeline,
+    blit: wgpu::RenderPipeline,
 }
 
 /// GPU 쪽 상태 — egui-wgpu 의 `callback_resources` 에 하나 둔다.
 pub struct Gpu {
-    mesh_pipeline: wgpu::RenderPipeline,
-    line_pipeline: wgpu::RenderPipeline,
-    blit_pipeline: wgpu::RenderPipeline,
-    bone_pipeline: wgpu::RenderPipeline,
+    pipes: Pipelines,
     uniform_buf: wgpu::Buffer,
     uniform_layout: wgpu::BindGroupLayout,
     /// 그리기별 유니폼과 관절 행렬 — 모자라면 키워서 다시 만든다 (바인드 그룹도).
     draw_buf: wgpu::Buffer,
     joint_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
-    tex_layout: wgpu::BindGroupLayout,
+    material_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    white: wgpu::BindGroup,
+    /// 도트 텍스처용 — 확대해도 뭉개지 않는다.
+    nearest: wgpu::Sampler,
+    /// 대체 텍스처 — 흰색(색·그늘·발광 자리), 평평한 노멀.
+    white: wgpu::TextureView,
+    flat_normal: wgpu::TextureView,
+    /// 격자·뼈대선용 재질 (모든 값 기본).
+    line_material: wgpu::BindGroup,
     target: Option<Target>,
     model: Option<GpuModel>,
 }
@@ -158,27 +321,125 @@ pub fn install(rs: &egui_wgpu::RenderState) {
     rs.renderer.write().callback_resources.insert(gpu);
 }
 
-fn texture_layout(device: &wgpu::Device, label: &str) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
+fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+fn buffer_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    ty: wgpu::BufferBindingType,
+    dynamic: bool,
+    min: Option<u64>,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: dynamic,
+            min_binding_size: min.and_then(wgpu::BufferSize::new),
+        },
+        count: None,
+    }
+}
+
+/// 그림 하나 — 밉맵을 만들어 올린다. 선형 형식으로 만들고 sRGB 로도 볼 수 있게 둔다.
+fn upload_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+) -> wgpu::Texture {
+    let (w, h) = (w.max(1), h.max(1));
+    let levels = 32 - w.max(h).leading_zeros();
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("wc3d-tex"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+    });
+    let mut level = rgba.to_vec();
+    level.resize((w * h * 4) as usize, 255);
+    let (mut lw, mut lh) = (w, h);
+    for mip in 0..levels {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: mip,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
             },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
+            &level,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(lw * 4),
+                rows_per_image: Some(lh),
             },
-        ],
+            wgpu::Extent3d {
+                width: lw,
+                height: lh,
+                depth_or_array_layers: 1,
+            },
+        );
+        if mip + 1 < levels {
+            let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
+            let mut next = vec![0u8; (nw * nh * 4) as usize];
+            for y in 0..nh {
+                for x in 0..nw {
+                    for c in 0..4 {
+                        let mut sum = 0u32;
+                        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                            let sx = (x * 2 + dx).min(lw - 1);
+                            let sy = (y * 2 + dy).min(lh - 1);
+                            sum += u32::from(level[((sy * lw + sx) * 4 + c) as usize]);
+                        }
+                        next[((y * nw + x) * 4 + c) as usize] = (sum / 4) as u8;
+                    }
+                }
+            }
+            level = next;
+            (lw, lh) = (nw, nh);
+        }
+    }
+    tex
+}
+
+fn view(tex: &wgpu::Texture, srgb: bool) -> wgpu::TextureView {
+    tex.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(if srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        }),
+        ..Default::default()
     })
 }
 
@@ -192,45 +453,42 @@ impl Gpu {
             label: Some("wc3d-blit"),
             source: wgpu::ShaderSource::Wgsl(BLIT.into()),
         });
+        let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("wc3d-uniform"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<DrawUniform>() as u64
-                        ),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                buffer_entry(0, vf, wgpu::BufferBindingType::Uniform, false, None),
+                buffer_entry(
+                    1,
+                    wgpu::ShaderStages::VERTEX,
+                    wgpu::BufferBindingType::Uniform,
+                    true,
+                    Some(std::mem::size_of::<DrawUniform>() as u64),
+                ),
+                buffer_entry(
+                    2,
+                    wgpu::ShaderStages::VERTEX,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    false,
+                    None,
+                ),
             ],
         });
-        let tex_layout = texture_layout(device, "wc3d-tex");
-        let blit_layout = texture_layout(device, "wc3d-blit");
+        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wc3d-material"),
+            entries: &[
+                tex_entry(0),
+                tex_entry(1),
+                tex_entry(2),
+                tex_entry(3),
+                sampler_entry(4),
+                buffer_entry(5, vf, wgpu::BufferBindingType::Uniform, false, None),
+            ],
+        });
+        let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wc3d-blit"),
+            entries: &[tex_entry(0), sampler_entry(1)],
+        });
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wc3d-uniform"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -243,19 +501,30 @@ impl Gpu {
             uniform_group(device, &uniform_layout, &uniform_buf, &draw_buf, &joint_buf);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("wc3d"),
-            bind_group_layouts: &[Some(&uniform_layout), Some(&tex_layout)],
+            bind_group_layouts: &[Some(&uniform_layout), Some(&material_layout)],
             immediate_size: 0,
         });
         let attrs = wgpu::vertex_attr_array![
-            0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4, 4 => Uint32x4, 5 => Float32x4
+            0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2,
+            4 => Float32x4, 5 => Uint32x4, 6 => Float32x4
         ];
-        let scene_pipeline = |topology, label, depth_test: bool| {
+        struct P<'a> {
+            label: &'a str,
+            vs: &'a str,
+            fs: &'a str,
+            topology: wgpu::PrimitiveTopology,
+            cull: Option<wgpu::Face>,
+            depth_write: bool,
+            depth_test: bool,
+            blend: bool,
+        }
+        let make = |p: P| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
+                label: Some(p.label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: Some("vs"),
+                    entry_point: Some(p.vs),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
@@ -264,14 +533,15 @@ impl Gpu {
                     })],
                 },
                 primitive: wgpu::PrimitiveState {
-                    topology,
+                    topology: p.topology,
+                    cull_mode: p.cull,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH,
-                    depth_write_enabled: Some(depth_test),
-                    depth_compare: Some(if depth_test {
-                        wgpu::CompareFunction::Less
+                    depth_write_enabled: Some(p.depth_write),
+                    depth_compare: Some(if p.depth_test {
+                        wgpu::CompareFunction::LessEqual
                     } else {
                         wgpu::CompareFunction::Always
                     }),
@@ -284,11 +554,11 @@ impl Gpu {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs"),
+                    entry_point: Some(p.fs),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: COLOR,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        blend: p.blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -296,18 +566,77 @@ impl Gpu {
                 cache: None,
             })
         };
-        let mesh_pipeline =
-            scene_pipeline(wgpu::PrimitiveTopology::TriangleList, "wc3d-mesh", true);
-        let line_pipeline = scene_pipeline(wgpu::PrimitiveTopology::LineList, "wc3d-line", true);
+        let tri = wgpu::PrimitiveTopology::TriangleList;
+        let lines = wgpu::PrimitiveTopology::LineList;
+        let opaque_cull = make(P {
+            label: "wc3d-opaque",
+            vs: "vs",
+            fs: "fs",
+            topology: tri,
+            cull: Some(wgpu::Face::Back),
+            depth_write: true,
+            depth_test: true,
+            blend: false,
+        });
+        let opaque_both = make(P {
+            label: "wc3d-opaque2",
+            vs: "vs",
+            fs: "fs",
+            topology: tri,
+            cull: None,
+            depth_write: true,
+            depth_test: true,
+            blend: false,
+        });
+        let blend = make(P {
+            label: "wc3d-blend",
+            vs: "vs",
+            fs: "fs",
+            topology: tri,
+            cull: None,
+            depth_write: false,
+            depth_test: true,
+            blend: true,
+        });
+        // 외곽선: 앞면을 버리고 부풀린 뒷면만 — 몸 둘레에 테두리로 남는다.
+        let outline = make(P {
+            label: "wc3d-outline",
+            vs: "vs_outline",
+            fs: "fs_outline",
+            topology: tri,
+            cull: Some(wgpu::Face::Front),
+            depth_write: true,
+            depth_test: true,
+            blend: false,
+        });
+        let line = make(P {
+            label: "wc3d-line",
+            vs: "vs",
+            fs: "fs",
+            topology: lines,
+            cull: None,
+            depth_write: true,
+            depth_test: true,
+            blend: false,
+        });
         // 뼈대선은 메시에 가려지지 않게 깊이 검사 없이 맨 위에.
-        let bone_pipeline = scene_pipeline(wgpu::PrimitiveTopology::LineList, "wc3d-bone", false);
+        let bone = make(P {
+            label: "wc3d-bone",
+            vs: "vs",
+            fs: "fs",
+            topology: lines,
+            cull: None,
+            depth_write: false,
+            depth_test: false,
+            blend: false,
+        });
 
         let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("wc3d-blit"),
             bind_group_layouts: &[Some(&blit_layout)],
             immediate_size: 0,
         });
-        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("wc3d-blit"),
             layout: Some(&blit_pl),
             vertex: wgpu::VertexState {
@@ -344,24 +673,53 @@ impl Gpu {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
             ..Default::default()
         });
-        let white_tex = upload_texture(device, queue, 1, 1, &[255; 4]);
-        let white = tex_bind_group(device, &tex_layout, &white_tex, &sampler);
+        let nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("wc3d-nearest"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let white = view(&upload_texture(device, queue, 1, 1, &[255; 4]), false);
+        let flat_normal = view(
+            &upload_texture(device, queue, 1, 1, &[128, 128, 255, 255]),
+            false,
+        );
+        let line_material = material_group(
+            device,
+            &material_layout,
+            &sampler,
+            [&white, &flat_normal, &white, &white],
+            &material_uniform(&Material::default()),
+        );
         Self {
-            mesh_pipeline,
-            line_pipeline,
-            blit_pipeline,
-            bone_pipeline,
+            pipes: Pipelines {
+                opaque_cull,
+                opaque_both,
+                blend,
+                outline,
+                line,
+                bone,
+                blit,
+            },
             uniform_buf,
             uniform_layout,
             draw_buf,
             joint_buf,
             uniform_bg,
-            tex_layout,
+            material_layout,
             blit_layout,
             sampler,
+            nearest,
             white,
+            flat_normal,
+            line_material,
             target: None,
             model: None,
         }
@@ -437,29 +795,65 @@ impl Gpu {
             .meshes
             .iter()
             .filter(|m| !m.indices.is_empty())
-            .map(|m| GpuMesh {
-                vbuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("wc3d-v"),
-                    contents: bytemuck::cast_slice(&m.vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
-                ibuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("wc3d-i"),
-                    contents: bytemuck::cast_slice(&m.indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                }),
-                count: m.indices.len() as u32,
-                texture: m.texture,
-                node: m.node,
-                skin: m.skin,
+            .map(|m| {
+                let (lo, hi) = m.vertices.iter().fold(
+                    (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+                    |(lo, hi), v| (lo.min(Vec3::from(v.pos)), hi.max(Vec3::from(v.pos))),
+                );
+                GpuMesh {
+                    vbuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("wc3d-v"),
+                        contents: bytemuck::cast_slice(&m.vertices),
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    }),
+                    ibuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("wc3d-i"),
+                        contents: bytemuck::cast_slice(&m.indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    }),
+                    count: m.indices.len() as u32,
+                    material: m.material,
+                    node: m.node,
+                    gltf_mesh: m.gltf_mesh,
+                    skin: m.skin,
+                    center: (lo + hi) * 0.5,
+                    weights: vec![0.0; m.morphs.len()],
+                }
             })
             .collect();
-        let textures = model
+        let textures: Vec<wgpu::Texture> = model
             .textures
             .iter()
-            .map(|t| {
-                let tex = upload_texture(device, queue, t.width, t.height, &t.rgba);
-                tex_bind_group(device, &self.tex_layout, &tex, &self.sampler)
+            .map(|t| upload_texture(device, queue, t.width, t.height, &t.rgba))
+            .collect();
+        let pick = |i: Option<usize>, srgb: bool, fallback: &wgpu::TextureView| {
+            i.and_then(|i| textures.get(i))
+                .map_or_else(|| fallback.clone(), |t| view(t, srgb))
+        };
+        let materials = model
+            .materials
+            .iter()
+            .map(|mat| {
+                let base = pick(mat.base_tex, true, &self.white);
+                let normal = pick(mat.normal_tex, false, &self.flat_normal);
+                let shade = pick(mat.toon.and_then(|t| t.shade_tex), true, &self.white);
+                let emis = pick(mat.emissive_tex, true, &self.white);
+                GpuMaterial {
+                    bind: material_group(
+                        device,
+                        &self.material_layout,
+                        if mat.nearest {
+                            &self.nearest
+                        } else {
+                            &self.sampler
+                        },
+                        [&base, &normal, &shade, &emis],
+                        &material_uniform(mat),
+                    ),
+                    alpha: mat.alpha,
+                    double_sided: mat.double_sided,
+                    toon_outline: mat.toon.map(|t| t.outline),
+                }
             })
             .collect();
         let grid_lines = grid(model);
@@ -476,68 +870,93 @@ impl Gpu {
         self.model = Some(GpuModel {
             generation,
             meshes,
-            textures,
+            materials,
             grid,
         });
     }
 }
 
-fn upload_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    w: u32,
-    h: u32,
-    rgba: &[u8],
-) -> wgpu::Texture {
-    device.create_texture_with_data(
-        queue,
-        &wgpu::TextureDescriptor {
-            label: Some("wc3d-tex"),
-            size: wgpu::Extent3d {
-                width: w.max(1),
-                height: h.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            // glTF 기본색 텍스처는 sRGB.
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
-        wgpu::util::TextureDataOrder::LayerMajor,
-        rgba,
-    )
-}
-
-fn tex_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    tex: &wgpu::Texture,
-    sampler: &wgpu::Sampler,
-) -> wgpu::BindGroup {
-    let view = tex.create_view(&Default::default());
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("wc3d-tex"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
+fn material_uniform(mat: &Material) -> MaterialUniform {
+    let cutoff = match mat.alpha {
+        AlphaMode::Mask(c) => c,
+        _ => -1.0,
+    };
+    let toon = mat.toon;
+    let outline_mode = match toon.map(|t| t.outline) {
+        Some(OutlineMode::World) => 1,
+        Some(OutlineMode::Screen) => 2,
+        _ => 0,
+    };
+    let e = mat.emissive;
+    MaterialUniform {
+        base: mat.base,
+        emissive: [e[0], e[1], e[2], cutoff],
+        shade: toon.map_or([0.0; 4], |t| [t.shade[0], t.shade[1], t.shade[2], t.toony]),
+        rim: toon.map_or([0.0, 0.0, 0.0, 5.0], |t| {
+            [t.rim[0], t.rim[1], t.rim[2], t.rim_power]
+        }),
+        outline: toon.map_or([0.0; 4], |t| {
+            let c = t.outline_color;
+            [c[0], c[1], c[2], t.outline_width]
+        }),
+        params: [
+            toon.map_or(0.0, |t| t.shift),
+            mat.normal_scale,
+            0.0,
+            if mat.alpha == AlphaMode::Blend {
+                1.0
+            } else {
+                0.0
             },
         ],
+        flags: [
+            u32::from(toon.is_some()),
+            u32::from(mat.unlit),
+            outline_mode,
+            u32::from(mat.normal_tex.is_some()),
+        ],
+    }
+}
+
+fn material_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    views: [&wgpu::TextureView; 4],
+    uniform: &MaterialUniform,
+) -> wgpu::BindGroup {
+    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("wc3d-material"),
+        contents: bytemuck::bytes_of(uniform),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let mut entries: Vec<wgpu::BindGroupEntry> = views
+        .iter()
+        .enumerate()
+        .map(|(i, v)| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: wgpu::BindingResource::TextureView(v),
+        })
+        .collect();
+    entries.push(wgpu::BindGroupEntry {
+        binding: 4,
+        resource: wgpu::BindingResource::Sampler(sampler),
+    });
+    entries.push(wgpu::BindGroupEntry {
+        binding: 5,
+        resource: buf.as_entire_binding(),
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wc3d-material"),
+        layout,
+        entries: &entries,
     })
 }
 
-/// 모델 바닥 높이의 XZ 격자 — 간격은 모델 크기에 맞춘 10의 거듭제곱.
+/// 모델 바닥 높이의 XZ 격자 — 간격은 모델 크기에 맞춘 1·2·5 × 10^n.
 fn grid(model: &Model) -> Vec<Vertex> {
     let r = model.radius();
-    // 반경의 3배 범위를 20칸 안팎으로 — 간격은 1·2·5 × 10^n.
+    // 반경의 3배 범위를 20칸 안팎으로.
     let raw = r * 6.0 / 20.0;
     let mag = 10f32.powf(raw.log10().floor());
     let step = [1.0, 2.0, 5.0, 10.0]
@@ -560,8 +979,6 @@ fn grid(model: &Model) -> Vec<Vertex> {
         };
         let v = |x: f32, z: f32| Vertex {
             pos: [x, y, z],
-            normal: [0.0; 3],
-            uv: [0.0; 2],
             color,
             ..Default::default()
         };
@@ -580,12 +997,19 @@ pub struct Paint {
     pub model: Arc<Model>,
     pub generation: u64,
     pub view_proj: Mat4,
+    pub eye: Vec3,
     pub light: Vec3,
     pub rect: egui::Rect,
     pub background: [f32; 4],
     pub grid: bool,
+    pub shading: Shading,
+    /// 외곽선 그리기. 툰 재질은 자기 설정, 나머지는 `default_outline` 두께(월드).
+    pub outline: bool,
+    pub default_outline: f32,
     /// 이번 프레임 자세 — 노드 전역 행렬과 스킨별 관절 행렬.
     pub pose: crate::model3d::Pose,
+    /// glTF mesh 번호 → 최종 모프 가중치.
+    pub morph: Vec<(usize, Vec<f32>)>,
     /// 뼈대선 (전역 좌표, 선분 쌍). 비어 있으면 그리지 않는다.
     pub bones: Vec<Vertex>,
 }
@@ -639,28 +1063,19 @@ fn uniform_group(
     })
 }
 
-impl CallbackTrait for Paint {
-    fn prepare(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        screen: &ScreenDescriptor,
-        encoder: &mut wgpu::CommandEncoder,
-        resources: &mut CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
-        let Some(gpu) = resources.get_mut::<Gpu>() else {
-            return Vec::new();
+impl Paint {
+    fn upload_frame(&self, device: &wgpu::Device, queue: &wgpu::Queue, gpu: &mut Gpu) {
+        let (w, h) = gpu.target.as_ref().map_or((1, 1), |t| t.size);
+        let shading = match self.shading {
+            Shading::Lit => 0.0,
+            Shading::Toon => 1.0,
+            Shading::Unlit => 2.0,
         };
-        let ppp = screen.pixels_per_point;
-        let size = (
-            ((self.rect.width() * ppp).round() as u32).clamp(1, 8192),
-            ((self.rect.height() * ppp).round() as u32).clamp(1, 8192),
-        );
-        gpu.ensure_target(device, size);
-        gpu.ensure_model(device, queue, &self.model, self.generation);
         let u = Uniforms {
             view_proj: self.view_proj.to_cols_array(),
             light: self.light.extend(0.0).to_array(),
+            eye: self.eye.extend(shading).to_array(),
+            viewport: [w as f32, h as f32, self.default_outline, 0.0],
         };
         queue.write_buffer(&gpu.uniform_buf, 0, bytemuck::bytes_of(&u));
 
@@ -672,15 +1087,14 @@ impl CallbackTrait for Paint {
             joint_mats.extend(js.iter().map(Mat4::to_cols_array));
         }
         // 그리기 목록: 0 = 단위 행렬(격자·뼈대), 이후 메시 순서대로.
-        let mesh_count = gpu.model.as_ref().map_or(0, |m| m.meshes.len());
         let mut draws = vec![DrawUniform {
             model: Mat4::IDENTITY.to_cols_array(),
             joint_base: 0,
             skinned: 0,
             pad: [0; 2],
         }];
-        if let Some(model) = &gpu.model {
-            for m in &model.meshes {
+        if let Some(model) = &mut gpu.model {
+            for m in &mut model.meshes {
                 let skinned = m.skin.and_then(|s| skin_base.get(s).copied());
                 draws.push(DrawUniform {
                     model: self
@@ -695,12 +1109,29 @@ impl CallbackTrait for Paint {
                     pad: [0; 2],
                 });
             }
+            // 모프 — 가중치가 바뀐 메시만 정점을 다시 올린다.
+            for (gm, src) in model.meshes.iter_mut().zip(&self.model.meshes) {
+                if src.morphs.is_empty() {
+                    continue;
+                }
+                let want: Vec<f32> = self
+                    .morph
+                    .iter()
+                    .find(|(id, _)| *id == gm.gltf_mesh)
+                    .map_or_else(|| vec![0.0; src.morphs.len()], |(_, w)| w.clone());
+                if want != gm.weights {
+                    let verts = self.model.morphed_vertices(src, &want);
+                    queue.write_buffer(&gm.vbuf, 0, bytemuck::cast_slice(&verts));
+                    gm.weights = want;
+                }
+            }
         }
-        let need_draw = (mesh_count as u64 + 1) * DRAW_STRIDE;
+        let n_draws = draws.len() as u64;
+        let need_draw = n_draws * DRAW_STRIDE;
         let need_joint = (joint_mats.len().max(1) * 64) as u64;
         if gpu.draw_buf.size() < need_draw || gpu.joint_buf.size() < need_joint {
             if gpu.draw_buf.size() < need_draw {
-                gpu.draw_buf = draw_buffer(device, (mesh_count as u64 + 1).next_power_of_two());
+                gpu.draw_buf = draw_buffer(device, n_draws.next_power_of_two());
             }
             if gpu.joint_buf.size() < need_joint {
                 gpu.joint_buf = joint_buffer(device, (joint_mats.len() as u64).next_power_of_two());
@@ -723,6 +1154,29 @@ impl CallbackTrait for Paint {
         if !joint_mats.is_empty() {
             queue.write_buffer(&gpu.joint_buf, 0, bytemuck::cast_slice(&joint_mats));
         }
+    }
+}
+
+impl CallbackTrait for Paint {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        screen: &ScreenDescriptor,
+        encoder: &mut wgpu::CommandEncoder,
+        resources: &mut CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let Some(gpu) = resources.get_mut::<Gpu>() else {
+            return Vec::new();
+        };
+        let ppp = screen.pixels_per_point;
+        let size = (
+            ((self.rect.width() * ppp).round() as u32).clamp(1, 8192),
+            ((self.rect.height() * ppp).round() as u32).clamp(1, 8192),
+        );
+        gpu.ensure_target(device, size);
+        gpu.ensure_model(device, queue, &self.model, self.generation);
+        self.upload_frame(device, queue, gpu);
         let bone_buf = (!self.bones.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("wc3d-bones"),
@@ -758,31 +1212,84 @@ impl CallbackTrait for Paint {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_bind_group(0, &gpu.uniform_bg, &[0]);
+        let offset = |k: usize| [(k as u32 + 1) * DRAW_STRIDE as u32];
         if self.grid
             && let Some((buf, n)) = &model.grid
         {
-            pass.set_pipeline(&gpu.line_pipeline);
-            pass.set_bind_group(1, &gpu.white, &[]);
+            pass.set_pipeline(&gpu.pipes.line);
+            pass.set_bind_group(0, &gpu.uniform_bg, &[0]);
+            pass.set_bind_group(1, &gpu.line_material, &[]);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..*n, 0..1);
         }
-        pass.set_pipeline(&gpu.mesh_pipeline);
-        for (k, m) in model.meshes.iter().enumerate() {
-            pass.set_bind_group(0, &gpu.uniform_bg, &[(k as u32 + 1) * DRAW_STRIDE as u32]);
-            let bg = m
-                .texture
-                .and_then(|t| model.textures.get(t))
-                .unwrap_or(&gpu.white);
-            pass.set_bind_group(1, bg, &[]);
+        let material = |m: &GpuMesh| model.materials.get(m.material);
+        let draw = |pass: &mut wgpu::RenderPass, k: usize, m: &GpuMesh| {
+            pass.set_bind_group(0, &gpu.uniform_bg, &offset(k));
+            if let Some(mat) = material(m) {
+                pass.set_bind_group(1, &mat.bind, &[]);
+            }
             pass.set_vertex_buffer(0, m.vbuf.slice(..));
             pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..m.count, 0, 0..1);
+        };
+
+        // 불투명·마스크.
+        for (k, m) in model.meshes.iter().enumerate() {
+            let Some(mat) = material(m) else { continue };
+            if mat.alpha == AlphaMode::Blend {
+                continue;
+            }
+            pass.set_pipeline(if mat.double_sided {
+                &gpu.pipes.opaque_both
+            } else {
+                &gpu.pipes.opaque_cull
+            });
+            draw(&mut pass, k, m);
+        }
+        // 외곽선 — 툰 재질은 자기 설정, 나머지는 기본 두께.
+        // 반투명과 양면(머리카락 카드 같은 얇은 판)은 제외 — 뒷면 부풀리기는 닫힌 메시에서만 테두리가 된다.
+        if self.outline {
+            pass.set_pipeline(&gpu.pipes.outline);
+            for (k, m) in model.meshes.iter().enumerate() {
+                let Some(mat) = material(m) else { continue };
+                let wants = match mat.toon_outline {
+                    Some(mode) => mode != OutlineMode::None,
+                    None => self.default_outline > 0.0,
+                };
+                if wants && mat.alpha != AlphaMode::Blend && !mat.double_sided {
+                    draw(&mut pass, k, m);
+                }
+            }
+        }
+        // 반투명 — 카메라에서 먼 것부터.
+        let mut blended: Vec<(f32, usize)> = model
+            .meshes
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| material(m).is_some_and(|mat| mat.alpha == AlphaMode::Blend))
+            .map(|(k, m)| {
+                let c = if m.skin.is_some() {
+                    m.center
+                } else {
+                    self.pose
+                        .global
+                        .get(m.node)
+                        .map_or(m.center, |g| g.transform_point3(m.center))
+                };
+                (c.distance_squared(self.eye), k)
+            })
+            .collect();
+        blended.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if !blended.is_empty() {
+            pass.set_pipeline(&gpu.pipes.blend);
+            for (_, k) in blended {
+                draw(&mut pass, k, &model.meshes[k]);
+            }
         }
         if let Some(buf) = &bone_buf {
-            pass.set_pipeline(&gpu.bone_pipeline);
+            pass.set_pipeline(&gpu.pipes.bone);
             pass.set_bind_group(0, &gpu.uniform_bg, &[0]);
-            pass.set_bind_group(1, &gpu.white, &[]);
+            pass.set_bind_group(1, &gpu.line_material, &[]);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..self.bones.len() as u32, 0..1);
         }
@@ -801,7 +1308,7 @@ impl CallbackTrait for Paint {
         let Some(target) = &gpu.target else {
             return;
         };
-        pass.set_pipeline(&gpu.blit_pipeline);
+        pass.set_pipeline(&gpu.pipes.blit);
         pass.set_bind_group(0, &target.blit_bg, &[]);
         pass.draw(0..3, 0..1);
     }

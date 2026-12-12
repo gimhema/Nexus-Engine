@@ -44,6 +44,7 @@ worldcanvas — 텍스트 원본(.canvas)으로 픽셀 스프라이트 시트를
 
 3D 모델 (glTF 2.0 .glb — 블렌더·3ds Max 에서 열 수 있다. 형식은 MODEL_GUIDE.md)
   model   <원본.model.ron>… [-o 파일.glb]       텍스트 원본(도형·뼈·키프레임)을 .glb 로 (기본: 같은 폴더 <이름>.glb)
+          [--anchors]                           만들지 않고 몸통(Torso) 소켓 위치만 출력 — 어깨·골반 관절, 목 (뼈 놓을 자리)
   blender <스크립트.py> [-o 파일.glb]           블렌더를 백그라운드로 돌려 스크립트가 만든 장면을 .glb 로
                                                 스크립트는 sys.argv 의 '--' 뒤 첫 인자를 출력 경로로 받는다
                                                 (tools/blender/template_model.py). 블렌더 위치: WORLDCANVAS_BLENDER
@@ -75,6 +76,7 @@ const BOOL_FLAGS: &[&str] = &[
     "--silhouette",
     "--actual",
     "--onion",
+    "--anchors",
 ];
 
 impl Args {
@@ -772,14 +774,27 @@ fn cmd_model(a: &Args) -> Result<()> {
     }
     for src in srcs {
         let text = std::fs::read_to_string(src).map_err(|e| Error::new(format!("{src}: {e}")))?;
-        let built = worldcanvas::mesh3d::build(&text).map_err(|e| Error::new(format!("{src}:{e}")))?;
+        if a.has("--anchors") {
+            let list = worldcanvas::mesh3d::anchors(&text).map_err(|e| Error::new(format!("{src}:{e}")))?;
+            if list.is_empty() {
+                println!("{src}: Torso 부품이 없음");
+            }
+            for (name, p) in list {
+                println!("{name:<24} ({:.3}, {:.3}, {:.3})", p[0], p[1], p[2]);
+            }
+            continue;
+        }
+        let dir = Path::new(src).parent().unwrap_or(Path::new("."));
+        let built = worldcanvas::mesh3d::build_at(&text, dir)
+            .map_err(|e| Error::new(format!("{src}:{e}")))?;
         let out = out_flag.map_or_else(|| glb_path_for(Path::new(src)), PathBuf::from);
         write(&out, &built.glb)?;
         println!(
-            "{} — 삼각형 {} · 뼈 {} · 애니메이션 {} · {} 바이트",
+            "{} — 삼각형 {} · 뼈 {} · 표정 {} · 애니메이션 {} · {} 바이트",
             out.display(),
             built.triangles,
             built.bones,
+            built.expressions,
             built.animations,
             built.glb.len()
         );

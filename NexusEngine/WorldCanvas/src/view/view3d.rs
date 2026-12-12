@@ -5,6 +5,9 @@
 //! 애니메이션: 클립 선택 · 재생/멈춤 · 속도 · 시간 막대 · 뼈대 표시.
 //!
 //! `WORLDCANVAS_ANIM_TIME=0.5` — 멈춘 채 그 시각 자세로 시작 (스크린샷 확인용).
+//! `WORLDCANVAS_ANGLE=20,10` — 처음 시점 (yaw°, pitch°, 0,0 = 정면).
+//! `WORLDCANVAS_CLIP=walk` · `WORLDCANVAS_BONES=0` — 처음 클립, 뼈대 끄기.
+//! `WORLDCANVAS_FOCUS=head` — 얼굴 확대로 시작.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +18,7 @@ use eframe::egui_wgpu;
 use glam::{Mat4, Vec3};
 
 use crate::model3d::{self, Model};
-use crate::render3d::Paint;
+use crate::render3d::{Paint, Shading};
 
 pub struct ModelFile {
     pub path: PathBuf,
@@ -45,12 +48,42 @@ struct Camera {
 
 impl Camera {
     fn fit(model: &Model) -> Self {
-        Self {
-            yaw: 0.6,
-            pitch: 0.35,
+        // WORLDCANVAS_ANGLE=yaw°,pitch° — 스크린샷 확인용 시점 (0,0 = 정면).
+        let (yaw, pitch) = std::env::var("WORLDCANVAS_ANGLE")
+            .ok()
+            .and_then(|s| {
+                let (a, b) = s.split_once(',')?;
+                Some((
+                    a.trim().parse::<f32>().ok()?.to_radians(),
+                    b.trim().parse::<f32>().ok()?.to_radians(),
+                ))
+            })
+            .unwrap_or((0.6, 0.35));
+        let mut cam = Self {
+            yaw,
+            pitch,
             distance: model.radius() * 2.8,
             target: model.center(),
+        };
+        // WORLDCANVAS_FOCUS=head — 얼굴 확대로 시작.
+        if std::env::var("WORLDCANVAS_FOCUS").is_ok_and(|f| f == "head") {
+            cam.focus_head(model);
         }
+        cam
+    }
+
+    /// 얼굴 확대 — 모델 위쪽(머리 높이)을 가까이.
+    fn focus_head(&mut self, model: &Model) {
+        let h = (model.max.y - model.min.y).max(1e-3);
+        let c = model.center();
+        self.target = Vec3::new(c.x, model.max.y - h * 0.24, c.z);
+        self.distance = h * 0.8;
+    }
+
+    /// 고정 시점 (yaw°, pitch°) — 거리·초점은 그대로.
+    fn set_angle(&mut self, yaw: f32, pitch: f32) {
+        self.yaw = yaw.to_radians();
+        self.pitch = pitch.to_radians();
     }
 
     fn eye(&self) -> Vec3 {
@@ -85,6 +118,17 @@ pub struct View3d {
     time: f32,
     speed: f32,
     bones: bool,
+    shading: Shading,
+    outline: bool,
+    /// 스프링 본 물리.
+    physics: bool,
+    spring: crate::model3d::SpringState,
+    /// 시뮬레이션용 직전 프레임 시각.
+    spring_clock: Option<f64>,
+    /// 표정 가중치 (`Model::expressions` 순서).
+    expr: Vec<f32>,
+    /// 모프 직접 조절 (`Model::morph_groups` 순서, 타깃마다).
+    morph: Vec<Vec<f32>>,
     last_input_time: Option<f64>,
     next_generation: u64,
 }
@@ -111,6 +155,13 @@ impl View3d {
             time: 0.0,
             speed: 1.0,
             bones: true,
+            shading: Shading::Lit,
+            outline: true,
+            physics: true,
+            spring: crate::model3d::SpringState::default(),
+            spring_clock: None,
+            expr: Vec::new(),
+            morph: Vec::new(),
             last_input_time: None,
             next_generation: 1,
         };
@@ -139,7 +190,10 @@ impl View3d {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_lowercase();
-                name.ends_with(".glb") || name.ends_with(".gltf") || name.ends_with(".model.ron")
+                name.ends_with(".glb")
+                    || name.ends_with(".gltf")
+                    || name.ends_with(".vrm")
+                    || name.ends_with(".model.ron")
             })
             .collect();
         paths.sort();
@@ -169,7 +223,18 @@ impl View3d {
         let Some(f) = self.selected.and_then(|i| self.files.get_mut(i)) else {
             return;
         };
-        let modified = std::fs::metadata(&f.path).and_then(|m| m.modified()).ok();
+        // 원본(.model.ron)이면 텍스처·.canvas 가 바뀌어도 다시 읽는다.
+        let mut files = vec![f.path.clone()];
+        if f.path.to_string_lossy().ends_with(".model.ron")
+            && let Ok(text) = std::fs::read_to_string(&f.path)
+        {
+            let dir = f.path.parent().unwrap_or(Path::new("."));
+            files.extend(worldcanvas::mesh3d::dependencies(&text, dir));
+        }
+        let modified = files
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+            .max();
         if f.model.is_some() && modified.is_some() && modified == f.modified {
             return;
         }
@@ -206,7 +271,7 @@ impl View3d {
         if self.files.is_empty() {
             ui.label(
                 RichText::new(format!(
-                    "{} 에 .glb/.gltf/.model.ron 없음",
+                    "{} 에 .glb/.gltf/.vrm/.model.ron 없음",
                     self.dir.display()
                 ))
                 .weak(),
@@ -236,31 +301,110 @@ impl View3d {
         };
         let generation = f.generation;
         let path = f.path.clone();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(format!(
-                "메시 {} · 정점 {} · 삼각형 {} · 노드 {} · 스킨 {} · 클립 {}",
+                "{}메시 {} · 정점 {} · 삼각형 {} · 재질 {} · 스킨 {} · 클립 {} · 모프 {}",
+                if model.format.is_empty() {
+                    String::new()
+                } else {
+                    format!("{} · ", model.format)
+                },
                 model.meshes.len(),
                 model.vertex_count(),
                 model.triangle_count(),
-                model.nodes.len(),
+                model.materials.len().saturating_sub(1),
                 model.skins.len(),
-                model.clips.len()
+                model.clips.len(),
+                model
+                    .morph_groups
+                    .iter()
+                    .map(|g| g.target_names.len())
+                    .sum::<usize>()
             ));
             ui.separator();
             ui.toggle_value(&mut self.grid, "격자");
+            ui.separator();
+            ui.selectable_value(&mut self.shading, Shading::Lit, "조명")
+                .on_hover_text("기본 조명 (램버트)");
+            ui.selectable_value(&mut self.shading, Shading::Toon, "툰")
+                .on_hover_text("애니풍 — 명암 경계·그늘색·림. VRM MToon 재질은 그 설정을 쓴다");
+            ui.selectable_value(&mut self.shading, Shading::Unlit, "색만")
+                .on_hover_text("조명 없이 기본색·텍스처 그대로");
+            if !model.springs.is_empty() {
+                ui.toggle_value(&mut self.physics, format!("물리 ({})", model.springs.len()))
+                    .on_hover_text("스프링 본 — 머리카락·꼬리가 관성·중력으로 흔들린다");
+            }
+            ui.toggle_value(&mut self.outline, "외곽선")
+                .on_hover_text("툰 재질은 자기 외곽선 설정, 나머지는 모델 크기에 맞춘 기본 두께");
+            ui.separator();
             if !model.skins.is_empty() {
                 ui.toggle_value(&mut self.bones, "뼈대");
             }
             if ui.button("시점 초기화").clicked() {
                 self.camera = None;
             }
+            ui.separator();
+            if let Some(cam) = &mut self.camera {
+                for (label, yaw, pitch) in [
+                    ("정면", 0.0, 0.0),
+                    ("측면", 90.0, 0.0),
+                    ("3/4", 35.0, 10.0),
+                    ("뒤", 180.0, 0.0),
+                    ("위", 0.0, 80.0),
+                ] {
+                    if ui.small_button(label).clicked() {
+                        cam.set_angle(yaw, pitch);
+                    }
+                }
+                if ui
+                    .small_button("얼굴")
+                    .on_hover_text("머리 높이를 가까이 — 얼굴형·표정 확인")
+                    .clicked()
+                {
+                    cam.focus_head(&model);
+                }
+            }
         });
         if self.camera.is_none() || self.camera_for.as_ref() != Some(&path) {
             self.camera = Some(Camera::fit(&model));
             if self.camera_for.as_ref() != Some(&path) {
-                // 새 모델 — 첫 클립부터.
+                // 새 모델 — 첫 클립부터. 툰 재질이 있으면 툰으로 시작.
                 self.clip = (!model.clips.is_empty()).then_some(0);
                 self.time = 0.0;
+                self.shading = match std::env::var("WORLDCANVAS_SHADING").as_deref() {
+                    Ok("lit") => Shading::Lit,
+                    Ok("toon") => Shading::Toon,
+                    Ok("unlit") => Shading::Unlit,
+                    _ if model.materials.iter().any(|m| m.toon.is_some()) => Shading::Toon,
+                    _ => Shading::Lit,
+                };
+                if let Ok(name) = std::env::var("WORLDCANVAS_CLIP")
+                    && let Some(i) = model.clips.iter().position(|c| c.name == name)
+                {
+                    self.clip = Some(i);
+                }
+                self.spring.reset();
+                if std::env::var("WORLDCANVAS_PHYSICS").is_ok_and(|v| v == "0") {
+                    self.physics = false;
+                }
+                if std::env::var("WORLDCANVAS_BONES").is_ok_and(|v| v == "0") {
+                    self.bones = false;
+                }
+                self.expr = vec![0.0; model.expressions.len()];
+                self.morph = model
+                    .morph_groups
+                    .iter()
+                    .map(|g| vec![0.0; g.target_names.len()])
+                    .collect();
+                // WORLDCANVAS_EXPRESSION=blink:1,happy:0.5 — 스크린샷 확인용.
+                if let Ok(spec) = std::env::var("WORLDCANVAS_EXPRESSION") {
+                    for item in spec.split(',') {
+                        let (name, w) = item.split_once(':').unwrap_or((item, "1"));
+                        if let Some(i) = model.expressions.iter().position(|e| e.name == name) {
+                            self.expr[i] = w.parse().unwrap_or(1.0);
+                        }
+                    }
+                }
                 if let Some(t) = std::env::var("WORLDCANVAS_ANIM_TIME")
                     .ok()
                     .and_then(|t| t.parse().ok())
@@ -274,6 +418,11 @@ impl View3d {
         self.clip = self.clip.filter(|&c| c < model.clips.len());
         self.animation_bar(ui, &model);
         ui.separator();
+        if !model.morph_groups.is_empty() {
+            egui::Panel::right("morphs")
+                .default_size(220.0)
+                .show(ui, |ui| self.morph_panel(ui, &model));
+        }
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let Some(cam) = &mut self.camera else {
             return;
@@ -302,7 +451,15 @@ impl View3d {
         if resp.double_clicked() {
             *cam = Camera::fit(&model);
         }
-        let pose = model.pose(self.clip, self.time);
+        let now = ui.input(|i| i.time);
+        let dt = self.spring_clock.map_or(0.0, |t| (now - t) as f32);
+        self.spring_clock = Some(now);
+        let pose = if self.physics && !model.springs.is_empty() {
+            ui.ctx().request_repaint();
+            model.pose_spring(self.clip, self.time, &mut self.spring, dt)
+        } else {
+            model.pose(self.clip, self.time)
+        };
         let bones = if self.bones {
             model
                 .bone_lines(&pose)
@@ -319,10 +476,20 @@ impl View3d {
         } else {
             Vec::new()
         };
+        let (eye, view_proj) = (
+            cam.eye(),
+            cam.view_proj(rect.width() / rect.height().max(1.0)),
+        );
+        let morph = self.final_morph(&model, &pose);
         let paint = Paint {
+            eye,
+            shading: self.shading,
+            outline: self.outline,
+            default_outline: model.radius() * 0.004,
+            morph,
             pose,
             bones,
-            view_proj: cam.view_proj(rect.width() / rect.height().max(1.0)),
+            view_proj,
             light: Vec3::new(0.4, 0.8, 0.5),
             model,
             generation,
@@ -383,5 +550,76 @@ impl View3d {
                 );
             }
         });
+    }
+}
+
+impl View3d {
+    /// 표정·모프 조절 패널.
+    fn morph_panel(&mut self, ui: &mut egui::Ui, model: &Model) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if !model.expressions.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.strong("표정");
+                    if ui.small_button("초기화").clicked() {
+                        self.expr.iter_mut().for_each(|w| *w = 0.0);
+                    }
+                });
+                for (e, w) in model.expressions.iter().zip(self.expr.iter_mut()) {
+                    ui.add(egui::Slider::new(w, 0.0..=1.0).text(&e.name));
+                }
+                ui.separator();
+            }
+            ui.horizontal(|ui| {
+                ui.strong("모프");
+                if ui.small_button("초기화").clicked() {
+                    self.morph.iter_mut().flatten().for_each(|w| *w = 0.0);
+                }
+            });
+            for (g, ws) in model.morph_groups.iter().zip(self.morph.iter_mut()) {
+                egui::CollapsingHeader::new(format!("{} ({})", g.name, g.target_names.len()))
+                    .id_salt(("morph", g.gltf_mesh))
+                    .show(ui, |ui| {
+                        for (name, w) in g.target_names.iter().zip(ws.iter_mut()) {
+                            ui.add(egui::Slider::new(w, 0.0..=1.0).text(name));
+                        }
+                    });
+            }
+        });
+    }
+
+    /// 모프 최종 가중치 — 기본값(또는 애니메이션) + 표정 + 직접 조절, 0..1 로 자른다.
+    fn final_morph(&self, model: &Model, pose: &crate::model3d::Pose) -> Vec<(usize, Vec<f32>)> {
+        model
+            .morph_groups
+            .iter()
+            .enumerate()
+            .map(|(gi, g)| {
+                let mut w = pose
+                    .morph
+                    .iter()
+                    .find(|(m, _)| *m == g.gltf_mesh)
+                    .map_or_else(|| g.defaults.clone(), |(_, w)| w.clone());
+                w.resize(g.target_names.len(), 0.0);
+                if let Some(manual) = self.morph.get(gi) {
+                    for (a, b) in w.iter_mut().zip(manual) {
+                        *a += b;
+                    }
+                }
+                for (e, &ew) in model.expressions.iter().zip(&self.expr) {
+                    if ew <= 0.0 {
+                        continue;
+                    }
+                    for &(mesh, idx, bw) in &e.binds {
+                        if mesh == g.gltf_mesh
+                            && let Some(x) = w.get_mut(idx)
+                        {
+                            *x += ew * bw;
+                        }
+                    }
+                }
+                w.iter_mut().for_each(|x| *x = x.clamp(0.0, 1.0));
+                (g.gltf_mesh, w)
+            })
+            .collect()
     }
 }
