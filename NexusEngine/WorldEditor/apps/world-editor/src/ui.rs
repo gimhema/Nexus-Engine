@@ -610,7 +610,7 @@ impl EditorUi {
             economy.show(ui);
             storyboard.show(ui);
             trash.show(ui.ctx());
-            asset_drive.show(ui.ctx());
+            asset_drive.update(ui.ctx());
             if asset_drive.take_changed() {
                 content.refresh();
             }
@@ -636,6 +636,8 @@ impl EditorUi {
                     };
                     dispatch(action, &mut editors, model.dirty, &mut actions);
                 }
+                // 애셋 드라이브 — 콘텐츠 브라우저 위에 쌓이는 하단 패널.
+                asset_drive.show(ui);
                 outline_panel(ui, model, &mut actions);
                 inspector_panel(ui, model, &mut actions);
             }

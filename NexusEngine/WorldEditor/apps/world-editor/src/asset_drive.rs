@@ -663,6 +663,33 @@ fn scan_dir(dir: &Path) -> Vec<LocalEntry> {
         .collect()
 }
 
+/// 폴더 트리용 — 로컬 폴더의 하위 폴더 이름만 (MD5 를 읽지 않는다). 루트에서는 링크가 같은 이름을 가린다.
+fn local_dirs(map: &Mapper, path: &RemotePath) -> Vec<String> {
+    let mut dirs: Vec<String> = std::fs::read_dir(map.local(path))
+        .map(|read| {
+            read.flatten()
+                .filter(|d| d.file_type().is_ok_and(|t| t.is_dir()))
+                .filter_map(|d| d.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    if path.is_root() {
+        dirs.retain(|name| map.link(name).is_none());
+        dirs.extend(
+            map.links
+                .iter()
+                .filter(|(_, dir)| dir.is_dir())
+                .map(|(name, _)| name.clone()),
+        );
+    }
+    dirs
+}
+
+/// RFC 3339 시각을 `2026-12-12 03:04` 로 줄인다 (UTC 그대로).
+fn short_time(rfc3339: &str) -> String {
+    rfc3339.get(..16).unwrap_or(rfc3339).replace('T', " ")
+}
+
 /// 확인을 기다리는 작업.
 #[derive(Debug)]
 struct Confirm {
@@ -670,7 +697,10 @@ struct Confirm {
     job: Job,
 }
 
-/// 애셋 드라이브 창.
+/// 사용자가 고른 작업 — 확인이 필요하면 물을 말이 붙는다.
+type Pick = (Job, Option<String>);
+
+/// 애셋 드라이브 — 화면 아래 패널(콘텐츠 브라우저와 같은 배치: 폴더 트리 · 파일 목록 · 상세).
 #[derive(Debug)]
 pub(crate) struct AssetDrive {
     open: bool,
@@ -682,6 +712,12 @@ pub(crate) struct AssetDrive {
     cwd: RemotePath,
     remote: Option<Vec<Entry>>,
     local: Vec<LocalEntry>,
+    /// 읽어 온 드라이브 폴더 목록 — 폴더 트리가 쓴다. 새로고침하면 비운다.
+    listings: std::collections::HashMap<RemotePath, Vec<Entry>>,
+    /// 트리를 펼쳐 읽어야 할 폴더 — 작업이 비면 하나씩 보낸다.
+    want: Vec<RemotePath>,
+    /// 지금 폴더에서 고른 항목 이름.
+    selected: Option<String>,
     busy: Option<String>,
     progress: Option<(usize, usize)>,
     log: Vec<String>,
@@ -701,6 +737,9 @@ impl Default for AssetDrive {
             cwd: RemotePath::root(),
             remote: None,
             local: Vec::new(),
+            listings: std::collections::HashMap::new(),
+            want: Vec::new(),
+            selected: None,
             busy: None,
             progress: None,
             log: Vec::new(),
@@ -711,7 +750,11 @@ impl Default for AssetDrive {
     }
 }
 
+const RED: egui::Color32 = egui::Color32::from_rgb(220, 100, 100);
+const YELLOW: egui::Color32 = egui::Color32::from_rgb(230, 190, 80);
+
 impl AssetDrive {
+    /// 패널을 연다 (메뉴·스크립트 `drive`).
     pub(crate) fn open(&mut self) {
         self.open = true;
         self.reload_config();
@@ -760,6 +803,23 @@ impl AssetDrive {
         }
     }
 
+    /// 매 프레임 — 패널이 숨겨져 있어도 작업 결과를 받는다.
+    pub(crate) fn update(&mut self, ctx: &egui::Context) {
+        self.poll();
+        // 트리가 기다리는 폴더 목록 — 다른 작업이 없을 때 하나씩.
+        if self.busy.is_none() && matches!(self.status, Status::Ready { .. }) {
+            while let Some(path) = self.want.pop() {
+                if !self.listings.contains_key(&path) {
+                    self.send(Job::List(path), "폴더 읽는 중");
+                    break;
+                }
+            }
+        }
+        if self.busy.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
     fn poll(&mut self) {
         let Some(worker) = &self.worker else {
             return;
@@ -778,6 +838,8 @@ impl AssetDrive {
                     self.status = Status::Ready { account, root };
                     self.cwd = RemotePath::root();
                     self.remote = None;
+                    self.listings.clear();
+                    self.selected = None;
                     self.rescan_local();
                 }
                 Reply::RootMissing(root) => {
@@ -786,9 +848,10 @@ impl AssetDrive {
                 }
                 Reply::Listing(path, entries) => {
                     if path == self.cwd {
-                        self.remote = Some(entries);
+                        self.remote = Some(entries.clone());
                         self.rescan_local();
                     }
+                    self.listings.insert(path, entries);
                     self.busy = None;
                 }
                 Reply::Progress { label, done, total } => {
@@ -818,6 +881,9 @@ impl AssetDrive {
                     self.note(message);
                     self.status = Status::LoggedOut;
                     self.remote = None;
+                    self.listings.clear();
+                    self.want.clear();
+                    self.selected = None;
                     self.busy = None;
                     self.cwd = RemotePath::root();
                 }
@@ -825,8 +891,10 @@ impl AssetDrive {
         }
     }
 
+    /// 지금 폴더를 다시 읽는다. 트리가 읽어 둔 목록도 버린다 (올리기가 폴더를 만들었을 수 있다).
     fn refresh(&mut self) {
         if matches!(self.status, Status::Ready { .. }) {
+            self.listings.clear();
             let cwd = self.cwd.clone();
             self.send(Job::List(cwd), "목록 읽는 중");
         }
@@ -834,9 +902,24 @@ impl AssetDrive {
     }
 
     fn go(&mut self, path: RemotePath) {
+        if path == self.cwd {
+            return;
+        }
         self.cwd = path;
-        self.remote = None;
-        self.refresh();
+        self.selected = None;
+        match self.listings.get(&self.cwd) {
+            // 트리가 읽어 둔 폴더는 바로 보인다.
+            Some(entries) => {
+                self.remote = Some(entries.clone());
+                self.rescan_local();
+            }
+            None => {
+                self.remote = None;
+                let cwd = self.cwd.clone();
+                self.send(Job::List(cwd), "목록 읽는 중");
+                self.rescan_local();
+            }
+        }
     }
 
     fn login(&mut self) {
@@ -864,98 +947,283 @@ impl AssetDrive {
         }
     }
 
-    pub(crate) fn show(&mut self, ctx: &egui::Context) {
-        self.poll();
+    fn label_of(&self, path: &RemotePath) -> String {
+        if path.is_root() {
+            self.root.clone()
+        } else {
+            path.to_string()
+        }
+    }
+
+    /// 한 줄을 받는 작업 — 받을 수 없으면 `None`.
+    fn down_job(&self, row: &Row) -> Option<Pick> {
+        let ok = row.sync != Sync::BadName
+            && row.sync != Sync::GoogleDoc
+            && row.sync != Sync::Same
+            && row.remote.is_some();
+        let path = self.cwd.join(&row.name).ok().filter(|_| ok)?;
+        let dir = row.is_dir();
+        let ask = (dir || row.sync == Sync::Differs)
+            .then(|| format!("{path} 를 받으면 로컬 파일을 덮어씁니다."));
+        Some((Job::Download(vec![(path, dir)]), ask))
+    }
+
+    /// 한 줄을 올리는 작업 — 올릴 수 없으면 `None`.
+    fn up_job(&self, row: &Row) -> Option<Pick> {
+        let ok = row.sync != Sync::BadName && row.sync != Sync::Same && row.local.is_some();
+        let path = self.cwd.join(&row.name).ok().filter(|_| ok)?;
+        let dir = row.is_dir();
+        let ask = (dir || row.sync == Sync::Differs)
+            .then(|| format!("{path} 를 올리면 드라이브의 같은 이름 파일이 새 버전으로 바뀝니다."));
+        Some((Job::Upload(vec![(path, dir)]), ask))
+    }
+
+    fn folder_down(&self) -> Pick {
+        let here = self.cwd.clone();
+        let label = self.label_of(&here);
+        (
+            Job::Download(vec![(here, true)]),
+            Some(format!(
+                "'{label}' 아래를 통째로 받습니다. 로컬의 같은 경로 파일은 덮어씁니다."
+            )),
+        )
+    }
+
+    fn folder_up(&self) -> Pick {
+        let here = self.cwd.clone();
+        let label = self.label_of(&here);
+        (
+            Job::Upload(vec![(here, true)]),
+            Some(format!(
+                "로컬 '{label}' 아래를 통째로 올립니다. 드라이브의 같은 이름 파일은 새 버전으로 바뀝니다."
+            )),
+        )
+    }
+
+    fn run(&mut self, pick: Pick) {
+        match pick {
+            (job, Some(message)) => self.confirm = Some(Confirm { message, job }),
+            (job, None) => self.send(job, "작업 중"),
+        }
+    }
+
+    /// 하단 패널을 그린다. 콘텐츠 브라우저 뒤에 부르면 그 위에 쌓인다.
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
         if !self.open {
             return;
         }
-        if self.busy.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let ready = matches!(self.status, Status::Ready { .. });
+        let rows = merge(self.remote.as_deref().unwrap_or(&[]), &self.local);
+        let mut goto: Option<RemotePath> = None;
+        let mut pick: Option<Pick> = None;
+        egui::Panel::bottom("asset_drive")
+            .resizable(true)
+            .default_size(260.0)
+            .min_size(140.0)
+            .show(ui, |ui| {
+                egui::Panel::top("asset_drive_toolbar").show(ui, |ui| {
+                    self.toolbar(ui);
+                    if ready {
+                        self.address_bar(ui, &mut goto);
+                    }
+                    self.confirm_strip(ui);
+                });
+                egui::Panel::bottom("asset_drive_status").show(ui, |ui| {
+                    self.status_line(ui, &rows);
+                });
+                if !ready {
+                    egui::CentralPanel::default().show(ui, |ui| self.login_view(ui));
+                    return;
+                }
+                egui::Panel::left("asset_drive_tree")
+                    .resizable(true)
+                    .default_size(200.0)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("asset_drive_tree")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let map = self.map();
+                                self.tree(ui, &map, &RemotePath::root(), &mut goto);
+                            });
+                    });
+                egui::Panel::right("asset_drive_details")
+                    .resizable(true)
+                    .default_size(300.0)
+                    .show(ui, |ui| {
+                        if let Some(p) = self.details(ui, &rows) {
+                            pick = Some(p);
+                        }
+                    });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if let Some(p) = self.list(ui, &rows, &mut goto) {
+                        pick = Some(p);
+                    }
+                });
+            });
+        if let Some(p) = goto {
+            self.go(p);
         }
-        let mut open = self.open;
-        egui::Window::new("애셋 드라이브")
-            .id(egui::Id::new("asset_drive_window"))
-            .open(&mut open)
-            .default_size([640.0, 480.0])
-            .show(ctx, |ui| self.body(ui));
-        self.open = open;
+        if let Some(p) = pick {
+            self.run(p);
+        }
     }
 
-    fn body(&mut self, ui: &mut egui::Ui) {
-        if let Some(c) = &self.confirm {
-            ui.colored_label(egui::Color32::from_rgb(230, 190, 80), &c.message);
-            ui.horizontal(|ui| {
-                if ui.button("계속").clicked()
-                    && let Some(c) = self.confirm.take()
-                {
-                    self.send(c.job, "작업 중");
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy.is_some();
+        ui.horizontal(|ui| {
+            ui.strong("애셋 드라이브");
+            match &self.status {
+                Status::Ready { account, root } => {
+                    ui.weak(format!("· {account} · 루트 '{root}'"));
                 }
-                if ui.button("그만두기").clicked() {
-                    self.confirm = None;
+                Status::LoggingIn { .. } => {
+                    ui.weak("· 로그인 중");
+                }
+                Status::RootMissing(root) => {
+                    ui.weak(format!("· 루트 '{root}' 없음"));
+                }
+                Status::LoggedOut => {
+                    ui.weak("· 로그인되어 있지 않음");
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("×").on_hover_text("패널 닫기").clicked() {
+                    self.open = false;
+                }
+                let logged_in =
+                    matches!(self.status, Status::Ready { .. } | Status::RootMissing(_));
+                if logged_in
+                    && ui
+                        .add_enabled(!busy, egui::Button::new("로그아웃"))
+                        .clicked()
+                {
+                    self.send(Job::Logout, "로그아웃 중");
+                }
+                if matches!(self.status, Status::Ready { .. })
+                    && ui
+                        .add_enabled(!busy, egui::Button::new("⟳ 새로고침"))
+                        .clicked()
+                {
+                    self.refresh();
                 }
             });
-            ui.separator();
-        }
-        self.header(ui);
-        ui.separator();
-        if let Some(busy) = self.busy.clone() {
-            ui.horizontal(|ui| {
+        });
+    }
+
+    /// 경로 막대 — ⬆ · 루트 / 폴더 / … · 짝인 로컬 경로.
+    fn address_bar(&self, ui: &mut egui::Ui, goto: &mut Option<RemotePath>) {
+        let busy = self.busy.is_some();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!busy && !self.cwd.is_root(), egui::Button::new("⬆"))
+                .on_hover_text("위 폴더")
+                .clicked()
+            {
+                *goto = Some(self.cwd.parent());
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new(self.root.as_str()).small())
+                .clicked()
+            {
+                *goto = Some(RemotePath::root());
+            }
+            let parts = self.cwd.parts();
+            for i in 0..parts.len() {
+                ui.label("›");
+                if ui
+                    .add_enabled(!busy, egui::Button::new(parts[i].as_str()).small())
+                    .clicked()
+                    && let Ok(p) = RemotePath::new(parts[..=i].iter().cloned())
+                {
+                    *goto = Some(p);
+                }
+            }
+            ui.weak(format!("  ↔  {}", self.map().local(&self.cwd).display()));
+        });
+    }
+
+    fn confirm_strip(&mut self, ui: &mut egui::Ui) {
+        let Some(c) = &self.confirm else {
+            return;
+        };
+        let message = c.message.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(YELLOW, message);
+            if ui.button("계속").clicked()
+                && let Some(c) = self.confirm.take()
+            {
+                self.send(c.job, "작업 중");
+            }
+            if ui.button("그만두기").clicked() {
+                self.confirm = None;
+            }
+        });
+    }
+
+    /// 아래 줄 — 작업 중이면 진행, 아니면 개수·상태별 합계.
+    fn status_line(&mut self, ui: &mut egui::Ui, rows: &[Row]) {
+        ui.horizontal(|ui| {
+            if let Some(busy) = self.busy.clone() {
                 ui.spinner();
-                match self.progress {
-                    Some((done, total)) if total > 0 => {
-                        #[allow(clippy::cast_precision_loss)]
-                        let f = done as f32 / total as f32;
-                        ui.add(
-                            egui::ProgressBar::new(f)
-                                .desired_width(120.0)
-                                .text(format!("{done}/{total}")),
-                        );
-                    }
-                    _ => {}
+                if let Some((done, total)) = self.progress
+                    && total > 0
+                {
+                    #[allow(clippy::cast_precision_loss)]
+                    let f = done as f32 / total as f32;
+                    ui.add(
+                        egui::ProgressBar::new(f)
+                            .desired_width(140.0)
+                            .text(format!("{done}/{total}")),
+                    );
                 }
                 ui.label(busy);
-                if ui.button("취소").clicked() {
+                if ui.small_button("취소").clicked() {
                     self.cancel();
                 }
-            });
-        }
-        if matches!(self.status, Status::Ready { .. }) {
-            self.browser(ui);
-        } else {
-            ui.weak(format!(
-                "드라이브의 '{}' 폴더 ↔ 프로젝트의 {LOCAL_ROOT}/ 폴더. 로그인 정보는 저장하지 않습니다 — 에디터를 켤 때마다 로그인합니다.",
-                self.root
-            ));
-        }
-        if !self.log.is_empty() {
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .id_salt("asset_drive_log")
-                .max_height(80.0)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for line in &self.log {
-                        ui.small(line);
+                return;
+            }
+            if matches!(self.status, Status::Ready { .. }) {
+                ui.weak(format!("{}개 항목", rows.len()));
+                for sync in [Sync::Differs, Sync::RemoteOnly, Sync::LocalOnly] {
+                    let n = rows.iter().filter(|r| r.sync == sync).count();
+                    if n > 0 {
+                        ui.label(
+                            egui::RichText::new(format!("· {} {n}", sync.label()))
+                                .color(sync.color())
+                                .small(),
+                        );
                     }
+                }
+                if let Some(name) = &self.selected {
+                    ui.weak(format!("· 선택: {name}"));
+                }
+            }
+            if let Some(last) = self.log.last() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak(last);
                 });
-        }
+            }
+        });
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
+    /// 로그인 전 — 로그인 단추·진행·루트 만들기.
+    fn login_view(&mut self, ui: &mut egui::Ui) {
         let busy = self.busy.is_some();
+        ui.add_space(8.0);
         match self.status.clone() {
             Status::LoggedOut => {
-                ui.horizontal(|ui| {
-                    ui.label("로그인되어 있지 않습니다.");
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("구글 계정으로 로그인"))
-                        .clicked()
-                    {
-                        self.login();
-                    }
-                });
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new("구글 계정으로 로그인").min_size([180.0, 28.0].into()),
+                    )
+                    .clicked()
+                {
+                    self.login();
+                }
                 if let Some(e) = &self.client_error {
-                    ui.colored_label(egui::Color32::from_rgb(220, 100, 100), e);
+                    ui.colored_label(RED, e);
                 }
             }
             Status::LoggingIn { url, opened } => {
@@ -963,10 +1231,7 @@ impl AssetDrive {
                 if let Some(url) = url {
                     ui.horizontal(|ui| {
                         if !opened {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(230, 190, 80),
-                                "브라우저를 열지 못했습니다 —",
-                            );
+                            ui.colored_label(YELLOW, "브라우저를 열지 못했습니다 —");
                         }
                         if ui.button("로그인 주소 복사").clicked() {
                             ui.ctx().copy_text(url.clone());
@@ -981,163 +1246,192 @@ impl AssetDrive {
                 ui.label(format!(
                     "드라이브에 '{root}' 폴더가 없습니다 (이 계정이 볼 수 있는 곳에)."
                 ));
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(format!("내 드라이브에 '{root}' 만들기")),
-                        )
-                        .clicked()
-                    {
-                        self.send(Job::CreateRoot, "폴더 만드는 중");
-                    }
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("로그아웃"))
-                        .clicked()
-                    {
-                        self.send(Job::Logout, "로그아웃 중");
-                    }
-                });
-            }
-            Status::Ready { account, root } => {
-                ui.horizontal(|ui| {
-                    ui.label(format!("계정: {account}"));
-                    ui.weak(format!("· 루트: {root}"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("로그아웃"))
-                            .clicked()
-                        {
-                            self.send(Job::Logout, "로그아웃 중");
-                        }
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("새로고침"))
-                            .clicked()
-                        {
-                            self.refresh();
-                        }
-                    });
-                });
-            }
-        }
-    }
-
-    fn browser(&mut self, ui: &mut egui::Ui) {
-        let busy = self.busy.is_some();
-        // 경로 막대.
-        let mut goto = None;
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(!busy && !self.cwd.is_root(), egui::Button::new("⬆"))
-                .clicked()
-            {
-                goto = Some(self.cwd.parent());
-            }
-            if ui
-                .add_enabled(!busy, egui::Button::new(self.root.as_str()).small())
-                .clicked()
-            {
-                goto = Some(RemotePath::root());
-            }
-            let parts = self.cwd.parts().to_vec();
-            for i in 0..parts.len() {
-                ui.label("/");
                 if ui
-                    .add_enabled(!busy, egui::Button::new(parts[i].as_str()).small())
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(format!("내 드라이브에 '{root}' 만들기")),
+                    )
                     .clicked()
-                    && let Ok(p) = RemotePath::new(parts[..=i].iter().cloned())
                 {
-                    goto = Some(p);
+                    self.send(Job::CreateRoot, "폴더 만드는 중");
                 }
             }
-            ui.weak(format!("  ↔  {}", self.map().local(&self.cwd).display()));
-        });
-        let rows = merge(self.remote.as_deref().unwrap_or(&[]), &self.local);
-        let mut job: Option<(Job, Option<String>)> = None;
-        ui.horizontal(|ui| {
-            let here = self.cwd.clone();
-            let label = if here.is_root() { self.root.clone() } else { here.to_string() };
-            if ui.add_enabled(!busy, egui::Button::new("이 폴더 전체 받기")).clicked() {
-                job = Some((
-                    Job::Download(vec![(here.clone(), true)]),
-                    Some(format!("'{label}' 아래를 통째로 받습니다. 로컬의 같은 경로 파일은 덮어씁니다.")),
-                ));
+            Status::Ready { .. } => {}
+        }
+        ui.add_space(6.0);
+        ui.weak(format!(
+            "드라이브의 '{}' 폴더 ↔ 프로젝트의 {LOCAL_ROOT}/ 폴더. 로그인 정보는 저장하지 않습니다 — 에디터를 켤 때마다 로그인합니다.",
+            self.root
+        ));
+        self.log_view(ui);
+    }
+
+    /// 왼쪽 — 폴더 트리. 드라이브 폴더와 로컬 폴더를 합쳐 보인다. 펼친 폴더는 그때 읽는다.
+    fn tree(
+        &mut self,
+        ui: &mut egui::Ui,
+        map: &Mapper,
+        path: &RemotePath,
+        goto: &mut Option<RemotePath>,
+    ) {
+        let name = if path.is_root() {
+            self.root.clone()
+        } else {
+            path.name().unwrap_or_default().to_owned()
+        };
+        let picked = *path == self.cwd;
+        let id = ui.make_persistent_id(("asset_drive_tree", path.to_string()));
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            id,
+            path.is_root(),
+        );
+        // 지금 폴더의 조상은 펼친다 — 목록에서 들어가도 트리가 따라온다.
+        let ancestor = self.cwd.parts().starts_with(path.parts()) && !picked;
+        if ancestor {
+            state.set_open(true);
+        }
+        let open = state.is_open();
+        let mut kids: Vec<String> = Vec::new();
+        let remote = self.listings.get(path);
+        if let Some(entries) = remote {
+            kids.extend(
+                entries
+                    .iter()
+                    .filter(|e| e.kind == EntryKind::Folder && e.usable)
+                    .map(|e| e.name.clone()),
+            );
+        }
+        kids.extend(local_dirs(map, path));
+        kids.sort_unstable();
+        kids.dedup();
+        if open && remote.is_none() && !self.want.contains(path) {
+            self.want.push(path.clone());
+        }
+        let label = |ui: &mut egui::Ui, goto: &mut Option<RemotePath>| {
+            let text = format!("📁 {name}");
+            if ui.selectable_label(picked, text).clicked() {
+                *goto = Some(path.clone());
             }
-            if ui.add_enabled(!busy, egui::Button::new("이 폴더 전체 올리기")).clicked() {
-                job = Some((
-                    Job::Upload(vec![(here.clone(), true)]),
-                    Some(format!("로컬 '{label}' 아래를 통째로 올립니다. 드라이브의 같은 이름 파일은 새 버전으로 바뀝니다.")),
-                ));
+        };
+        // 읽기 전에는 하위가 있는지 모른다 — 펼칠 수 있게 둔다.
+        if kids.is_empty() && remote.is_some() {
+            ui.horizontal(|ui| {
+                ui.add_space(ui.spacing().indent);
+                label(ui, goto);
+            });
+            return;
+        }
+        state.show_header(ui, |ui| label(ui, goto)).body(|ui| {
+            if kids.is_empty() {
+                ui.weak("읽는 중…");
+            }
+            for kid in &kids {
+                if let Ok(p) = path.join(kid) {
+                    self.tree(ui, map, &p, goto);
+                }
             }
         });
+    }
+
+    /// 가운데 — 지금 폴더의 파일 목록. 누르면 고르고, 폴더는 두 번 눌러 들어간다. 오른쪽 클릭은 메뉴.
+    fn list(
+        &mut self,
+        ui: &mut egui::Ui,
+        rows: &[Row],
+        goto: &mut Option<RemotePath>,
+    ) -> Option<Pick> {
+        let busy = self.busy.is_some();
+        let mut pick = None;
         if self.remote.is_none() {
             ui.weak("드라이브 목록을 읽는 중…");
         }
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::both()
             .id_salt("asset_drive_rows")
-            .max_height((ui.available_height() - 100.0).max(120.0))
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Grid::new("asset_drive_grid")
                     .striped(true)
                     .num_columns(5)
+                    .spacing([16.0, 4.0])
+                    .min_col_width(60.0)
                     .show(ui, |ui| {
                         ui.strong("이름");
+                        ui.strong("상태");
                         ui.strong("드라이브");
                         ui.strong("로컬");
-                        ui.strong("상태");
-                        ui.strong("");
+                        ui.strong("수정 (드라이브, UTC)");
                         ui.end_row();
-                        for row in &rows {
+                        for row in rows {
                             let dir = row.is_dir();
-                            let title = if dir { format!("📁 {}", row.name) } else { row.name.clone() };
-                            let usable = row.sync != Sync::BadName;
-                            if dir && usable {
-                                if ui.add_enabled(!busy, egui::Button::new(title).frame(false)).clicked()
+                            let icon = if dir {
+                                "📁"
+                            } else if row.sync == Sync::GoogleDoc {
+                                "📝"
+                            } else {
+                                "📄"
+                            };
+                            let picked = self.selected.as_deref() == Some(row.name.as_str());
+                            let r = ui.selectable_label(picked, format!("{icon} {}", row.name));
+                            if r.clicked() {
+                                self.selected = Some(row.name.clone());
+                            }
+                            let enter = dir && row.sync != Sync::BadName;
+                            if r.double_clicked()
+                                && enter
+                                && !busy
+                                && let Ok(p) = self.cwd.join(&row.name)
+                            {
+                                *goto = Some(p);
+                            }
+                            let can_down = self.down_job(row).is_some();
+                            let can_up = self.up_job(row).is_some();
+                            let _ = r.context_menu(|ui| {
+                                self.selected = Some(row.name.clone());
+                                if enter
+                                    && ui.add_enabled(!busy, egui::Button::new("열기")).clicked()
                                     && let Ok(p) = self.cwd.join(&row.name)
                                 {
-                                    goto = Some(p);
+                                    *goto = Some(p);
+                                    ui.close();
                                 }
-                            } else {
-                                ui.label(title);
+                                if ui
+                                    .add_enabled(!busy && can_down, egui::Button::new("⬇ 받기"))
+                                    .clicked()
+                                {
+                                    pick = self.down_job(row);
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(!busy && can_up, egui::Button::new("⬆ 올리기"))
+                                    .clicked()
+                                {
+                                    pick = self.up_job(row);
+                                    ui.close();
+                                }
+                            });
+                            let mut status = format!("● {}", row.sync.label());
+                            if row.remote.as_ref().is_some_and(|e| e.duplicate) {
+                                status.push_str(" · 같은 이름 여럿");
                             }
+                            ui.label(egui::RichText::new(status).color(row.sync.color()));
                             ui.label(match &row.remote {
-                                Some(e) if e.kind == EntryKind::Folder => "있음".to_owned(),
+                                Some(e) if e.kind == EntryKind::Folder => "폴더".to_owned(),
                                 Some(e) => e.size.map_or_else(|| "—".to_owned(), human_size),
                                 None => String::new(),
                             });
                             ui.label(match &row.local {
-                                Some(l) if l.is_dir => "있음".to_owned(),
+                                Some(l) if l.is_dir => "폴더".to_owned(),
                                 Some(l) => human_size(l.size),
                                 None => String::new(),
                             });
-                            let mut status = egui::RichText::new(row.sync.label()).color(row.sync.color());
-                            if row.remote.as_ref().is_some_and(|e| e.duplicate) {
-                                status = egui::RichText::new(format!("{} · 같은 이름 여럿", row.sync.label()))
-                                    .color(row.sync.color());
-                            }
-                            ui.label(status);
-                            ui.horizontal(|ui| {
-                                let Ok(path) = self.cwd.join(&row.name) else {
-                                    return;
-                                };
-                                let can_down = usable
-                                    && row.sync != Sync::GoogleDoc
-                                    && row.sync != Sync::Same
-                                    && row.remote.is_some();
-                                let can_up = usable && row.sync != Sync::Same && row.local.is_some();
-                                if ui.add_enabled(!busy && can_down, egui::Button::new("받기").small()).clicked() {
-                                    let ask = (dir || row.sync == Sync::Differs).then(|| {
-                                        format!("{path} 를 받으면 로컬 파일을 덮어씁니다.")
-                                    });
-                                    job = Some((Job::Download(vec![(path.clone(), dir)]), ask));
-                                }
-                                if ui.add_enabled(!busy && can_up, egui::Button::new("올리기").small()).clicked() {
-                                    let ask = (dir || row.sync == Sync::Differs).then(|| {
-                                        format!("{path} 를 올리면 드라이브의 같은 이름 파일이 새 버전으로 바뀝니다.")
-                                    });
-                                    job = Some((Job::Upload(vec![(path, dir)]), ask));
-                                }
-                            });
+                            ui.weak(
+                                row.remote
+                                    .as_ref()
+                                    .and_then(|e| e.modified.as_deref())
+                                    .map(short_time)
+                                    .unwrap_or_default(),
+                            );
                             ui.end_row();
                         }
                     });
@@ -1145,15 +1439,123 @@ impl AssetDrive {
                     ui.weak("비어 있습니다.");
                 }
             });
-        if let Some(p) = goto {
-            self.go(p);
-        }
-        if let Some((job, ask)) = job {
-            match ask {
-                Some(message) => self.confirm = Some(Confirm { message, job }),
-                None => self.send(job, "작업 중"),
+        pick
+    }
+
+    /// 오른쪽 — 고른 항목(없으면 지금 폴더)의 자세한 정보와 받기·올리기, 그 아래 기록.
+    fn details(&mut self, ui: &mut egui::Ui, rows: &[Row]) -> Option<Pick> {
+        let busy = self.busy.is_some();
+        let mut pick = None;
+        let row = self
+            .selected
+            .as_deref()
+            .and_then(|name| rows.iter().find(|r| r.name == name));
+        match row {
+            Some(row) => {
+                ui.strong(&row.name);
+                ui.label(egui::RichText::new(row.sync.label()).color(row.sync.color()));
+                egui::Grid::new("asset_drive_detail")
+                    .num_columns(2)
+                    .spacing([10.0, 2.0])
+                    .show(ui, |ui| {
+                        if let Ok(p) = self.cwd.join(&row.name) {
+                            ui.weak("드라이브");
+                            ui.label(format!(
+                                "{}/{}",
+                                self.root,
+                                p.to_string().trim_start_matches('/')
+                            ));
+                            ui.end_row();
+                            ui.weak("로컬");
+                            ui.label(self.map().local(&p).display().to_string());
+                            ui.end_row();
+                        }
+                        if let Some(e) = &row.remote {
+                            if let Some(size) = e.size {
+                                ui.weak("드라이브 크기");
+                                ui.label(human_size(size));
+                                ui.end_row();
+                            }
+                            if let Some(m) = &e.modified {
+                                ui.weak("수정 (UTC)");
+                                ui.label(short_time(m));
+                                ui.end_row();
+                            }
+                            if let Some(md5) = &e.md5 {
+                                ui.weak("드라이브 MD5");
+                                ui.monospace(md5);
+                                ui.end_row();
+                            }
+                        }
+                        if let Some(l) = &row.local
+                            && !l.is_dir
+                        {
+                            ui.weak("로컬 크기");
+                            ui.label(human_size(l.size));
+                            ui.end_row();
+                            if let Some(md5) = &l.md5 {
+                                ui.weak("로컬 MD5");
+                                ui.monospace(md5);
+                                ui.end_row();
+                            }
+                        }
+                    });
+                let can_down = self.down_job(row).is_some();
+                let can_up = self.up_job(row).is_some();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy && can_down, egui::Button::new("⬇ 받기"))
+                        .clicked()
+                    {
+                        pick = self.down_job(row);
+                    }
+                    if ui
+                        .add_enabled(!busy && can_up, egui::Button::new("⬆ 올리기"))
+                        .clicked()
+                    {
+                        pick = self.up_job(row);
+                    }
+                });
+            }
+            None => {
+                ui.strong(format!("📁 {}", self.label_of(&self.cwd)));
+                ui.weak(format!("↔ {}", self.map().local(&self.cwd).display()));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("⬇ 폴더 전체 받기"))
+                        .clicked()
+                    {
+                        pick = Some(self.folder_down());
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("⬆ 폴더 전체 올리기"))
+                        .clicked()
+                    {
+                        pick = Some(self.folder_up());
+                    }
+                });
+                ui.weak("항목을 누르면 자세히 보입니다. 폴더는 두 번 눌러 들어갑니다.");
             }
         }
+        self.log_view(ui);
+        pick
+    }
+
+    fn log_view(&self, ui: &mut egui::Ui) {
+        if self.log.is_empty() {
+            return;
+        }
+        ui.separator();
+        ui.weak("기록");
+        egui::ScrollArea::vertical()
+            .id_salt("asset_drive_log")
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for line in &self.log {
+                    ui.small(line);
+                }
+            });
     }
 }
 
