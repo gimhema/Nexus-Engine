@@ -278,6 +278,15 @@ struct MaterialSrc {
     /// 엔젤링 띠 날카로움 (기본 18).
     #[serde(default)]
     hair_shine_power: Option<f32>,
+    /// 이 재질(앞머리·애교머리)이 얼굴에 실시간 2D 스텐실 그림자를 드리운다.
+    #[serde(default)]
+    cast_hair_shadow: bool,
+    /// 이 재질(얼굴 피부)이 앞머리 그림자를 받는다 (`"#rrggbb"` 또는 `"#rrggbbaa"`).
+    #[serde(default)]
+    receive_hair_shadow: Option<String>,
+    /// 애니풍 2D SDF 얼굴 그림자 맵 사용 — 구면 음영 대신 볼·콧대·턱에 깔끔한 일러스트 그림자를 만든다.
+    #[serde(default)]
+    face_sdf: bool,
 }
 
 fn default_rough() -> f32 {
@@ -372,6 +381,20 @@ struct PartSrc {
     gradient: Option<GradientSrc>,
 }
 
+/// 스윕 단면 형태 — 머리카락 가닥의 날카로운 능선·오목한 커브·리본 날을 조각한다.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+enum SweepProfile {
+    /// 기본 타원(원형) 단면.
+    #[default]
+    Round,
+    /// 마름모 능선 단면 — 가운데가 또렷하게 서고 양 끝이 날카로운 애니 헤어 블레이드.
+    Diamond,
+    /// 초승달 단면 — 앞면은 볼록하고 뒷면이 오목하게 감싸는 애니 헤어 카드.
+    Crescent,
+    /// 칼날 리본 단면 — 앞면이 평평하고 가장자리가 날렵하게 빠지는 가닥·리본.
+    Ribbon,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Shape {
@@ -431,6 +454,12 @@ enum Shape {
         /// 단면 회전(°) — 납작한 단면의 방향.
         #[serde(default)]
         twist: f32,
+        /// 경로 점마다 단면 회전(°) — 비어 있으면 `twist` 를 전체에 쓴다.
+        #[serde(default)]
+        twists: Vec<f32>,
+        /// 단면 모양 (기본 Round · Diamond · Crescent · Ribbon).
+        #[serde(default)]
+        profile: SweepProfile,
         #[serde(default = "yes")]
         cap: bool,
     },
@@ -889,6 +918,8 @@ fn shape_geo(shape: &Shape) -> Result<Geo> {
             steps,
             flat,
             twist,
+            twists,
+            profile,
             cap,
         } => {
             sweep(
@@ -899,6 +930,8 @@ fn shape_geo(shape: &Shape) -> Result<Geo> {
                 steps.unwrap_or(6).clamp(1, 32),
                 flat.unwrap_or(1.0).max(0.01),
                 *twist,
+                twists,
+                *profile,
                 (*cap, *cap),
             )?;
         }
@@ -1405,6 +1438,47 @@ fn cr(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
 
 /// 스윕 — 경로를 캣멀롬으로 잇고, 평행 이동 프레임으로 단면을 세운다.
 #[allow(clippy::too_many_arguments)]
+fn sweep_section(profile: SweepProfile, a: f32, flat: f32) -> (f32, f32, f32, f32) {
+    let (sa, ca) = a.sin_cos();
+    match profile {
+        SweepProfile::Round => (ca, sa * flat, ca, sa / flat),
+        SweepProfile::Diamond => {
+            // x = ca (가로), y = 능선이 뾰족한 마름모 단면 (양끝 ca=±1 에서 두께 0 으로 수렴).
+            let x = ca;
+            let t = (1.0 - ca.abs()).max(0.0);
+            let y = sa.signum() * t.powf(0.88) * flat;
+            let ny = sa.signum().max(-1.0);
+            let nx = ca.signum() * 0.88 * t.max(0.05).powf(-0.12) * flat;
+            (x, y, nx, ny)
+        }
+        SweepProfile::Crescent => {
+            // 앞면(sa >= 0)은 매끈한 아치, 뒷면(sa < 0)은 살짝 오목하게 감싸는 애니 헤어 카드.
+            let x = ca;
+            let arch = (1.0 - ca * ca).max(0.0);
+            let y = if sa >= 0.0 {
+                arch.powf(0.72) * flat
+            } else {
+                (0.18 * arch - 0.34 * (1.0 - ca.abs())) * flat
+            };
+            let (nx, ny) = if sa >= 0.0 {
+                (ca * 1.44 * flat, 1.0)
+            } else {
+                (ca * 0.4 * flat, -1.0)
+            };
+            (x, y, nx, ny)
+        }
+        SweepProfile::Ribbon => {
+            // 앞뒤가 평탄하고 양 옆 가장자리가 날카로운 리본·헤어 가닥.
+            let x = ca;
+            let y = sa * (1.0 - ca * ca * 0.82).max(0.05) * flat;
+            let nx = ca * 1.64 * sa.abs() * flat;
+            let ny = sa / flat;
+            (x, y, nx, ny)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sweep(
     g: &mut Geo,
     path: &[V3],
@@ -1413,6 +1487,8 @@ fn sweep(
     steps: u32,
     flat: f32,
     twist: f32,
+    twists: &[f32],
+    profile: SweepProfile,
     caps: (bool, bool),
 ) -> Result<()> {
     if path.len() < 2 {
@@ -1424,6 +1500,12 @@ fn sweep(
             path.len()
         )));
     }
+    if !twists.is_empty() && twists.len() != path.len() {
+        return Err(Error::new(format!(
+            "Sweep twists 는 비우거나 경로 점 수({})만큼",
+            path.len()
+        )));
+    }
     let p: Vec<Vec3> = path.iter().map(|&q| v(q)).collect();
     let rad_at = |i: usize| {
         if radius.len() == 1 {
@@ -1432,10 +1514,18 @@ fn sweep(
             radius[i]
         }
     };
+    let tw_at = |i: usize| {
+        if twists.is_empty() {
+            twist
+        } else {
+            twists[i]
+        }
+    };
     let at = |i: isize| p[i.clamp(0, p.len() as isize - 1) as usize];
-    // 곡선 점과 반지름.
+    // 곡선 점·반지름·비틀림 보간.
     let mut pts = Vec::new();
     let mut rads = Vec::new();
+    let mut tws = Vec::new();
     for i in 0..p.len() - 1 {
         for k in 0..steps {
             let t = k as f32 / steps as f32;
@@ -1447,10 +1537,12 @@ fn sweep(
                 t,
             ));
             rads.push(rad_at(i) + (rad_at(i + 1) - rad_at(i)) * t);
+            tws.push(tw_at(i) + (tw_at(i + 1) - tw_at(i)) * t);
         }
     }
     pts.push(p[p.len() - 1]);
     rads.push(rad_at(p.len() - 1));
+    tws.push(tw_at(p.len() - 1));
 
     let n = pts.len();
     let tangent =
@@ -1462,9 +1554,7 @@ fn sweep(
     } else {
         Vec3::Y
     };
-    let mut nrm = t0.cross(up).normalize();
-    let tw = Quat::from_axis_angle(t0, twist.to_radians());
-    nrm = tw * nrm;
+    let mut base_nrm = t0.cross(up).normalize();
     let mut prev_t = t0;
     // 길이 비율 (v 좌표).
     let mut len = vec![0.0f32; n];
@@ -1477,14 +1567,15 @@ fn sweep(
         let t = tangent(k);
         // 평행 이동: 이전 접선→지금 접선 회전을 법선에 적용.
         let q = Quat::from_rotation_arc(prev_t, t);
-        nrm = (q * nrm).normalize_or(nrm);
+        base_nrm = (q * base_nrm).normalize_or(base_nrm);
         prev_t = t;
+        let nrm = (Quat::from_axis_angle(t, tws[k].to_radians()) * base_nrm).normalize_or(base_nrm);
         let bin = t.cross(nrm).normalize_or(Vec3::Z);
         for j in 0..=s {
             let a = TAU * j as f32 / s as f32;
-            let (sa, ca) = a.sin_cos();
-            let off = nrm * ca * rads[k] + bin * sa * rads[k] * flat;
-            let normal = (nrm * ca / 1.0 + bin * sa / flat).normalize_or(nrm);
+            let (px, py, nx, ny) = sweep_section(profile, a, flat);
+            let off = nrm * (px * rads[k]) + bin * (py * rads[k]);
+            let normal = (nrm * nx + bin * ny).normalize_or(nrm);
             g.push(
                 pts[k] + off,
                 normal,
@@ -1679,6 +1770,37 @@ fn project_uv(g: &mut Geo, mode: UvSrc, range: Option<((f32, f32), (f32, f32))>)
 }
 
 // ------------------------------------------------------------------ 조립
+
+/// 애니풍 2D 얼굴 그림자 SDF 맵 (128×128).
+/// u=0(빛 방향 쪽) → u=1(반대쪽 볼)로 갈수록 임계값이 부드럽게 낮아지며,
+/// 볼 곡선·콧대 옆 그림자·턱선 굴곡을 깔끔한 일러스트 형태로 고정한다.
+fn render_face_sdf() -> crate::export::Rgba8 {
+    let size = 128u32;
+    let mut img = crate::export::Rgba8::new(size, size);
+    for y in 0..size {
+        let v = (y as f32 + 0.5) / size as f32;
+        for x in 0..size {
+            let u = (x as f32 + 0.5) / size as f32;
+            // 기본 좌→우 램프 (빛쪽 0.96 .. 반대쪽 0.04)
+            let mut d = 0.96 - u * 0.92;
+            // 볼 중앙을 넓게 밝게 유지해 측면광에서 반대쪽 볼 외곽에만 깔끔한 초승달 그늘이 지도록
+            let cheek = (-((v - 0.70) / 0.16).powi(2) - ((u - 0.56) / 0.24).powi(2)).exp();
+            d += cheek * 0.11;
+            // 콧대 반대쪽 작은 삼각 그림자 포켓 (측면광이 강할 때 콧대 옆에 애니풍 코 그림자 출현)
+            let nose_shadow = (-((v - 0.72) / 0.08).powi(2) - ((u - 0.56) / 0.07).powi(2)).exp();
+            d -= nose_shadow * 0.14;
+            // 반대쪽 아래 턱선 음영 강조
+            let jaw = (-((v - 0.88) / 0.11).powi(2) - ((u - 0.76) / 0.22).powi(2)).exp();
+            d -= jaw * 0.10;
+            // 턱 끝 작은 반사광 보호
+            let chin_hi = (-((v - 0.94) / 0.05).powi(2) - ((u - 0.48) / 0.12).powi(2)).exp();
+            d += chin_hi * 0.06;
+            let val = (d.clamp(0.0, 1.0) * 255.0).round() as u8;
+            img.put(x, y, [val, val, val, 255]);
+        }
+    }
+    img
+}
 
 fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
@@ -1968,6 +2090,8 @@ impl Builder {
                     steps,
                     flat,
                     twist,
+                    twists,
+                    profile,
                     cap,
                 } if part.attach.is_some() => {
                     let at = part
@@ -2014,6 +2138,12 @@ impl Builder {
                     } else {
                         full_rad.extend(std::iter::repeat_n(first_r, path.len()));
                     }
+                    let mut full_twists: Vec<f32> = Vec::new();
+                    if !twists.is_empty() {
+                        let first_tw = twists.first().copied().unwrap_or(*twist);
+                        full_twists.extend(std::iter::repeat_n(first_tw, pts.len()));
+                        full_twists.extend(twists.iter().copied());
+                    }
                     let mut g = Geo::default();
                     sweep(
                         &mut g,
@@ -2023,6 +2153,8 @@ impl Builder {
                         steps.unwrap_or(6).clamp(1, 32),
                         flat.unwrap_or(1.0).max(0.01),
                         *twist,
+                        &full_twists,
+                        *profile,
                         (*cap && socket == Socket::Shoulder, *cap),
                     )
                     .map_err(|e| Error::new(format!("{label}: {e}")))?;
@@ -2576,7 +2708,8 @@ impl Builder {
                 || m.toony.is_some()
                 || m.rim.is_some()
                 || m.outline.is_some()
-                || m.hair_shine.is_some();
+                || m.hair_shine.is_some()
+                || m.face_sdf;
             if toon {
                 let shade = color3(&m.shade, "shade", name)?.unwrap_or([
                     c[0] * 0.55,
@@ -2609,7 +2742,13 @@ impl Builder {
                 if m.render_order != 0 {
                     mt["renderQueueOffsetNumber"] = json!(m.render_order);
                 }
-                if mat["pbrMetallicRoughness"]
+                if m.face_sdf {
+                    let png = crate::export::encode_png(&render_face_sdf())?;
+                    let view = bin.view(&png, None);
+                    images.push(json!({ "bufferView": view, "mimeType": "image/png" }));
+                    textures.push(json!({ "source": images.len() - 1, "sampler": 0 }));
+                    mt["shadeMultiplyTexture"] = json!({ "index": textures.len() - 1 });
+                } else if mat["pbrMetallicRoughness"]
                     .get("baseColorTexture")
                     .is_some()
                 {
@@ -2641,6 +2780,23 @@ impl Builder {
                 && o.fade > 0.0
             {
                 wc.insert("outlineFade".into(), json!(o.fade.clamp(0.0, 0.99)));
+            }
+            if m.cast_hair_shadow {
+                wc.insert("castHairShadow".into(), json!(true));
+            }
+            if let Some(s) = &m.receive_hair_shadow {
+                let mut hc = parse_color(s).ok_or_else(|| {
+                    Error::new(format!(
+                        "재질 {name}: receive_hair_shadow 색은 \"#rrggbb\" 또는 \"#rrggbbaa\" ({s})"
+                    ))
+                })?;
+                if s.len() == 7 {
+                    hc[3] = 0.36;
+                }
+                wc.insert("hairShadowColor".into(), json!(hc));
+            }
+            if m.face_sdf {
+                wc.insert("faceSdf".into(), json!(true));
             }
             if !wc.is_empty() {
                 mat["extras"] = json!({ "worldcanvas": Value::Object(wc) });
@@ -3267,6 +3423,8 @@ Model(
                 steps: None,
                 flat: Some(0.5),
                 twist: 30.0,
+                twists: Vec::new(),
+                profile: SweepProfile::Round,
                 cap: true,
             },
             Shape::Loft {
@@ -3759,5 +3917,35 @@ Model(
         // gradient 부품이 있는 프리미티브에는 COLOR_0 속성이 들어간다.
         let prims = j["meshes"][0]["primitives"].as_array().unwrap();
         assert!(prims.iter().any(|p| p["attributes"].get("COLOR_0").is_some()));
+    }
+
+    #[test]
+    fn sweep_profiles_twists_hair_shadow_and_face_sdf() {
+        let text = r##"Model(
+            materials: {
+                "face": (color: "#fff0e6", shade: "#edc2ba", face_sdf: true, receive_hair_shadow: "#c8889460"),
+                "bang": (color: "#9c647a", shade: "#683c52", cast_hair_shadow: true),
+            },
+            parts: [
+                (name: "head", shape: Sphere(radius: 0.12), uv: Front, material: "face"),
+                (name: "b1", shape: Sweep(path: [(0, 0.12, 0.08), (0, 0.06, 0.13), (0, 0.0, 0.12)],
+                 radius: [0.02, 0.015, 0.002], flat: 0.25, twists: [0.0, 10.0, 22.0], profile: Diamond), material: "bang"),
+                (name: "b2", shape: Sweep(path: [(0.03, 0.12, 0.08), (0.03, 0.0, 0.12)],
+                 radius: [0.02, 0.002], flat: 0.25, profile: Crescent), material: "bang"),
+                (name: "b3", shape: Sweep(path: [(-0.03, 0.12, 0.08), (-0.03, 0.0, 0.12)],
+                 radius: [0.02, 0.002], flat: 0.25, profile: Ribbon), material: "bang"),
+            ],
+        )"##;
+        let j = json_of(&build(text).unwrap().glb);
+        let mats = j["materials"].as_array().unwrap();
+        let find = |n: &str| mats.iter().find(|m| m["name"] == n).unwrap();
+        let face = find("face");
+        assert_eq!(face["extras"]["worldcanvas"]["faceSdf"], true);
+        assert!(face["extras"]["worldcanvas"]["hairShadowColor"].is_array());
+        assert!(face["extensions"]["VRMC_materials_mtoon"]["shadeMultiplyTexture"].is_object());
+        let bang = find("bang");
+        assert_eq!(bang["extras"]["worldcanvas"]["castHairShadow"], true);
+        // twists 길이 불일치는 오류.
+        assert!(build(r##"Model(materials: {"a": (color: "#ffffff")}, parts: [(shape: Sweep(path: [(0,0,0), (0,1,0)], radius: [0.1], twists: [0, 10, 20]), material: "a")])"##).is_err());
     }
 }

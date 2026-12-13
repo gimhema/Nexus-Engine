@@ -22,11 +22,19 @@ use wgpu::util::DeviceExt;
 use crate::model3d::{AlphaMode, Material, Model, OutlineMode, Vertex};
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const ND: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 const SAMPLES: u32 = 4;
 
 const SHADER: &str = r"
-struct U { view_proj: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32>, viewport: vec4<f32> };
+struct U {
+    view_proj: mat4x4<f32>,
+    light: vec4<f32>,
+    eye: vec4<f32>,
+    viewport: vec4<f32>,
+    hair_shadow: vec4<f32>,
+    cam_fwd: vec4<f32>,
+};
 struct D { model: mat4x4<f32>, joint_base: u32, skinned: u32, p0: u32, p1: u32 };
 struct M {
     base: vec4<f32>, emissive: vec4<f32>, shade: vec4<f32>, rim: vec4<f32>,
@@ -51,6 +59,11 @@ struct VOut {
     @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>, @location(2) tangent: vec4<f32>,
     @location(3) uv: vec2<f32>, @location(4) color: vec4<f32>,
+    @location(5) head_dir: vec2<f32>,
+};
+struct FOut {
+    @location(0) color: vec4<f32>,
+    @location(1) nd: vec4<f32>,
 };
 
 fn skin(v: VIn) -> mat4x4<f32> {
@@ -65,6 +78,9 @@ fn skin(v: VIn) -> mat4x4<f32> {
 @vertex fn vs(v: VIn) -> VOut {
     let mm = skin(v);
     let w = mm * vec4<f32>(v.pos, 1.0);
+    let l_xz = normalize(vec2<f32>(u.light.x, u.light.z) + vec2<f32>(1e-5, 0.0));
+    let hr = normalize((mm * vec4<f32>(1.0, 0.0, 0.0, 0.0)).xyz + vec3<f32>(1e-6));
+    let hf = normalize((mm * vec4<f32>(0.0, 0.0, 1.0, 0.0)).xyz + vec3<f32>(1e-6));
     var o: VOut;
     o.clip = u.view_proj * w;
     o.world = w.xyz;
@@ -72,6 +88,24 @@ fn skin(v: VIn) -> mat4x4<f32> {
     o.tangent = vec4<f32>((mm * vec4<f32>(v.tangent.xyz, 0.0)).xyz, v.tangent.w);
     o.uv = v.uv;
     o.color = v.color;
+    o.head_dir = vec2<f32>(dot(normalize(hr.xz + vec2<f32>(1e-5, 0.0)), l_xz), dot(normalize(hf.xz + vec2<f32>(1e-5, 0.0)), l_xz));
+    return o;
+}
+
+// 앞머리 실시간 스텐실 그림자 — 빛 반대(아래·옆)로 1cm 남짓 이동시켜 얼굴(stencil=1) 위에만 투사한다.
+@vertex fn vs_hair_shadow(v: VIn) -> VOut {
+    let mm = skin(v);
+    let l = normalize(u.light.xyz);
+    let shift = normalize(vec3<f32>(-l.x * 0.50, -1.0, 0.0)) * 0.011;
+    let w = mm * vec4<f32>(v.pos, 1.0) + vec4<f32>(shift, 0.0);
+    var o: VOut;
+    o.clip = u.view_proj * w;
+    o.world = w.xyz;
+    o.normal = vec3<f32>(0.0, 0.0, 1.0);
+    o.tangent = vec4<f32>(0.0);
+    o.uv = v.uv;
+    o.color = v.color;
+    o.head_dir = vec2<f32>(0.0);
     return o;
 }
 
@@ -96,6 +130,7 @@ fn skin(v: VIn) -> mat4x4<f32> {
         o.tangent = vec4<f32>(0.0);
         o.uv = v.uv;
         o.color = v.color;
+        o.head_dir = vec2<f32>(0.0);
         return o;
     }
     if (mode == 1u) {
@@ -113,6 +148,7 @@ fn skin(v: VIn) -> mat4x4<f32> {
     o.tangent = vec4<f32>(0.0);
     o.uv = v.uv;
     o.color = v.color;
+    o.head_dir = vec2<f32>(0.0);
     return o;
 }
 
@@ -130,11 +166,14 @@ fn base_color(i: VOut) -> vec4<f32> {
 
 fn out_alpha(a: f32) -> f32 { return select(1.0, a, m.params.w > 0.5); }
 
-@fragment fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+@fragment fn fs(i: VOut, @builtin(front_facing) front: bool) -> FOut {
     let base = base_color(i);
     // 법선 0 = 격자·뼈대선: 색 그대로.
     if (length(i.normal) < 0.01) {
-        return vec4<f32>(to_srgb(clamp(base.rgb, vec3<f32>(0.0), vec3<f32>(1.0))), out_alpha(base.a));
+        return FOut(
+            vec4<f32>(to_srgb(clamp(base.rgb, vec3<f32>(0.0), vec3<f32>(1.0))), out_alpha(base.a)),
+            vec4<f32>(0.0, 0.0, 0.0, 1000.0),
+        );
     }
     var n = normalize(i.normal);
     if (!front) { n = -n; }
@@ -159,15 +198,29 @@ fn out_alpha(a: f32) -> f32 { return select(1.0, a, m.params.w > 0.5); }
         var rim = vec3<f32>(0.0);
         var rim_pow = 5.0;
         if (m.flags.x == 1u) {
-            shade = m.shade.rgb * textureSample(t_shade, samp, i.uv).rgb;
+            if (m.extra.y > 0.5) {
+                shade = m.shade.rgb;
+            } else {
+                shade = m.shade.rgb * textureSample(t_shade, samp, i.uv).rgb;
+            }
             toony = m.shade.w;
             shift = m.params.x;
             rim = m.rim.rgb;
             rim_pow = m.rim.w;
         }
-        let lo = -1.0 + toony;
-        let hi = 1.0 - toony;
-        let t = clamp((ndl + shift - lo) / max(hi - lo, 1e-3), 0.0, 1.0);
+        var t: f32;
+        if (m.extra.y > 0.5) {
+            // 2D SDF 얼굴 그림자 맵 — 구면 노멀 그라데이션 대신 볼·콧대·턱선 일러스트 그림자를 만든다.
+            let flip = select(1.0 - i.uv.x, i.uv.x, i.head_dir.x >= 0.0);
+            let sdf = textureSample(t_shade, samp, vec2<f32>(flip, i.uv.y)).r;
+            let ang_t = 1.0 - (i.head_dir.y * 0.5 + 0.5);
+            let thresh = clamp(ang_t + shift * 0.45, 0.0, 1.0);
+            t = smoothstep(thresh - 0.04, thresh + 0.04, sdf);
+        } else {
+            let lo = -1.0 + toony;
+            let hi = 1.0 - toony;
+            t = clamp((ndl + shift - lo) / max(hi - lo, 1e-3), 0.0, 1.0);
+        }
         col = mix(shade, base.rgb, t);
         let v = normalize(u.eye.xyz - i.world);
         col += rim * pow(clamp(1.0 - dot(n, v), 0.0, 1.0), max(rim_pow, 1e-3));
@@ -175,51 +228,64 @@ fn out_alpha(a: f32) -> f32 { return select(1.0, a, m.params.w > 0.5); }
             let h = normalize(l + v);
             let ty = normalize(vec3<f32>(0.0, 1.0, 0.0) - n * n.y + vec3<f32>(0.0, 1e-5, 0.0));
             let th = dot(ty, h);
-            // 구면 방위각 기반 머릿결 파형 — UV 이음매 없이 가닥 결·지그재그 엔젤링을 만든다.
+            // 부드러운 애니풍 지그재그 엔젤링 — 앞머리에 노이즈 줄무늬 없이 깔끔하고 선명한 광택 띠를 만든다.
             let ang = atan2(n.x, n.z);
-            let tooth = sin(ang * 20.0) * 0.55 + sin(ang * 43.0 + 1.3) * 0.30 + sin(ang * 11.0 - 0.7) * 0.15;
-            let th_s = clamp(th + tooth * 0.11, -1.0, 1.0);
+            let tooth = sin(ang * 12.0) * 0.60 + sin(ang * 23.0 + 1.1) * 0.28 + sin(ang * 6.0 - 0.6) * 0.12;
+            let th_s = clamp(th + tooth * 0.075, -1.0, 1.0);
             let sin_th = sqrt(max(1.0 - th_s * th_s, 0.0));
             let band = pow(sin_th, max(m.hair_shine.w, 1.0));
-            let elev = smoothstep(-0.08, 0.22, n.y) * smoothstep(0.76, 0.28, n.y);
-            // 셀 셰이딩 2단 지그재그 엔젤링 (선명한 애니풍 하이라이트)
-            let ring1 = smoothstep(0.30, 0.42, band) * elev;
-            let ring2 = smoothstep(0.62, 0.72, band) * elev;
-            // 은은한 세로 머릿결 음영 (폴리곤 덩어리 느낌 해소)
-            let groove = sin(ang * 30.0 + sin(ang * 9.0) * 1.2) * 0.5 + 0.5;
-            let strand_shade = mix(0.92, 1.05, smoothstep(0.22, 0.78, groove));
-            col = col * strand_shade + m.hair_shine.rgb * (ring1 * 0.62 + ring2 * 0.58) * (0.45 + 0.55 * t);
+            let elev = smoothstep(-0.02, 0.24, n.y) * smoothstep(0.74, 0.30, n.y);
+            // 깔끔한 2단 셀 셰이딩 엔젤링 하이라이트
+            let ring1 = smoothstep(0.36, 0.46, band) * elev;
+            let ring2 = smoothstep(0.68, 0.78, band) * elev;
+            // 아주 은은한 실크 머릿결 변화 (과도한 세로 줄무늬 방지)
+            let groove = sin(ang * 16.0 + sin(ang * 5.0) * 0.8) * 0.5 + 0.5;
+            let strand_shade = mix(0.965, 1.025, smoothstep(0.25, 0.75, groove));
+            col = col * strand_shade + m.hair_shine.rgb * (ring1 * 0.70 + ring2 * 0.50) * (0.55 + 0.45 * t);
         }
     } else {
         let sky = mix(0.18, 0.35, n.y * 0.5 + 0.5);
         col = base.rgb * (sky + 0.65 * max(ndl, 0.0));
     }
     col += emis;
-    return vec4<f32>(to_srgb(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0))), out_alpha(base.a));
+    let lin_depth = dot(i.world, u.cam_fwd.xyz) - u.cam_fwd.w;
+    return FOut(
+        vec4<f32>(to_srgb(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0))), out_alpha(base.a)),
+        vec4<f32>(n, lin_depth),
+    );
 }
 
-@fragment fn fs_outline(i: VOut) -> @location(0) vec4<f32> {
+@fragment fn fs_outline(i: VOut) -> FOut {
     let base = base_color(i);
     var c = base.rgb * 0.22;
     if (m.flags.x == 1u) { c = m.outline.rgb; }
-    return vec4<f32>(to_srgb(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
+    return FOut(vec4<f32>(to_srgb(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0), vec4<f32>(0.0));
+}
+
+@fragment fn fs_hair_shadow(i: VOut) -> FOut {
+    let c = u.hair_shadow;
+    if (c.a <= 0.005) { discard; }
+    return FOut(vec4<f32>(to_srgb(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0))), c.a), vec4<f32>(0.0));
 }
 
 // 앞머리 뒤에 가려진 눈썹·속눈썹을 은은하게 비쳐 그린다 (정면·측면에서만, 뒤통수에서는 버린다).
-@fragment fn fs_over_hair(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+@fragment fn fs_over_hair(i: VOut, @builtin(front_facing) front: bool) -> FOut {
     let n = normalize(i.normal);
     let v = normalize(u.eye.xyz - i.world);
     if (!front || dot(n, v) < 0.2) { discard; }
     let base = base_color(i);
     let a = base.a * m.params.z;
     if (a <= 0.005) { discard; }
-    return vec4<f32>(to_srgb(clamp(base.rgb, vec3<f32>(0.0), vec3<f32>(1.0))), a);
+    return FOut(vec4<f32>(to_srgb(clamp(base.rgb, vec3<f32>(0.0), vec3<f32>(1.0))), a), vec4<f32>(0.0));
 }
 ";
 
 const BLIT: &str = r"
+struct BlitU { texel: vec2<f32>, crease: f32, pad: f32 };
 @group(0) @binding(0) var tex: texture_2d<f32>;
-@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(1) var nd_tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var<uniform> bu: BlitU;
 struct VOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
     let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
@@ -228,12 +294,43 @@ struct VOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
     o.uv = uv;
     return o;
 }
-@fragment fn fs(i: VOut) -> @location(0) vec4<f32> { return textureSample(tex, samp, i.uv); }
+fn apply_crease(c: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
+    if (bu.crease <= 0.001) { return c; }
+    let nd0 = textureSample(nd_tex, samp, uv);
+    if (length(nd0.xyz) < 0.1) { return c; }
+    let dx = vec2<f32>(bu.texel.x, 0.0);
+    let dy = vec2<f32>(0.0, bu.texel.y);
+    let ndL = textureSample(nd_tex, samp, uv - dx);
+    let ndR = textureSample(nd_tex, samp, uv + dx);
+    let ndU = textureSample(nd_tex, samp, uv - dy);
+    let ndD = textureSample(nd_tex, samp, uv + dy);
+    // 깊이 점프(겹치는 가닥·턱과 목·옷깃 경계)는 전경 픽셀에만 1px 선을 긋는다.
+    let ddL = select(0.0, ndL.w - nd0.w, length(ndL.xyz) > 0.1);
+    let ddR = select(0.0, ndR.w - nd0.w, length(ndR.xyz) > 0.1);
+    let ddU = select(0.0, ndU.w - nd0.w, length(ndU.xyz) > 0.1);
+    let ddD = select(0.0, ndD.w - nd0.w, length(ndD.xyz) > 0.1);
+    let d_jump = max(max(ddL, ddR), max(ddU, ddD));
+    let edge_d = smoothstep(0.028, 0.068, d_jump);
+    // 법선 꺾임(다이아몬드 헤어 능선·치마 주름·리본·책 모서리) 내부 선화.
+    let dnL = select(0.0, length(nd0.xyz - ndL.xyz), length(ndL.xyz) > 0.1);
+    let dnR = select(0.0, length(nd0.xyz - ndR.xyz), length(ndR.xyz) > 0.1);
+    let dnU = select(0.0, length(nd0.xyz - ndU.xyz), length(ndU.xyz) > 0.1);
+    let dnD = select(0.0, length(nd0.xyz - ndD.xyz), length(ndD.xyz) > 0.1);
+    let n_jump = max(max(dnL, dnR), max(dnU, dnD));
+    let edge_n = smoothstep(0.68, 1.22, n_jump);
+    let edge = clamp(max(edge_d, edge_n * 0.62), 0.0, 1.0) * bu.crease;
+    // 표면 색에 맞춘 웜-플럼 색선(colored lineart)으로 자연스럽게 블렌딩.
+    let ink = c.rgb * vec3<f32>(0.34, 0.22, 0.28);
+    return vec4<f32>(mix(c.rgb, ink, edge * 0.64), c.a);
+}
+@fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
+    return apply_crease(textureSample(tex, samp, i.uv), i.uv);
+}
 fn lin(c: vec3<f32>) -> vec3<f32> {
     return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
 }
 @fragment fn fs_linear(i: VOut) -> @location(0) vec4<f32> {
-    let c = textureSample(tex, samp, i.uv);
+    let c = apply_crease(textureSample(tex, samp, i.uv), i.uv);
     return vec4<f32>(lin(c.rgb), c.a);
 }
 ";
@@ -255,6 +352,18 @@ struct Uniforms {
     eye: [f32; 4],
     /// 화면 너비·높이, 기본 외곽선 두께(월드), 예비.
     viewport: [f32; 4],
+    /// 앞머리 투사 스텐실 그림자 색 (선형 RGBA).
+    hair_shadow: [f32; 4],
+    /// xyz 카메라 시선 단위벡터, w dot(target, cam_fwd) — 선형 깊이 기준.
+    cam_fwd: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BlitUniform {
+    texel: [f32; 2],
+    crease: f32,
+    pad: f32,
 }
 
 /// 그리기 하나의 유니폼 — 동적 오프셋으로 고른다.
@@ -296,6 +405,8 @@ struct Target {
     size: (u32, u32),
     msaa: wgpu::TextureView,
     resolve: wgpu::TextureView,
+    nd_msaa: wgpu::TextureView,
+    nd_resolve: wgpu::TextureView,
     depth: wgpu::TextureView,
     blit_bg: wgpu::BindGroup,
 }
@@ -322,6 +433,8 @@ struct GpuMaterial {
     toon_outline: Option<OutlineMode>,
     render_order: i32,
     over_hair: f32,
+    cast_hair_shadow: bool,
+    hair_shadow_color: Option<[f32; 4]>,
 }
 
 struct GpuModel {
@@ -334,6 +447,8 @@ struct GpuModel {
 struct Pipelines {
     opaque_cull: wgpu::RenderPipeline,
     opaque_both: wgpu::RenderPipeline,
+    opaque_face_stencil: wgpu::RenderPipeline,
+    hair_shadow: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
     over_hair: wgpu::RenderPipeline,
     outline: wgpu::RenderPipeline,
@@ -346,6 +461,7 @@ struct Pipelines {
 pub struct Gpu {
     pipes: Pipelines,
     uniform_buf: wgpu::Buffer,
+    blit_buf: wgpu::Buffer,
     uniform_layout: wgpu::BindGroupLayout,
     /// 그리기별 유니폼과 관절 행렬 — 모자라면 키워서 다시 만든다 (바인드 그룹도).
     draw_buf: wgpu::Buffer,
@@ -537,11 +653,28 @@ impl Gpu {
         });
         let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("wc3d-blit"),
-            entries: &[tex_entry(0), sampler_entry(1)],
+            entries: &[
+                tex_entry(0),
+                tex_entry(1),
+                sampler_entry(2),
+                buffer_entry(
+                    3,
+                    wgpu::ShaderStages::FRAGMENT,
+                    wgpu::BufferBindingType::Uniform,
+                    false,
+                    None,
+                ),
+            ],
         });
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wc3d-uniform"),
             size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let blit_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wc3d-blit-u"),
+            size: std::mem::size_of::<BlitUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -567,6 +700,8 @@ impl Gpu {
             depth_write: bool,
             depth_compare: wgpu::CompareFunction,
             blend: bool,
+            write_nd: bool,
+            stencil: wgpu::StencilState,
         }
         let make = |p: P| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -591,7 +726,7 @@ impl Gpu {
                     format: DEPTH,
                     depth_write_enabled: Some(p.depth_write),
                     depth_compare: Some(p.depth_compare),
-                    stencil: Default::default(),
+                    stencil: p.stencil,
                     bias: Default::default(),
                 }),
                 multisample: wgpu::MultisampleState {
@@ -602,11 +737,22 @@ impl Gpu {
                     module: &shader,
                     entry_point: Some(p.fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: COLOR,
-                        blend: p.blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &[
+                        Some(wgpu::ColorTargetState {
+                            format: COLOR,
+                            blend: p.blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: ND,
+                            blend: None,
+                            write_mask: if p.write_nd {
+                                wgpu::ColorWrites::ALL
+                            } else {
+                                wgpu::ColorWrites::empty()
+                            },
+                        }),
+                    ],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -615,6 +761,39 @@ impl Gpu {
         let tri = wgpu::PrimitiveTopology::TriangleList;
         let lines = wgpu::PrimitiveTopology::LineList;
         let le = wgpu::CompareFunction::LessEqual;
+        let no_stencil = wgpu::StencilState::default();
+        let face_write_stencil = wgpu::StencilState {
+            front: wgpu::StencilFaceState {
+                compare: wgpu::CompareFunction::Always,
+                fail_op: wgpu::StencilOperation::Keep,
+                depth_fail_op: wgpu::StencilOperation::Keep,
+                pass_op: wgpu::StencilOperation::Replace,
+            },
+            back: wgpu::StencilFaceState {
+                compare: wgpu::CompareFunction::Always,
+                fail_op: wgpu::StencilOperation::Keep,
+                depth_fail_op: wgpu::StencilOperation::Keep,
+                pass_op: wgpu::StencilOperation::Replace,
+            },
+            read_mask: 0xff,
+            write_mask: 0xff,
+        };
+        let hair_shadow_stencil = wgpu::StencilState {
+            front: wgpu::StencilFaceState {
+                compare: wgpu::CompareFunction::Equal,
+                fail_op: wgpu::StencilOperation::Keep,
+                depth_fail_op: wgpu::StencilOperation::Keep,
+                pass_op: wgpu::StencilOperation::Zero,
+            },
+            back: wgpu::StencilFaceState {
+                compare: wgpu::CompareFunction::Equal,
+                fail_op: wgpu::StencilOperation::Keep,
+                depth_fail_op: wgpu::StencilOperation::Keep,
+                pass_op: wgpu::StencilOperation::Zero,
+            },
+            read_mask: 0xff,
+            write_mask: 0xff,
+        };
         let opaque_cull = make(P {
             label: "wc3d-opaque",
             vs: "vs",
@@ -624,6 +803,8 @@ impl Gpu {
             depth_write: true,
             depth_compare: le,
             blend: false,
+            write_nd: true,
+            stencil: no_stencil.clone(),
         });
         let opaque_both = make(P {
             label: "wc3d-opaque2",
@@ -634,6 +815,34 @@ impl Gpu {
             depth_write: true,
             depth_compare: le,
             blend: false,
+            write_nd: true,
+            stencil: no_stencil.clone(),
+        });
+        // 얼굴 피부 — 깊이·G-버퍼 기록과 동시에 스텐실=1 을 남겨 앞머리 그림자 마스크로 쓴다.
+        let opaque_face_stencil = make(P {
+            label: "wc3d-face-stencil",
+            vs: "vs",
+            fs: "fs",
+            topology: tri,
+            cull: Some(wgpu::Face::Back),
+            depth_write: true,
+            depth_compare: le,
+            blend: false,
+            write_nd: true,
+            stencil: face_write_stencil,
+        });
+        // 앞머리 실시간 스텐실 그림자 — 스텐실==1 인 얼굴에만 한 번(pass→0) 균일한 2D 셀 그림자를 칠한다.
+        let hair_shadow = make(P {
+            label: "wc3d-hair-shadow",
+            vs: "vs_hair_shadow",
+            fs: "fs_hair_shadow",
+            topology: tri,
+            cull: None,
+            depth_write: false,
+            depth_compare: le,
+            blend: true,
+            write_nd: false,
+            stencil: hair_shadow_stencil,
         });
         let blend = make(P {
             label: "wc3d-blend",
@@ -644,6 +853,8 @@ impl Gpu {
             depth_write: false,
             depth_compare: le,
             blend: true,
+            write_nd: false,
+            stencil: no_stencil.clone(),
         });
         // 앞머리 뒤에 가려진 눈썹·속눈썹만(Greater) 반투명으로 한 번 더 그린다.
         let over_hair = make(P {
@@ -655,6 +866,8 @@ impl Gpu {
             depth_write: false,
             depth_compare: wgpu::CompareFunction::Greater,
             blend: true,
+            write_nd: false,
+            stencil: no_stencil.clone(),
         });
         // 외곽선: 앞면을 버리고 부풀린 뒷면만 — 몸 둘레에 테두리로 남는다.
         let outline = make(P {
@@ -666,6 +879,8 @@ impl Gpu {
             depth_write: true,
             depth_compare: le,
             blend: false,
+            write_nd: false,
+            stencil: no_stencil.clone(),
         });
         let line = make(P {
             label: "wc3d-line",
@@ -676,6 +891,8 @@ impl Gpu {
             depth_write: true,
             depth_compare: le,
             blend: false,
+            write_nd: false,
+            stencil: no_stencil.clone(),
         });
         // 뼈대선은 메시에 가려지지 않게 깊이 검사 없이 맨 위에.
         let bone = make(P {
@@ -687,6 +904,8 @@ impl Gpu {
             depth_write: false,
             depth_compare: wgpu::CompareFunction::Always,
             blend: false,
+            write_nd: false,
+            stencil: no_stencil,
         });
 
         let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -760,6 +979,8 @@ impl Gpu {
             pipes: Pipelines {
                 opaque_cull,
                 opaque_both,
+                opaque_face_stencil,
+                hair_shadow,
                 blend,
                 over_hair,
                 outline,
@@ -768,6 +989,7 @@ impl Gpu {
                 blit,
             },
             uniform_buf,
+            blit_buf,
             uniform_layout,
             draw_buf,
             joint_buf,
@@ -812,6 +1034,12 @@ impl Gpu {
             1,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
+        let nd_msaa = make(ND, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let nd_resolve = make(
+            ND,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
         let depth = make(DEPTH, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT);
         let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("wc3d-blit"),
@@ -823,7 +1051,15 @@ impl Gpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&nd_resolve),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.blit_buf.as_entire_binding(),
                 },
             ],
         });
@@ -831,6 +1067,8 @@ impl Gpu {
             size,
             msaa,
             resolve,
+            nd_msaa,
+            nd_resolve,
             depth,
             blit_bg,
         });
@@ -895,7 +1133,7 @@ impl Gpu {
             .map(|mat| {
                 let base = pick(mat.base_tex, true, &self.white);
                 let normal = pick(mat.normal_tex, false, &self.flat_normal);
-                let shade = pick(mat.toon.and_then(|t| t.shade_tex), true, &self.white);
+                let shade = pick(mat.toon.and_then(|t| t.shade_tex), !mat.face_sdf, &self.white);
                 let emis = pick(mat.emissive_tex, true, &self.white);
                 GpuMaterial {
                     bind: material_group(
@@ -914,6 +1152,8 @@ impl Gpu {
                     toon_outline: mat.toon.map(|t| t.outline),
                     render_order: mat.render_order,
                     over_hair: mat.over_hair,
+                    cast_hair_shadow: mat.cast_hair_shadow,
+                    hair_shadow_color: mat.hair_shadow_color,
                 }
             })
             .collect();
@@ -971,7 +1211,7 @@ fn material_uniform(mat: &Material) -> MaterialUniform {
                 0.0
             },
         ],
-        extra: [mat.outline_fade, 0.0, 0.0, 0.0],
+        extra: [mat.outline_fade, if mat.face_sdf { 1.0 } else { 0.0 }, 0.0, 0.0],
         flags: [
             u32::from(toon.is_some()),
             u32::from(mat.unlit),
@@ -1061,6 +1301,7 @@ pub struct Paint {
     pub generation: u64,
     pub view_proj: Mat4,
     pub eye: Vec3,
+    pub target: Vec3,
     pub light: Vec3,
     pub rect: egui::Rect,
     pub background: [f32; 4],
@@ -1068,6 +1309,8 @@ pub struct Paint {
     pub shading: Shading,
     /// 외곽선 그리기. 툰 재질은 자기 설정, 나머지는 `default_outline` 두께(월드).
     pub outline: bool,
+    /// 화면 공간 깊이·법선 내부 선화(색선) 세기 (0 끔 .. 1).
+    pub crease: f32,
     pub default_outline: f32,
     /// 이번 프레임 자세 — 노드 전역 행렬과 스킨별 관절 행렬.
     pub pose: crate::model3d::Pose,
@@ -1134,13 +1377,27 @@ impl Paint {
             Shading::Toon => 1.0,
             Shading::Unlit => 2.0,
         };
+        let hair_shadow = gpu
+            .model
+            .as_ref()
+            .and_then(|m| m.materials.iter().find_map(|mat| mat.hair_shadow_color))
+            .unwrap_or([0.0; 4]);
+        let fwd = (self.target - self.eye).normalize_or(Vec3::NEG_Z);
         let u = Uniforms {
             view_proj: self.view_proj.to_cols_array(),
             light: self.light.extend(0.0).to_array(),
             eye: self.eye.extend(shading).to_array(),
             viewport: [w as f32, h as f32, self.default_outline, 0.0],
+            hair_shadow,
+            cam_fwd: [fwd.x, fwd.y, fwd.z, self.target.dot(fwd)],
         };
         queue.write_buffer(&gpu.uniform_buf, 0, bytemuck::bytes_of(&u));
+        let bu = BlitUniform {
+            texel: [1.0 / (w.max(1) as f32), 1.0 / (h.max(1) as f32)],
+            crease: if self.outline { self.crease } else { 0.0 },
+            pad: 0.0,
+        };
+        queue.write_buffer(&gpu.blit_buf, 0, bytemuck::bytes_of(&bu));
 
         // 관절 행렬을 이어 붙이고, 스킨마다 시작 번호를 기억한다.
         let mut joint_mats: Vec<[f32; 16]> = Vec::new();
@@ -1254,22 +1511,41 @@ impl CallbackTrait for Paint {
         let [r, g, b, a] = self.background.map(f64::from);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("wc3d"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target.msaa,
-                depth_slice: None,
-                resolve_target: Some(&target.resolve),
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
-                    store: wgpu::StoreOp::Discard,
-                },
-            })],
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &target.msaa,
+                    depth_slice: None,
+                    resolve_target: Some(&target.resolve),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                        store: wgpu::StoreOp::Discard,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &target.nd_msaa,
+                    depth_slice: None,
+                    resolve_target: Some(&target.nd_resolve),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1000.0,
+                        }),
+                        store: wgpu::StoreOp::Discard,
+                    },
+                }),
+            ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &target.depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Discard,
                 }),
-                stencil_ops: None,
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Discard,
+                }),
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -1296,10 +1572,40 @@ impl CallbackTrait for Paint {
             pass.draw_indexed(0..m.count, 0, 0..1);
         };
 
-        // 불투명·마스크.
+        // 1. 앞머리 그림자를 받는 얼굴 피부 먼저 그려 스텐실=1 마스크를 남긴다.
+        let mut has_receiver = false;
         for (k, m) in model.meshes.iter().enumerate() {
             let Some(mat) = material(m) else { continue };
-            if mat.alpha == AlphaMode::Blend {
+            if mat.alpha == AlphaMode::Blend || mat.hair_shadow_color.is_none() {
+                continue;
+            }
+            if !has_receiver {
+                pass.set_pipeline(&gpu.pipes.opaque_face_stencil);
+                pass.set_stencil_reference(1);
+                has_receiver = true;
+            }
+            draw(&mut pass, k, m);
+        }
+        // 2. 앞머리 실시간 스텐실 그림자 (스텐실==1 인 얼굴에만 1회 균일 투사 → 겹침 암화 없음!).
+        if has_receiver && self.shading == Shading::Toon {
+            let mut started = false;
+            for (k, m) in model.meshes.iter().enumerate() {
+                let Some(mat) = material(m) else { continue };
+                if !mat.cast_hair_shadow {
+                    continue;
+                }
+                if !started {
+                    pass.set_pipeline(&gpu.pipes.hair_shadow);
+                    pass.set_stencil_reference(1);
+                    started = true;
+                }
+                draw(&mut pass, k, m);
+            }
+        }
+        // 3. 나머지 불투명·마스크 메시.
+        for (k, m) in model.meshes.iter().enumerate() {
+            let Some(mat) = material(m) else { continue };
+            if mat.alpha == AlphaMode::Blend || mat.hair_shadow_color.is_some() {
                 continue;
             }
             pass.set_pipeline(if mat.double_sided {

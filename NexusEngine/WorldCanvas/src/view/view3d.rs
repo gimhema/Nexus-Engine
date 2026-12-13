@@ -8,6 +8,7 @@
 //! `WORLDCANVAS_ANGLE=20,10` — 처음 시점 (yaw°, pitch°, 0,0 = 정면).
 //! `WORLDCANVAS_CLIP=walk` · `WORLDCANVAS_BONES=0` — 처음 클립, 뼈대 끄기.
 //! `WORLDCANVAS_FOCUS=head` — 얼굴 확대로 시작.
+//! `WORLDCANVAS_ORTHO=1` · `WORLDCANVAS_CREASE=0` — 정사영 아이소메트릭, 내부 선화 끄기.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -92,14 +93,27 @@ impl Camera {
         self.target + Vec3::new(cp * sy, sp, cp * cy) * self.distance
     }
 
-    fn view_proj(&self, aspect: f32) -> Mat4 {
+    fn view_proj(&self, aspect: f32, ortho: bool) -> Mat4 {
         let view = glam::camera::rh::view::look_at_mat4(self.eye(), self.target, Vec3::Y);
-        let proj = glam::camera::rh::proj::directx::perspective(
-            45f32.to_radians(),
-            aspect.max(0.01),
-            self.distance * 0.01,
-            self.distance * 100.0,
-        );
+        let proj = if ortho {
+            let half_h = self.distance * (22.5f32.to_radians()).tan();
+            let half_w = half_h * aspect.max(0.01);
+            glam::camera::rh::proj::directx::orthographic(
+                -half_w,
+                half_w,
+                -half_h,
+                half_h,
+                -self.distance * 10.0,
+                self.distance * 10.0,
+            )
+        } else {
+            glam::camera::rh::proj::directx::perspective(
+                45f32.to_radians(),
+                aspect.max(0.01),
+                self.distance * 0.01,
+                self.distance * 100.0,
+            )
+        };
         proj * view
     }
 }
@@ -120,6 +134,8 @@ pub struct View3d {
     bones: bool,
     shading: Shading,
     outline: bool,
+    crease: bool,
+    ortho: bool,
     /// 스프링 본 물리.
     physics: bool,
     spring: crate::model3d::SpringState,
@@ -157,6 +173,8 @@ impl View3d {
             bones: true,
             shading: Shading::Lit,
             outline: true,
+            crease: !std::env::var("WORLDCANVAS_CREASE").is_ok_and(|v| v == "0"),
+            ortho: std::env::var("WORLDCANVAS_ORTHO").is_ok_and(|v| v == "1"),
             physics: true,
             spring: crate::model3d::SpringState::default(),
             spring_clock: None,
@@ -323,6 +341,8 @@ impl View3d {
             ));
             ui.separator();
             ui.toggle_value(&mut self.grid, "격자");
+            ui.toggle_value(&mut self.ortho, "정사영")
+                .on_hover_text("원근 왜곡 없는 아이소메트릭 정사영 카메라");
             ui.separator();
             ui.selectable_value(&mut self.shading, Shading::Lit, "조명")
                 .on_hover_text("기본 조명 (램버트)");
@@ -336,6 +356,8 @@ impl View3d {
             }
             ui.toggle_value(&mut self.outline, "외곽선")
                 .on_hover_text("툰 재질은 자기 외곽선 설정, 나머지는 모델 크기에 맞춘 기본 두께");
+            ui.toggle_value(&mut self.crease, "선화")
+                .on_hover_text("깊이·법선 경계 기반 내부 색선 (머리카락 가닥·턱선·주름)");
             ui.separator();
             if !model.skins.is_empty() {
                 ui.toggle_value(&mut self.bones, "뼈대");
@@ -476,15 +498,21 @@ impl View3d {
         } else {
             Vec::new()
         };
-        let (eye, view_proj) = (
-            cam.eye(),
-            cam.view_proj(rect.width() / rect.height().max(1.0)),
-        );
+        let target = cam.target;
+        let raw_eye = cam.eye();
+        let eye = if self.ortho {
+            target + (raw_eye - target).normalize_or(Vec3::Z) * (cam.distance * 80.0)
+        } else {
+            raw_eye
+        };
+        let view_proj = cam.view_proj(rect.width() / rect.height().max(1.0), self.ortho);
         let morph = self.final_morph(&model, &pose);
         let paint = Paint {
             eye,
+            target,
             shading: self.shading,
             outline: self.outline,
+            crease: if self.crease { 1.0 } else { 0.0 },
             default_outline: model.radius() * 0.004,
             morph,
             pose,

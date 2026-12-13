@@ -87,6 +87,12 @@ pub struct Material {
     pub hair_shine: [f32; 4],
     /// UV v=0(뿌리) → 1(끝) 외곽선 페이드 시작점 (0 = 전체 균일).
     pub outline_fade: f32,
+    /// 앞머리·애교머리가 얼굴에 실시간 스텐실 그림자를 드리운다.
+    pub cast_hair_shadow: bool,
+    /// 얼굴이 받는 앞머리 그림자 색 (선형 RGBA; None 이면 받지 않음).
+    pub hair_shadow_color: Option<[f32; 4]>,
+    /// 애니풍 2D SDF 얼굴 그림자 맵 사용 (`shade_tex` 를 선형 SDF 로 읽는다).
+    pub face_sdf: bool,
 }
 
 impl Default for Material {
@@ -108,6 +114,9 @@ impl Default for Material {
             over_hair: 0.0,
             hair_shine: [0.0; 4],
             outline_fade: 0.0,
+            cast_hair_shadow: false,
+            hair_shadow_color: None,
+            face_sdf: false,
         }
     }
 }
@@ -880,6 +889,9 @@ fn material(m: &gltf::Material, raw: &Value, index: usize) -> Material {
         over_hair: 0.0,
         hair_shine: [0.0; 4],
         outline_fade: 0.0,
+        cast_hair_shadow: false,
+        hair_shadow_color: None,
+        face_sdf: false,
     };
     if let Some(mt) = ext.and_then(|e| e.get("VRMC_materials_mtoon")) {
         let outline = match mt.get("outlineWidthMode").and_then(Value::as_str) {
@@ -914,6 +926,15 @@ fn material(m: &gltf::Material, raw: &Value, index: usize) -> Material {
         }
         if let Some(of) = num(wc.get("outlineFade")) {
             out.outline_fade = of.clamp(0.0, 0.99);
+        }
+        if wc.get("castHairShadow").and_then(Value::as_bool) == Some(true) {
+            out.cast_hair_shadow = true;
+        }
+        if let Some(hc) = arr::<4>(wc.get("hairShadowColor")) {
+            out.hair_shadow_color = Some(hc);
+        }
+        if wc.get("faceSdf").and_then(Value::as_bool) == Some(true) {
+            out.face_sdf = true;
         }
     }
     out
