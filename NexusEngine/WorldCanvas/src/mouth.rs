@@ -78,6 +78,11 @@ pub struct MouthSpec {
     pub tongue_color: Option<String>,
     #[serde(default)]
     pub teeth_color: Option<String>,
+    /// 아랫입술 은은한 혈색·광택 (0 없음 .. 1 — Line·Smile 아래 작은 립 틴트).
+    #[serde(default)]
+    pub gloss: f32,
+    #[serde(default)]
+    pub gloss_color: Option<String>,
 }
 
 fn hex(s: &str) -> Option<[f32; 3]> {
@@ -116,6 +121,7 @@ impl MouthSpec {
             ("inside", self.inside.as_ref()),
             ("tongue_color", self.tongue_color.as_ref()),
             ("teeth_color", self.teeth_color.as_ref()),
+            ("gloss_color", self.gloss_color.as_ref()),
         ] {
             if let Some(c) = c
                 && hex(c).is_none()
@@ -172,12 +178,29 @@ impl MouthSpec {
             .as_deref()
             .and_then(hex)
             .unwrap_or([1.0, 1.0, 1.0]);
+        let gloss_c = self
+            .gloss_color
+            .as_deref()
+            .and_then(hex)
+            .unwrap_or([0.94, 0.58, 0.62]);
+        let gloss = self.gloss.clamp(0.0, 1.0);
         let w = self.width.clamp(0.1, 1.0);
         let u = x / w;
         let lw = self.line_width.clamp(0.01, 0.3) * 2.0;
         let mut out: Px = ([0.0; 3], 0.0);
         match self.kind {
             MouthKind::Line | MouthKind::Frown => {
+                if gloss > 0.0 && u.abs() <= 0.72 {
+                    let c = if self.kind == MouthKind::Frown {
+                        self.curve.abs()
+                    } else {
+                        -self.curve
+                    };
+                    let cy = c * (1.0 - u * u) * 0.5 - lw * 1.15;
+                    let d = ((u / 0.55).powi(2) + ((y - cy) / (lw * 0.9)).powi(2)).sqrt();
+                    let ga = (1.0 - d).clamp(0.0, 1.0).powf(1.4) * 0.45 * gloss;
+                    out = over(out, gloss_c, ga);
+                }
                 if u.abs() <= 1.0 {
                     let c = if self.kind == MouthKind::Frown {
                         self.curve.abs()
@@ -186,7 +209,7 @@ impl MouthSpec {
                     };
                     // y = c(1 − u²) — Line(curve +) 는 가운데가 내려간 ‿.
                     let cy = c * (1.0 - u * u) * 0.5;
-                    let taper = 0.35 + 0.65 * (1.0 - u * u).max(0.0).sqrt();
+                    let taper = 0.28 + 0.72 * (1.0 - u * u).max(0.0).sqrt();
                     let d = (y - cy).abs() - lw * 0.5 * taper;
                     out = over(out, line_c, edge(d, px));
                 }
@@ -261,6 +284,7 @@ impl MouthSpec {
                 img.put(i, j, [to8(c[0]), to8(c[1]), to8(c[2]), to8(a)]);
             }
         }
+        crate::eye::bleed_transparent_rgb(&mut img, 2);
         img
     }
 }

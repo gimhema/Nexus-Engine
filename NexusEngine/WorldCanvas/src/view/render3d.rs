@@ -30,7 +30,7 @@ struct U { view_proj: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32>, viewport: v
 struct D { model: mat4x4<f32>, joint_base: u32, skinned: u32, p0: u32, p1: u32 };
 struct M {
     base: vec4<f32>, emissive: vec4<f32>, shade: vec4<f32>, rim: vec4<f32>,
-    outline: vec4<f32>, params: vec4<f32>, flags: vec4<u32>,
+    outline: vec4<f32>, hair_shine: vec4<f32>, params: vec4<f32>, extra: vec4<f32>, flags: vec4<u32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<uniform> d: D;
@@ -84,7 +84,20 @@ fn skin(v: VIn) -> mat4x4<f32> {
     var mode = m.flags.z;
     var width = m.outline.w;
     if (m.flags.x == 0u) { mode = 1u; width = u.viewport.z; }
+    if (m.extra.x > 0.0) {
+        let fade = smoothstep(m.extra.x, min(m.extra.x + 0.35, 1.0), v.uv.y);
+        width = width * fade;
+    }
     var o: VOut;
+    if (width <= 1e-6) {
+        o.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+        o.world = w.xyz;
+        o.normal = n;
+        o.tangent = vec4<f32>(0.0);
+        o.uv = v.uv;
+        o.color = v.color;
+        return o;
+    }
     if (mode == 1u) {
         w = vec4<f32>(w.xyz + n * width, 1.0);
         o.clip = u.view_proj * w;
@@ -158,6 +171,25 @@ fn out_alpha(a: f32) -> f32 { return select(1.0, a, m.params.w > 0.5); }
         col = mix(shade, base.rgb, t);
         let v = normalize(u.eye.xyz - i.world);
         col += rim * pow(clamp(1.0 - dot(n, v), 0.0, 1.0), max(rim_pow, 1e-3));
+        if (m.hair_shine.w > 0.0) {
+            let h = normalize(l + v);
+            let ty = normalize(vec3<f32>(0.0, 1.0, 0.0) - n * n.y + vec3<f32>(0.0, 1e-5, 0.0));
+            let th = dot(ty, h);
+            // 구면 방위각 기반 머릿결 파형 — UV 이음매 없이 가닥 결·지그재그 엔젤링을 만든다.
+            let ang = atan2(n.x, n.z);
+            let tooth = sin(ang * 20.0) * 0.55 + sin(ang * 43.0 + 1.3) * 0.30 + sin(ang * 11.0 - 0.7) * 0.15;
+            let th_s = clamp(th + tooth * 0.11, -1.0, 1.0);
+            let sin_th = sqrt(max(1.0 - th_s * th_s, 0.0));
+            let band = pow(sin_th, max(m.hair_shine.w, 1.0));
+            let elev = smoothstep(-0.08, 0.22, n.y) * smoothstep(0.76, 0.28, n.y);
+            // 셀 셰이딩 2단 지그재그 엔젤링 (선명한 애니풍 하이라이트)
+            let ring1 = smoothstep(0.30, 0.42, band) * elev;
+            let ring2 = smoothstep(0.62, 0.72, band) * elev;
+            // 은은한 세로 머릿결 음영 (폴리곤 덩어리 느낌 해소)
+            let groove = sin(ang * 30.0 + sin(ang * 9.0) * 1.2) * 0.5 + 0.5;
+            let strand_shade = mix(0.92, 1.05, smoothstep(0.22, 0.78, groove));
+            col = col * strand_shade + m.hair_shine.rgb * (ring1 * 0.62 + ring2 * 0.58) * (0.45 + 0.55 * t);
+        }
     } else {
         let sky = mix(0.18, 0.35, n.y * 0.5 + 0.5);
         col = base.rgb * (sky + 0.65 * max(ndl, 0.0));
@@ -171,6 +203,17 @@ fn out_alpha(a: f32) -> f32 { return select(1.0, a, m.params.w > 0.5); }
     var c = base.rgb * 0.22;
     if (m.flags.x == 1u) { c = m.outline.rgb; }
     return vec4<f32>(to_srgb(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
+}
+
+// 앞머리 뒤에 가려진 눈썹·속눈썹을 은은하게 비쳐 그린다 (정면·측면에서만, 뒤통수에서는 버린다).
+@fragment fn fs_over_hair(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let n = normalize(i.normal);
+    let v = normalize(u.eye.xyz - i.world);
+    if (!front || dot(n, v) < 0.2) { discard; }
+    let base = base_color(i);
+    let a = base.a * m.params.z;
+    if (a <= 0.005) { discard; }
+    return vec4<f32>(to_srgb(clamp(base.rgb, vec3<f32>(0.0), vec3<f32>(1.0))), a);
 }
 ";
 
@@ -236,8 +279,12 @@ struct MaterialUniform {
     rim: [f32; 4],
     /// rgb 외곽선 색, w 두께.
     outline: [f32; 4],
-    /// x 명암 경계 이동, y 노멀 세기, w 반투명이면 1.
+    /// rgb 머리카락 엔젤링 광택 색, w 날카로움 (0 이면 끔).
+    hair_shine: [f32; 4],
+    /// x 명암 경계 이동, y 노멀 세기, z 앞머리 위 비침 투명도, w 반투명이면 1.
     params: [f32; 4],
+    /// x 외곽선 뿌리→끝 페이드 시작 UV.y (0 이면 전체 균일), 나머지 예비.
+    extra: [f32; 4],
     /// x 툰 재질, y 조명 없음, z 외곽선 방식, w 노멀맵 있음.
     flags: [u32; 4],
 }
@@ -273,6 +320,8 @@ struct GpuMaterial {
     double_sided: bool,
     /// 툰 재질의 외곽선 방식 (툰이 아니면 `None` = 기본 외곽선 대상).
     toon_outline: Option<OutlineMode>,
+    render_order: i32,
+    over_hair: f32,
 }
 
 struct GpuModel {
@@ -286,6 +335,7 @@ struct Pipelines {
     opaque_cull: wgpu::RenderPipeline,
     opaque_both: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
+    over_hair: wgpu::RenderPipeline,
     outline: wgpu::RenderPipeline,
     line: wgpu::RenderPipeline,
     bone: wgpu::RenderPipeline,
@@ -515,7 +565,7 @@ impl Gpu {
             topology: wgpu::PrimitiveTopology,
             cull: Option<wgpu::Face>,
             depth_write: bool,
-            depth_test: bool,
+            depth_compare: wgpu::CompareFunction,
             blend: bool,
         }
         let make = |p: P| {
@@ -540,11 +590,7 @@ impl Gpu {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH,
                     depth_write_enabled: Some(p.depth_write),
-                    depth_compare: Some(if p.depth_test {
-                        wgpu::CompareFunction::LessEqual
-                    } else {
-                        wgpu::CompareFunction::Always
-                    }),
+                    depth_compare: Some(p.depth_compare),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -568,6 +614,7 @@ impl Gpu {
         };
         let tri = wgpu::PrimitiveTopology::TriangleList;
         let lines = wgpu::PrimitiveTopology::LineList;
+        let le = wgpu::CompareFunction::LessEqual;
         let opaque_cull = make(P {
             label: "wc3d-opaque",
             vs: "vs",
@@ -575,7 +622,7 @@ impl Gpu {
             topology: tri,
             cull: Some(wgpu::Face::Back),
             depth_write: true,
-            depth_test: true,
+            depth_compare: le,
             blend: false,
         });
         let opaque_both = make(P {
@@ -585,7 +632,7 @@ impl Gpu {
             topology: tri,
             cull: None,
             depth_write: true,
-            depth_test: true,
+            depth_compare: le,
             blend: false,
         });
         let blend = make(P {
@@ -595,7 +642,18 @@ impl Gpu {
             topology: tri,
             cull: None,
             depth_write: false,
-            depth_test: true,
+            depth_compare: le,
+            blend: true,
+        });
+        // 앞머리 뒤에 가려진 눈썹·속눈썹만(Greater) 반투명으로 한 번 더 그린다.
+        let over_hair = make(P {
+            label: "wc3d-over-hair",
+            vs: "vs",
+            fs: "fs_over_hair",
+            topology: tri,
+            cull: None,
+            depth_write: false,
+            depth_compare: wgpu::CompareFunction::Greater,
             blend: true,
         });
         // 외곽선: 앞면을 버리고 부풀린 뒷면만 — 몸 둘레에 테두리로 남는다.
@@ -606,7 +664,7 @@ impl Gpu {
             topology: tri,
             cull: Some(wgpu::Face::Front),
             depth_write: true,
-            depth_test: true,
+            depth_compare: le,
             blend: false,
         });
         let line = make(P {
@@ -616,7 +674,7 @@ impl Gpu {
             topology: lines,
             cull: None,
             depth_write: true,
-            depth_test: true,
+            depth_compare: le,
             blend: false,
         });
         // 뼈대선은 메시에 가려지지 않게 깊이 검사 없이 맨 위에.
@@ -627,7 +685,7 @@ impl Gpu {
             topology: lines,
             cull: None,
             depth_write: false,
-            depth_test: false,
+            depth_compare: wgpu::CompareFunction::Always,
             blend: false,
         });
 
@@ -703,6 +761,7 @@ impl Gpu {
                 opaque_cull,
                 opaque_both,
                 blend,
+                over_hair,
                 outline,
                 line,
                 bone,
@@ -853,6 +912,8 @@ impl Gpu {
                     alpha: mat.alpha,
                     double_sided: mat.double_sided,
                     toon_outline: mat.toon.map(|t| t.outline),
+                    render_order: mat.render_order,
+                    over_hair: mat.over_hair,
                 }
             })
             .collect();
@@ -899,16 +960,18 @@ fn material_uniform(mat: &Material) -> MaterialUniform {
             let c = t.outline_color;
             [c[0], c[1], c[2], t.outline_width]
         }),
+        hair_shine: mat.hair_shine,
         params: [
             toon.map_or(0.0, |t| t.shift),
             mat.normal_scale,
-            0.0,
+            mat.over_hair,
             if mat.alpha == AlphaMode::Blend {
                 1.0
             } else {
                 0.0
             },
         ],
+        extra: [mat.outline_fade, 0.0, 0.0, 0.0],
         flags: [
             u32::from(toon.is_some()),
             u32::from(mat.unlit),
@@ -1261,13 +1324,16 @@ impl CallbackTrait for Paint {
                 }
             }
         }
-        // 반투명 — 카메라에서 먼 것부터.
-        let mut blended: Vec<(f32, usize)> = model
+        // 반투명 — render_order 오름차순, 같은 순서는 카메라에서 먼 것부터.
+        let mut blended: Vec<(i32, f32, usize)> = model
             .meshes
             .iter()
             .enumerate()
-            .filter(|(_, m)| material(m).is_some_and(|mat| mat.alpha == AlphaMode::Blend))
-            .map(|(k, m)| {
+            .filter_map(|(k, m)| {
+                let mat = material(m)?;
+                if mat.alpha != AlphaMode::Blend {
+                    return None;
+                }
                 let c = if m.skin.is_some() {
                     m.center
                 } else {
@@ -1276,13 +1342,30 @@ impl CallbackTrait for Paint {
                         .get(m.node)
                         .map_or(m.center, |g| g.transform_point3(m.center))
                 };
-                (c.distance_squared(self.eye), k)
+                Some((mat.render_order, c.distance_squared(self.eye), k))
             })
             .collect();
-        blended.sort_by(|a, b| b.0.total_cmp(&a.0));
+        blended.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
         if !blended.is_empty() {
             pass.set_pipeline(&gpu.pipes.blend);
-            for (_, k) in blended {
+            for (_, _, k) in blended {
+                draw(&mut pass, k, &model.meshes[k]);
+            }
+        }
+        // 앞머리 위 비침(눈썹·속눈썹) — 가려진 픽셀(Greater)만 반투명으로 덮는다.
+        let mut over: Vec<(i32, usize)> = model
+            .meshes
+            .iter()
+            .enumerate()
+            .filter_map(|(k, m)| {
+                let mat = material(m)?;
+                (mat.over_hair > 0.0).then_some((mat.render_order, k))
+            })
+            .collect();
+        over.sort_by_key(|&(ro, k)| (ro, k));
+        if !over.is_empty() {
+            pass.set_pipeline(&gpu.pipes.over_hair);
+            for (_, k) in over {
                 draw(&mut pass, k, &model.meshes[k]);
             }
         }

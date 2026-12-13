@@ -79,6 +79,14 @@ pub struct Material {
     pub toon: Option<Toon>,
     /// 기본색 텍스처를 확대할 때 뭉개지 않는다 (도트 — glTF 샘플러 magFilter NEAREST).
     pub nearest: bool,
+    /// 반투명 그리기 순서 (작을수록 먼저).
+    pub render_order: i32,
+    /// 앞머리 뒤에 가려진 눈썹·속눈썹 비침 투명도 (0 = 끔).
+    pub over_hair: f32,
+    /// 머리카락 엔젤링 광택 (선형 rgb, w = 날카로움; w == 0 이면 끔).
+    pub hair_shine: [f32; 4],
+    /// UV v=0(뿌리) → 1(끝) 외곽선 페이드 시작점 (0 = 전체 균일).
+    pub outline_fade: f32,
 }
 
 impl Default for Material {
@@ -96,6 +104,10 @@ impl Default for Material {
             unlit: false,
             toon: None,
             nearest: false,
+            render_order: 0,
+            over_hair: 0.0,
+            hair_shine: [0.0; 4],
+            outline_fade: 0.0,
         }
     }
 }
@@ -864,6 +876,10 @@ fn material(m: &gltf::Material, raw: &Value, index: usize) -> Material {
         nearest: pbr.base_color_texture().is_some_and(|t| {
             t.texture().sampler().mag_filter() == Some(gltf::texture::MagFilter::Nearest)
         }),
+        render_order: 0,
+        over_hair: 0.0,
+        hair_shine: [0.0; 4],
+        outline_fade: 0.0,
     };
     if let Some(mt) = ext.and_then(|e| e.get("VRMC_materials_mtoon")) {
         let outline = match mt.get("outlineWidthMode").and_then(Value::as_str) {
@@ -871,6 +887,9 @@ fn material(m: &gltf::Material, raw: &Value, index: usize) -> Material {
             Some("screenCoordinates") => OutlineMode::Screen,
             _ => OutlineMode::None,
         };
+        if let Some(q) = mt.get("renderQueueOffsetNumber").and_then(Value::as_i64) {
+            out.render_order = q as i32;
+        }
         out.toon = Some(Toon {
             shade: arr::<3>(mt.get("shadeColorFactor")).unwrap_or([0.0; 3]),
             shade_tex: tex_image(raw, mt.get("shadeMultiplyTexture")),
@@ -882,6 +901,20 @@ fn material(m: &gltf::Material, raw: &Value, index: usize) -> Material {
             outline_width: num(mt.get("outlineWidthFactor")).unwrap_or(0.0),
             outline_color: arr::<3>(mt.get("outlineColorFactor")).unwrap_or([0.0; 3]),
         });
+    }
+    if let Some(wc) = raw.pointer(&format!("/materials/{index}/extras/worldcanvas")) {
+        if let Some(ro) = wc.get("renderOrder").and_then(Value::as_i64) {
+            out.render_order = ro as i32;
+        }
+        if let Some(oh) = num(wc.get("overHair")) {
+            out.over_hair = oh.clamp(0.0, 1.0);
+        }
+        if let Some(hs) = arr::<4>(wc.get("hairShine")) {
+            out.hair_shine = hs;
+        }
+        if let Some(of) = num(wc.get("outlineFade")) {
+            out.outline_fade = of.clamp(0.0, 0.99);
+        }
     }
     out
 }

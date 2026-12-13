@@ -205,10 +205,25 @@ enum Filter {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OutlineSrc {
-    /// 월드 두께(미터).
+    /// 두께 — 기본은 월드(미터), `screen: true` 이면 화면 높이 비율(예: 0.0025).
     width: f32,
     #[serde(default)]
     color: Option<String>,
+    /// true 면 화면 높이 비율(`screenCoordinates`) — 확대·축소해도 선 굵기가 일정하다.
+    #[serde(default)]
+    screen: bool,
+    /// 뿌리(UV v=0) 외곽선을 없애고 `fade` 지점부터 끝자락(v=1)까지 서서히 나타낸다 (0 = 전체 균일, 예: 0.45 앞머리 뿌리 선 제거).
+    #[serde(default)]
+    fade: f32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GradientSrc {
+    /// UV 세로 시작(v=0, 위/뿌리) 색 (`"#rrggbb"` / `"#rrggbbaa"`).
+    from: String,
+    /// UV 세로 끝(v=1, 아래/끝자락) 색.
+    to: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -251,6 +266,18 @@ struct MaterialSrc {
     mouth: Option<crate::mouth::MouthSpec>,
     #[serde(default)]
     filter: Filter,
+    /// 반투명(`Blend`) 그리기 순서 (작을수록 먼저 — 예: 볼터치 1 → 앞머리 그림자 2 → 눈 3 → 입 4).
+    #[serde(default)]
+    render_order: i32,
+    /// 앞머리 뒤에 가려진 눈썹·속눈썹이 은은하게 비치는 투명도 (0 끔 .. 1, 예: 0.45).
+    #[serde(default)]
+    over_hair: f32,
+    /// 머리카락 이방성 엔젤링 광택 색 (툰 모드).
+    #[serde(default)]
+    hair_shine: Option<String>,
+    /// 엔젤링 띠 날카로움 (기본 18).
+    #[serde(default)]
+    hair_shine_power: Option<f32>,
 }
 
 fn default_rough() -> f32 {
@@ -340,6 +367,9 @@ struct PartSrc {
     /// 그림 좌표를 미리 정해 두려고 (얼굴판 텍스처).
     #[serde(default)]
     uv_box: Option<((f32, f32), (f32, f32))>,
+    /// 정점색 그라데이션 (UV 세로 v=0→1: 머리카락 뿌리→끝, 앞머리 그림자 페이드 등).
+    #[serde(default)]
+    gradient: Option<GradientSrc>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1033,7 +1063,8 @@ fn loft(g: &mut Geo, sections: &[SectionSrc], s: u32, steps: u32) -> Result<()> 
     Ok(())
 }
 
-/// 애니풍 머리 단면 — 정규화 표(높이 t: +1 정수리 .. -1 턱 끝)에 폭·깊이 비율을 두고 값으로 조절한다.
+/// 애니풍 머리 단면 — 부드러운 볼·턱선과 자연스러운 옆 실루엣.
+/// 정규화 표(높이 t: +1 정수리 .. -1 턱 끝)에 폭·깊이 비율을 두고 값으로 조절한다.
 fn head_sections(
     width: f32,
     height: f32,
@@ -1049,41 +1080,36 @@ fn head_sections(
         cheek.clamp(0.0, 1.0),
     );
     let (hw, hy, hd) = (width * 0.5, height * 0.5, depth * 0.5);
-    // 아래 얼굴 폭 — 볼 높이 → 입 높이 → 턱 모서리 → 턱 끝.
-    let wc = 0.97 + 0.03 * cheek - 0.05 * jaw;
-    let wm = 0.86 + 0.08 * cheek - 0.22 * jaw;
-    let wj = 0.64 + 0.06 * cheek - 0.30 * jaw;
-    let wn = 0.30 - 0.15 * jaw;
-    let fc = 0.72 + 0.18 * chin;
-    let tip = -1.0 - 0.1 * chin;
-    // (t, 폭, 앞, 뒤, 뒤통수 배율 적용?, 둥글기)
-    let table: [(f32, f32, f32, f32, bool, f32); 12] = [
-        (tip, 0.0, 0.0, 0.0, false, 2.0),
-        (tip + 0.06, wn * 0.5, fc * 0.92, 0.12, false, 2.0),
-        (-0.84, wn, fc * 0.97, 0.3, false, 2.1),
-        (-0.68, wj, 0.88, 0.55, true, 2.2),
-        (-0.5, wm, 0.95, 0.78, true, 2.2),
-        (-0.3, wc, 0.98, 0.93, true, 2.15),
-        (-0.05, 1.0, 0.97, 1.0, true, 2.05),
-        (0.2, 0.97, 0.94, 0.99, true, 2.0),
-        (0.5, 0.86, 0.82, 0.9, true, 2.0),
-        (0.75, 0.66, 0.62, 0.7, true, 2.0),
-        (0.92, 0.38, 0.36, 0.4, true, 2.0),
-        (1.0, 0.0, 0.0, 0.0, false, 2.0),
+    // 아래 얼굴 폭 — 눈높이(1.0)에서 볼 → 턱 모서리 → 턱 끝으로 부드럽게 좁아진다 (각진 광대 제거).
+    let wc = 0.90 + 0.06 * cheek - 0.04 * jaw;
+    let wm = 0.78 + 0.08 * cheek - 0.16 * jaw;
+    let wj = 0.58 + 0.06 * cheek - 0.24 * jaw;
+    let wn = 0.26 - 0.10 * jaw;
+    let fc = 0.62 + 0.16 * chin;
+    let tip = -1.0 - 0.05 * chin;
+    // (t, 폭, 앞, 뒤, 뒤통수 배율 적용?, 둥글기, Z 치우침 배율)
+    let table: [(f32, f32, f32, f32, bool, f32, f32); 12] = [
+        (tip, 0.0, 0.0, 0.0, false, 2.0, 0.18 + 0.10 * chin),
+        (tip + 0.06, wn * 0.85, fc * 0.84, 0.28, false, 2.0, 0.14 + 0.06 * chin),
+        (-0.84, wn * 1.45, fc * 0.98, 0.48, false, 2.02, 0.08),
+        (-0.68, wj, 0.86, 0.68, true, 2.08, 0.04),
+        (-0.50, wm, 0.93, 0.84, true, 2.10, 0.01),
+        (-0.30, wc, 0.97, 0.94, true, 2.12, 0.0),
+        (-0.05, 1.0, 0.98, 1.00, true, 2.12, 0.0),
+        (0.20, 0.99, 0.95, 1.02, true, 2.08, -0.01),
+        (0.50, 0.90, 0.85, 0.95, true, 2.0, -0.02),
+        (0.75, 0.70, 0.65, 0.76, true, 2.0, -0.02),
+        (0.92, 0.40, 0.37, 0.44, true, 2.0, -0.02),
+        (1.00, 0.0, 0.0, 0.0, false, 2.0, -0.02),
     ];
     table
         .iter()
-        .map(|&(t, w, f, b, scale_back, p)| SectionSrc {
+        .map(|&(t, w, f, b, scale_back, p, sh)| SectionSrc {
             y: t * hy,
             width: w * hw,
             front: f * hd,
             back: b * hd * if scale_back { back } else { 1.0 },
-            // 턱 끝 꼭짓점은 앞쪽에 모인다.
-            shift: if w == 0.0 && t < 0.0 {
-                fc * 0.8 * hd
-            } else {
-                0.0
-            },
+            shift: sh * hd,
             power: p,
         })
         .collect()
@@ -1710,6 +1736,7 @@ struct Prim {
     pos: Vec<Vec3>,
     normal: Vec<Vec3>,
     uv: Vec<Vec2>,
+    colors: Vec<[f32; 4]>,
     joints: Vec<[u16; 4]>,
     weights: Vec<[f32; 4]>,
     idx: Vec<u32>,
@@ -1835,6 +1862,7 @@ impl Builder {
             }
             color3(&m.rim, "rim", name)?;
             color3(&m.emissive, "emissive", name)?;
+            color3(&m.hair_shine, "hair_shine", name)?;
             if let Some(o) = &m.outline {
                 color3(&o.color, "outline", name)?;
             }
@@ -2148,12 +2176,43 @@ impl Builder {
                 } else {
                     (positions, None)
                 };
+                let grad = match &part.gradient {
+                    Some(gr) => {
+                        let a = parse_color(&gr.from).ok_or_else(|| {
+                            Error::new(format!(
+                                "{label}: gradient.from 색은 \"#rrggbb\"/\"#rrggbbaa\" ({})",
+                                gr.from
+                            ))
+                        })?;
+                        let b = parse_color(&gr.to).ok_or_else(|| {
+                            Error::new(format!(
+                                "{label}: gradient.to 색은 \"#rrggbb\"/\"#rrggbbaa\" ({})",
+                                gr.to
+                            ))
+                        })?;
+                        Some((a, b))
+                    }
+                    None => None,
+                };
                 let p = &mut prims[mi];
                 let start = p.pos.len();
                 for (vt, (&wp, &wn)) in geo.v.iter().zip(positions.iter().zip(&normals)) {
                     p.pos.push(wp);
                     p.normal.push(wn);
                     p.uv.push(vt.uv);
+                    let col = match grad {
+                        Some((a, b)) => {
+                            let t = vt.uv.y.clamp(0.0, 1.0);
+                            [
+                                a[0] + (b[0] - a[0]) * t,
+                                a[1] + (b[1] - a[1]) * t,
+                                a[2] + (b[2] - a[2]) * t,
+                                a[3] + (b[3] - a[3]) * t,
+                            ]
+                        }
+                        None => [1.0; 4],
+                    };
+                    p.colors.push(col);
                     let (j, w) = skin_weights(wp, bone, &candidates, &segments);
                     p.joints.push(j);
                     p.weights.push(w);
@@ -2513,8 +2572,11 @@ impl Builder {
                     ext_used.push("KHR_materials_unlit");
                 }
             }
-            let toon =
-                m.shade.is_some() || m.toony.is_some() || m.rim.is_some() || m.outline.is_some();
+            let toon = m.shade.is_some()
+                || m.toony.is_some()
+                || m.rim.is_some()
+                || m.outline.is_some()
+                || m.hair_shine.is_some();
             if toon {
                 let shade = color3(&m.shade, "shade", name)?.unwrap_or([
                     c[0] * 0.55,
@@ -2531,7 +2593,11 @@ impl Builder {
                     "outlineWidthMode": "none",
                 });
                 if let Some(o) = &m.outline {
-                    mt["outlineWidthMode"] = json!("worldCoordinates");
+                    mt["outlineWidthMode"] = json!(if o.screen {
+                        "screenCoordinates"
+                    } else {
+                        "worldCoordinates"
+                    });
                     mt["outlineWidthFactor"] = json!(o.width);
                     mt["outlineColorFactor"] =
                         json!(color3(&o.color, "outline", name)?.unwrap_or([
@@ -2539,6 +2605,9 @@ impl Builder {
                             shade[1] * 0.3,
                             shade[2] * 0.3
                         ]));
+                }
+                if m.render_order != 0 {
+                    mt["renderQueueOffsetNumber"] = json!(m.render_order);
                 }
                 if mat["pbrMetallicRoughness"]
                     .get("baseColorTexture")
@@ -2554,6 +2623,27 @@ impl Builder {
             }
             if !exts.is_empty() {
                 mat["extensions"] = Value::Object(exts);
+            }
+            let mut wc = serde_json::Map::new();
+            if m.render_order != 0 {
+                wc.insert("renderOrder".into(), json!(m.render_order));
+            }
+            if m.over_hair > 0.0 {
+                wc.insert("overHair".into(), json!(m.over_hair.clamp(0.0, 1.0)));
+            }
+            if let Some(hs) = color3(&m.hair_shine, "hair_shine", name)? {
+                wc.insert(
+                    "hairShine".into(),
+                    json!([hs[0], hs[1], hs[2], m.hair_shine_power.unwrap_or(18.0)]),
+                );
+            }
+            if let Some(o) = &m.outline
+                && o.fade > 0.0
+            {
+                wc.insert("outlineFade".into(), json!(o.fade.clamp(0.0, 0.99)));
+            }
+            if !wc.is_empty() {
+                mat["extras"] = json!({ "worldcanvas": Value::Object(wc) });
             }
             materials.push(mat);
         }
@@ -2585,6 +2675,10 @@ impl Builder {
             );
             let idx = bin.accessor_u32(&p.idx);
             let mut attrs = json!({ "POSITION": pos, "NORMAL": nrm, "TEXCOORD_0": uv });
+            if p.colors.iter().any(|&c| c != [1.0; 4]) {
+                let cols: Vec<f32> = p.colors.iter().flatten().copied().collect();
+                attrs["COLOR_0"] = json!(bin.accessor(&cols, "VEC4", Some(34962), None));
+            }
             if skinned {
                 let joints: Vec<u16> = p.joints.iter().flatten().copied().collect();
                 let weights: Vec<f32> = p.weights.iter().flatten().copied().collect();
@@ -3627,5 +3721,43 @@ Model(
         assert_eq!(samp["magFilter"], 9728);
         assert_eq!(dependencies(text, &dir).len(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn screen_outline_render_order_over_hair_shine_and_gradient() {
+        let text = r##"Model(
+            materials: {
+                "hair": (color: "#8c566c", shade: "#5c3448", hair_shine: "#d09ab2", hair_shine_power: 20.0,
+                         outline: (width: 0.0022, color: "#341c2a", screen: true, fade: 0.52)),
+                "brow": (color: "#522e3e", unlit: true, alpha: Blend, render_order: 5, over_hair: 0.45),
+                "eye":  (color: "#ffffff", unlit: true, alpha: Blend, render_order: 3, double_sided: true,
+                         eye: (iris: "#744e88", lash_tip: "#8c566c", crease: 0.7, detail: 1.0, size: 64)),
+            },
+            parts: [
+                (name: "strand", shape: Sweep(path: [(0, 1.2, 0), (0, 1.0, 0.1)], radius: [0.04, 0.01]),
+                 gradient: (from: "#ffffff", to: "#ffccd8"), material: "hair"),
+                (name: "brow", shape: Box(size: (0.04, 0.01, 0.01)), at: (0.05, 1.08, 0.12), material: "brow"),
+                (name: "eye", shape: Box(size: (0.06, 0.08, 0.01)), at: (0.05, 1.02, 0.12), material: "eye"),
+            ],
+        )"##;
+        let j = json_of(&build(text).unwrap().glb);
+        let mats = j["materials"].as_array().unwrap();
+        let find = |n: &str| mats.iter().find(|m| m["name"] == n).unwrap();
+        let hair = find("hair");
+        assert_eq!(
+            hair["extensions"]["VRMC_materials_mtoon"]["outlineWidthMode"],
+            "screenCoordinates"
+        );
+        assert_eq!(
+            hair["extras"]["worldcanvas"]["hairShine"][3].as_f64().unwrap(),
+            20.0
+        );
+        assert!((hair["extras"]["worldcanvas"]["outlineFade"].as_f64().unwrap() - 0.52).abs() < 1e-4);
+        let brow = find("brow");
+        assert_eq!(brow["extras"]["worldcanvas"]["renderOrder"], 5);
+        assert!((brow["extras"]["worldcanvas"]["overHair"].as_f64().unwrap() - 0.45).abs() < 1e-4);
+        // gradient 부품이 있는 프리미티브에는 COLOR_0 속성이 들어간다.
+        let prims = j["meshes"][0]["primitives"].as_array().unwrap();
+        assert!(prims.iter().any(|p| p["attributes"].get("COLOR_0").is_some()));
     }
 }

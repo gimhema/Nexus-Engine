@@ -32,6 +32,12 @@ fn d_highlight() -> f32 {
 fn d_curve() -> f32 {
     0.22
 }
+fn d_iris_width() -> f32 {
+    0.74
+}
+fn d_arch() -> f32 {
+    0.55
+}
 
 /// 눈 그림 설정. 색은 sRGB `"#rrggbb"`.
 #[derive(Clone, Debug, Deserialize)]
@@ -83,6 +89,24 @@ pub struct EyeSpec {
     /// 감은 눈 곡선 (+ 아래로 볼록 = 편안히 감음, − 위로 볼록 = 웃는 눈 ^).
     #[serde(default = "d_curve")]
     pub curve: f32,
+    /// 홍채 가로/세로 비율 (기본 0.74 타원 .. 0.95~1.05 넓고 차분한 현대 서브컬쳐 홍채).
+    #[serde(default = "d_iris_width")]
+    pub iris_width: f32,
+    /// 윗눈꺼풀 아치 지수 (기본 0.55 동그란 아치 .. 0.25~0.35 위가 평평하고 차분한 미소녀 눈매).
+    #[serde(default = "d_arch")]
+    pub arch: f32,
+    /// 아랫눈꺼풀 흰자 경계를 피부에 부드럽게 녹이는 정도 (0 기본 .. 1 아래 테두리 열림).
+    #[serde(default)]
+    pub soft_bottom: f32,
+    /// 쌍꺼풀 선 강도 (0 없음 .. 1 선명 — 윗속눈썹 위 가느다란 쌍꺼풀 주름).
+    #[serde(default)]
+    pub crease: f32,
+    /// 속눈썹 끝·위쪽 은은한 포인트 색 (머리색 계열을 주면 2D 일러스트 느낌).
+    #[serde(default)]
+    pub lash_tip: Option<String>,
+    /// 일러스트급 홍채·속눈썹 디테일 (0 기본 .. 1 방사형 홍채결·보석광·갈래 속눈썹·눈밑 음영).
+    #[serde(default)]
+    pub detail: f32,
 }
 
 fn hex(s: &str) -> Option<[f32; 3]> {
@@ -144,6 +168,7 @@ impl EyeSpec {
             ("pupil", self.pupil.as_ref()),
             ("sclera", self.sclera.as_ref()),
             ("lash", self.lash.as_ref()),
+            ("lash_tip", self.lash_tip.as_ref()),
         ] {
             if let Some(c) = c
                 && hex(c).is_none()
@@ -157,7 +182,8 @@ impl EyeSpec {
     /// 윗눈꺼풀 곡선 (가로 x 에서 높이).
     fn upper(&self, x: f32) -> f32 {
         let h = self.open.clamp(0.2, 1.0);
-        h * (1.0 - x * x).max(0.0).powf(0.55) + self.tilt * 0.35 * (x + 1.0) * 0.5 - 0.08
+        let p = self.arch.clamp(0.18, 1.2);
+        h * (1.0 - x * x).max(0.0).powf(p) + self.tilt * 0.35 * (x + 1.0) * 0.5 - 0.08
     }
 
     /// 아랫눈꺼풀 곡선.
@@ -193,6 +219,8 @@ impl EyeSpec {
             .as_deref()
             .and_then(hex)
             .unwrap_or([0.1, 0.06, 0.1]);
+        let lash_tip_c = self.lash_tip.as_deref().and_then(hex);
+        let detail = self.detail.clamp(0.0, 1.0);
         let lw = self.lash_width.clamp(0.02, 0.4) * 2.0;
         let mut out: Px = ([0.0; 3], 0.0);
         if self.closed {
@@ -204,11 +232,24 @@ impl EyeSpec {
                 let w = lw * 0.55 * (0.45 + 0.55 * (1.0 - xx * xx).max(0.0).sqrt());
                 let d = (y - cy).abs() - w * 0.5;
                 let fade = edge((xx.abs() - 1.0) * 8.0, px * 8.0);
+                let col = match lash_tip_c {
+                    Some(tc) => mix(lash_c, tc, ((xx + 0.5) * 0.45).clamp(0.0, 0.45)),
+                    None => lash_c,
+                };
                 out = over(
                     out,
-                    lash_c,
+                    col,
                     edge(d, px) * fade.max(if xx.abs() < 1.0 { 1.0 } else { 0.0 }),
                 );
+            }
+            if self.crease > 0.0 && (-0.75..0.85).contains(&x) {
+                let xx = x / 0.88;
+                let cy = self.curve * (xx * xx - 1.0) - 0.05 + self.tilt * 0.3 * (xx + 1.0) * 0.5
+                    + lw * 0.85;
+                let taper = (1.0 - (x / 0.85).powi(2)).max(0.0).sqrt();
+                let d = (y - cy).abs() - lw * 0.06 * (0.3 + 0.7 * taper);
+                let cc = mix(lash_c, [0.55, 0.36, 0.36], 0.55);
+                out = over(out, cc, edge(d, px) * self.crease.clamp(0.0, 1.0) * 0.65 * taper);
             }
             return out;
         }
@@ -235,17 +276,25 @@ impl EyeSpec {
             .unwrap_or([1.0, 1.0, 1.0]);
         let (up, lo) = (self.upper(x), self.lower(x));
         let inside_x = edge(x.abs() - 0.97, px);
-        let inside = edge(y - up, px).min(edge(lo - y, px)) * inside_x;
+        let soft_lo = px * (1.0 + self.soft_bottom.clamp(0.0, 1.0) * 8.0);
+        let inside = edge(y - up, px).min(edge(lo - y, soft_lo)) * inside_x;
         if inside > 0.0 {
-            // 흰자 — 위쪽은 눈꺼풀 그림자로 살짝 푸르게 어둡다.
-            let shade = ((up - y) / 0.35).clamp(0.0, 1.0);
-            let mut c = mix(mix(sclera, [0.72, 0.74, 0.86], 0.55), sclera, shade);
+            // 흰자 — 위쪽은 눈꺼풀 그림자로 살짝 라벤더-블루 톤 음영.
+            let shade = ((up - y) / 0.36).clamp(0.0, 1.0);
+            let sclera_shadow = mix(sclera, [0.76, 0.75, 0.88], 0.52);
+            let mut c = mix(sclera_shadow, sclera, shade);
+            // 흰자 자체 알파 — soft_bottom 이 크면 눈 아래쪽 흰자가 피부로 자연스럽게 녹아든다.
+            let sclera_a = 1.0
+                - self.soft_bottom.clamp(0.0, 1.0)
+                    * (1.0 - ((y - lo) / 0.35).clamp(0.0, 1.0))
+                    * 0.55;
+            let mut final_a = inside * sclera_a;
             // 홍채.
             let h = self.open.clamp(0.2, 1.0);
             // 가운데 세로에서 눈 뜬 반높이.
             let half = (self.upper(self.iris_x * 0.5) - self.lower(self.iris_x * 0.5)) * 0.5;
             let ry = self.iris_size * half;
-            let rx = ry * 0.74;
+            let rx = ry * self.iris_width.clamp(0.45, 1.35);
             let (cx, cy) = (
                 self.iris_x * 0.5,
                 (self.upper(self.iris_x * 0.5) + self.lower(self.iris_x * 0.5)) * 0.5
@@ -256,46 +305,115 @@ impl EyeSpec {
             let r = (dx * dx + dy * dy).sqrt();
             let iris_a = edge((r - 1.0) * rx, px);
             if iris_a > 0.0 {
+                final_a = final_a.max(inside * iris_a);
                 // 위(어둠) → 아래(반사광) 그라데이션 + 테두리 어둡게 + 아래쪽 반달 반사광.
                 let t = ((cy + ry - y) / (2.0 * ry)).clamp(0.0, 1.0);
-                let mut ic = mix(top, iris, (t * 1.6).min(1.0));
-                ic = mix(ic, glow, ((t - 0.55) / 0.45).clamp(0.0, 1.0) * 0.85);
+                let mut ic = mix(top, iris, (t * 1.55).min(1.0));
+                // 아래쪽 초승달 반사광.
+                let lower_arc = ((t - 0.52) / 0.48).clamp(0.0, 1.0);
+                let crescent = lower_arc * (1.0 - ((r - 0.68).abs() / 0.38).clamp(0.0, 1.0));
+                ic = mix(ic, glow, (lower_arc * 0.72 + crescent * 0.35 * detail).min(1.0));
+                // 일러스트급 홍채 디테일: 방사형 결 + 안쪽 밝은 고리 + 동공 주변 발광 링.
+                if detail > 0.0 {
+                    let ang = dy.atan2(dx);
+                    let rays = (ang * 14.0).sin() * 0.5 + 0.5;
+                    let rays2 = (ang * 7.0 + 1.1).cos() * 0.5 + 0.5;
+                    let mid_band = (1.0 - ((r - 0.62).abs() / 0.30).clamp(0.0, 1.0)) * (0.35 + 0.65 * t);
+                    ic = mix(ic, glow, mid_band * (rays * 0.18 + rays2 * 0.14) * detail);
+                    // 아래쪽 가장자리 파스텔 반사광 림.
+                    let bright_rim = ((r - 0.70) / 0.16).clamp(0.0, 1.0)
+                        * (1.0 - ((r - 0.86) / 0.12).clamp(0.0, 1.0))
+                        * ((t - 0.58) / 0.42).clamp(0.0, 1.0);
+                    ic = mix(ic, mix(glow, [1.0; 3], 0.45), bright_rim * 0.75 * detail);
+                }
+                // 바깥 테두리 — 위쪽은 깊게, 아래쪽은 조금 부드럽게.
+                let ring_strength = 0.85 - 0.30 * t * detail;
                 let ring = ((r - 0.78) / 0.22).clamp(0.0, 1.0);
-                ic = mix(ic, scale(top, 0.6), ring * 0.8);
-                // 동공.
-                let pr = ((dx / 0.42).powi(2) + (dy / 0.5).powi(2)).sqrt();
+                ic = mix(ic, scale(top, 0.58), ring * ring_strength);
+                // 동공 (디테일 모드에서는 부드러운 외곽 링 + 살짝 깊은 중심).
+                let pr = ((dx / 0.42).powi(2) + (dy / 0.50).powi(2)).sqrt();
+                if detail > 0.0 {
+                    let halo = (1.0 - ((pr - 1.15).abs() / 0.32).clamp(0.0, 1.0)) * (0.3 + 0.7 * t);
+                    ic = mix(ic, mix(iris, glow, 0.5), halo * 0.35 * detail);
+                }
                 ic = mix(ic, pupil, edge((pr - 1.0) * rx * 0.42, px));
                 c = mix(c, ic, iris_a);
             }
-            // 윗눈꺼풀 그림자 (홍채 위까지).
-            let lid = ((up - y) / 0.22).clamp(0.0, 1.0);
-            c = mix(scale(c, 0.55), c, lid * 0.7 + 0.3);
-            out = over(out, c, inside);
-            // 하이라이트 — 큰 것(위 안쪽) + 작은 것(아래 바깥).
+            // 윗눈꺼풀 그림자 (홍채 위까지 부드럽게 드리운다).
+            let lid = ((up - y) / 0.24).clamp(0.0, 1.0);
+            c = mix(scale(c, 0.58), c, lid * 0.68 + 0.32);
+            out = over(out, c, final_a);
+            // 하이라이트 — 큰 광택(위 안쪽) + 작은 반짝임(아래 바깥) + 디테일 보조 광택.
             if self.highlight > 0.0 {
-                let hl = |hx: f32, hy: f32, rr: f32| {
-                    let d = ((x - hx).powi(2) + ((y - hy) * 0.85).powi(2)).sqrt() - rr;
-                    edge(d, px)
+                let hl = |hx: f32, hy: f32, rrx: f32, rry: f32| {
+                    let d = (((x - hx) / rrx).powi(2) + ((y - hy) / rry).powi(2)).sqrt() - 1.0;
+                    edge(d * rrx.min(rry), px)
                 };
-                let big = hl(cx - rx * 0.35, cy + ry * 0.42, rx * 0.3);
-                let small = hl(cx + rx * 0.42, cy - ry * 0.45, rx * 0.12);
-                let a = big.max(small) * self.highlight * inside;
-                out = over(out, [1.0, 1.0, 1.0], a);
+                let big = hl(cx - rx * 0.36, cy + ry * 0.40, rx * 0.28, ry * 0.26);
+                let small = hl(cx + rx * 0.40, cy - ry * 0.42, rx * 0.12, ry * 0.12);
+                let mut a = big.max(small);
+                if detail > 0.0 {
+                    // 위 바깥쪽 은은한 보조 광택 + 작은 별빛 점.
+                    let soft_top = hl(cx + rx * 0.34, cy + ry * 0.34, rx * 0.14, ry * 0.10) * 0.55;
+                    let pin = hl(cx - rx * 0.46, cy - ry * 0.18, rx * 0.07, ry * 0.07) * 0.85;
+                    a = a.max(soft_top * detail).max(pin * detail);
+                }
+                out = over(out, [1.0, 1.0, 1.0], a * self.highlight * inside);
             }
         }
-        // 윗속눈썹 — 눈꺼풀 선 위로 굵게. 눈머리 쪽은 가늘고, 눈꼬리에서 끊기지 않고 바깥 위로 삐친다.
+        // 윗속눈썹 — 눈꺼풀 선 위로 굵게. lash_tip 이 있으면 위·바깥쪽이 머리색 톤으로 자연스럽게 풀린다.
         if (-1.0..1.25).contains(&x) {
             let (cy, w) = self.lash_line(x, lw);
             let d = (y - cy).abs() - w * 0.5;
-            out = over(out, lash_c, edge(d, px));
+            let cov = edge(d, px);
+            if cov > 0.0 {
+                let mut lc = lash_c;
+                if let Some(tc) = lash_tip_c {
+                    let top_k = ((y - cy) / (w * 0.5).max(1e-4) * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let outer_k = ((x - 0.1) / 1.1).clamp(0.0, 1.0);
+                    lc = mix(lash_c, tc, (top_k * 0.55 + outer_k * 0.35).clamp(0.0, 0.85));
+                }
+                out = over(out, lc, cov);
+            }
         }
-        // 아랫속눈썹 — 바깥쪽 절반에 가늘게.
-        if self.lower_lash && x > 0.4 && x < 0.95 {
+        // 디테일: 눈꼬리 바깥 섬세한 보조 속눈썹 가닥 2개.
+        if detail > 0.0 && (0.76..1.22).contains(&x) {
+            for (sx, lift, thick) in [(0.78, 0.22, 0.32), (0.86, -0.06, 0.26)] {
+                if x >= sx && x <= sx + 0.32 {
+                    let u = (x - sx) / 0.32;
+                    let base_y = self.lash_line(sx, lw).0;
+                    let ly = base_y + lift * u + u * u * 0.18 + self.tilt * 0.2 * u;
+                    let w = lw * thick * (1.0 - u).powf(0.85);
+                    let d = (y - ly).abs() - w * 0.5;
+                    let col = lash_tip_c.map_or(lash_c, |tc| mix(lash_c, tc, 0.45));
+                    out = over(out, col, edge(d, px) * detail * 0.9);
+                }
+            }
+        }
+        // 쌍꺼풀 선 — 윗속눈썹 위 가느다란 곡선 (애니 일러스트 얼굴의 핵심 포인트).
+        if self.crease > 0.0 && (-0.82..0.92).contains(&x) {
+            let lift = lw * 0.95 + 0.06;
+            let cy = self.upper(x * 0.96) + lift;
+            let taper = (1.0 - ((x - 0.05) / 0.88).powi(2)).max(0.0).sqrt();
+            let d = (y - cy).abs() - lw * 0.065 * (0.25 + 0.75 * taper);
+            let cc = mix(lash_c, [0.58, 0.36, 0.36], 0.52);
+            out = over(out, cc, edge(d, px) * self.crease.clamp(0.0, 1.0) * 0.78 * taper);
+        }
+        // 아랫속눈썹 — 바깥쪽 절반에 가늘게 (+ 디테일 시 아주 연한 애교살 음영).
+        if self.lower_lash && x > 0.32 && x < 0.96 {
             let lo = self.lower(x);
-            // 가운데가 가장 굵고 양끝으로 사라진다.
-            let k = (1.0 - ((x - 0.7) / 0.27).powi(2)).max(0.0);
-            let d = (y - (lo - lw * 0.04)).abs() - lw * 0.09 * k;
-            out = over(out, lash_c, edge(d, px) * 0.9);
+            let k = (1.0 - ((x - 0.66) / 0.30).powi(2)).max(0.0);
+            let d = (y - (lo - lw * 0.05)).abs() - lw * 0.095 * k;
+            let col = lash_tip_c.map_or(lash_c, |tc| mix(lash_c, tc, 0.35));
+            out = over(out, col, edge(d, px) * 0.88);
+        }
+        if detail > 0.0 && (-0.65..0.75).contains(&x) {
+            // 눈 아래 아주 연한 애교살 음영.
+            let uy = self.lower(x) - lw * 0.42;
+            let taper = (1.0 - ((x - 0.05) / 0.70).powi(2)).max(0.0).sqrt();
+            let d = (y - uy).abs() - lw * 0.05;
+            let uc = [0.76, 0.52, 0.52];
+            out = over(out, uc, edge(d, px * 2.0) * 0.24 * detail * taper);
         }
         out
     }
@@ -328,7 +446,54 @@ impl EyeSpec {
                 img.put(i, j, [to8(c[0]), to8(c[1]), to8(c[2]), to8(a)]);
             }
         }
+        bleed_transparent_rgb(&mut img, 2);
         img
+    }
+}
+
+/// 투명(a=0) 픽셀에 인접 불투명 색을 번져 두어 `alpha: Blend` 선형 보간 시 검은 테두리가 끼지 않게 한다.
+pub(crate) fn bleed_transparent_rgb(img: &mut Rgba8, passes: usize) {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let mut valid: Vec<bool> = img.data.chunks_exact(4).map(|p| p[3] > 0).collect();
+    for _ in 0..passes {
+        let src = img.data.clone();
+        let prev = valid.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                if prev[idx] {
+                    continue;
+                }
+                let mut acc = [0u32; 3];
+                let mut cnt = 0u32;
+                for dy in -1isize..=1 {
+                    for dx in -1isize..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let (nx, ny) = (x as isize + dx, y as isize + dy);
+                        if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                            continue;
+                        }
+                        let ni = ny as usize * w + nx as usize;
+                        if prev[ni] {
+                            let o = ni * 4;
+                            acc[0] += u32::from(src[o]);
+                            acc[1] += u32::from(src[o + 1]);
+                            acc[2] += u32::from(src[o + 2]);
+                            cnt += 1;
+                        }
+                    }
+                }
+                if let Some(c) = std::num::NonZeroU32::new(cnt) {
+                    let o = idx * 4;
+                    img.data[o] = (acc[0] / c) as u8;
+                    img.data[o + 1] = (acc[1] / c) as u8;
+                    img.data[o + 2] = (acc[2] / c) as u8;
+                    valid[idx] = true;
+                }
+            }
+        }
     }
 }
 
@@ -399,5 +564,23 @@ mod tests {
         let opaque = img.data.chunks_exact(4).filter(|p| p[3] > 128).count();
         assert!(opaque > 100 && opaque < 128 * 128 / 8, "{opaque}");
         assert!(spec(", lash: \"#zz\"").validate().is_err());
+    }
+
+    #[test]
+    fn anime_eye_options_affect_iris_width_arch_and_soft_bottom() {
+        let narrow = spec(", size: 128, iris_width: 0.65, arch: 0.6, soft_bottom: 0.0").render();
+        let wide = spec(", size: 128, iris_width: 1.05, arch: 0.30, soft_bottom: 0.9, crease: 0.8, detail: 1.0, lash_tip: \"#8e586e\"").render();
+        // 넓은 홍채는 가운데 행에서 파랑이 빨강보다 강한 픽셀이 더 넓게 퍼진다.
+        let iris_px = |img: &Rgba8| {
+            let y = 72u32;
+            (0..img.width)
+                .filter(|&x| {
+                    let o = ((y * img.width + x) * 4) as usize;
+                    img.data[o + 3] > 200 && img.data[o + 2] > img.data[o].saturating_add(15)
+                })
+                .count()
+        };
+        assert!(iris_px(&wide) > iris_px(&narrow), "{} <= {}", iris_px(&wide), iris_px(&narrow));
+        assert!(spec(", lash_tip: \"bad\"").validate().is_err());
     }
 }
