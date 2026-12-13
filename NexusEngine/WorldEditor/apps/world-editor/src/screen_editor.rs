@@ -32,7 +32,8 @@ use nexus_render_wgpu::egui;
 
 use crate::edit::PointerInput;
 use crate::screen::{
-    Action, Anchor, BarSource, Rect, ScreenFile, Screens, Show, Values, Widget, WidgetKind,
+    Action, Anchor, BarSource, Rect, ScreenFile, Screens, Show, SlotName, Values, Widget,
+    WidgetKind,
 };
 
 /// 되돌리기 기록 상한 — 존 편집(256)보다 짧게. 화면은 위젯 몇십 개뿐이다.
@@ -436,6 +437,22 @@ impl ScreenEditor {
                 ("+ 스킬 칸", WidgetKind::Skills),
                 ("+ 버프 칸", WidgetKind::Buffs),
                 ("+ 캐릭터 미리보기", WidgetKind::CharacterPreview),
+                (
+                    "+ 가방 칸 격자",
+                    WidgetKind::ItemGrid {
+                        columns: 6,
+                        rows: 5,
+                    },
+                ),
+                (
+                    "+ 장비 칸",
+                    WidgetKind::EquipSlot {
+                        slot: SlotName::Head,
+                        index: 0,
+                    },
+                ),
+                ("+ 플레이어 모습", WidgetKind::PlayerPreview),
+                ("+ 레시피 아이콘", WidgetKind::RecipeIcon),
                 (
                     "+ 문단",
                     WidgetKind::Paragraph {
@@ -997,6 +1014,40 @@ fn kind_fields(
         WidgetKind::Buffs => {
             ui.weak("조작하는 액터에게 걸린 버프를 가로로 그립니다 — 표시 데이터의 색에 남은 초.");
         }
+        WidgetKind::ItemGrid { columns, rows } => {
+            ui.horizontal(|ui| {
+                ui.label("열");
+                ui.add(egui::DragValue::new(columns).range(1..=20));
+                ui.label("줄");
+                ui.add(egui::DragValue::new(rows).range(1..=20));
+            });
+            ui.weak("보고 있는 가방(「가방 고르기」 버튼)의 칸을 칸 번호대로 그립니다. 오른쪽 막대로 줄을 내립니다.");
+            ui.weak("칸을 누르면 소모품은 쓰고 장비는 입습니다. 칸 크기는 위젯 크기에 맞춥니다.");
+        }
+        WidgetKind::EquipSlot { slot, index } => {
+            egui::ComboBox::from_label("자리")
+                .selected_text(slot.label())
+                .show_ui(ui, |ui| {
+                    for choice in SlotName::FIXED {
+                        ui.selectable_value(slot, choice, choice.label());
+                    }
+                    for k in 1..=3 {
+                        let a = SlotName::Accessory(k);
+                        ui.selectable_value(slot, a, a.label());
+                    }
+                });
+            ui.horizontal(|ui| {
+                ui.label("같은 자리의 칸");
+                ui.add(egui::DragValue::new(index).range(0..=7));
+            });
+            ui.weak("입은 아이템을 그리고, 누르면 벗습니다. 장비창 모양은 이 칸들을 어디에 두느냐입니다.");
+        }
+        WidgetKind::PlayerPreview => {
+            ui.weak("플레이 중인 캐릭터의 지금 모습(앞모습, 입은 장비까지) — 장비창 가운데.");
+        }
+        WidgetKind::RecipeIcon => {
+            ui.weak("제작 창에서 고른 레시피의 결과물 아이콘을 크게 그립니다.");
+        }
         WidgetKind::CharacterPreview => {
             ui.weak(
                 "캐릭터 만들기 창에서 고르는 중인 외형을 남·동·북·서로 그립니다 (제자리 걷기).",
@@ -1041,6 +1092,8 @@ fn kind_fields(
                     step: 1,
                 },
                 Action::Begin,
+                Action::BagTab(crate::screen::BagTab::Consumable),
+                Action::Craft,
                 Action::None,
             ];
             egui::ComboBox::from_label("동작")
@@ -1099,6 +1152,15 @@ fn kind_fields(
                         ui.add(egui::TextEdit::singleline(level).desired_width(120.0));
                     });
                     ui.weak("그 직업으로 새로 시작해 레벨을 연다 — 저장 칸은 이어 하지 않는다.");
+                }
+                Action::BagTab(tab) => {
+                    for t in [
+                        crate::screen::BagTab::Consumable,
+                        crate::screen::BagTab::Equipment,
+                    ] {
+                        ui.radio_value(tab, t, t.label());
+                    }
+                    ui.weak("인벤토리 칸 창이 볼 가방을 바꾼다 — 탭 버튼.");
                 }
                 Action::Skill(key) => {
                     ui.horizontal(|ui| {

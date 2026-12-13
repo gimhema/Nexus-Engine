@@ -97,6 +97,8 @@ pub struct SimWorld {
     /// 스탯 체계와 직업 (R2). 체계가 없으면 직업이 있는 유닛도 수치를 그대로 쓴다.
     stat_rules: Option<StatRules>,
     classes: HashMap<ClassId, ClassDef>,
+    /// 종족 (스탯 보너스).
+    races: HashMap<crate::RaceId, crate::RaceDef>,
     /// 장비의 기본 스탯 보너스·직업 제한. 없는 장비는 보너스도 제한도 없다.
     equip_rules: HashMap<ItemId, EquipRules>,
     /// 장신구 종류별 칸 수. 없는 종류는 0칸이라 입을 수 없다.
@@ -165,6 +167,7 @@ impl SimWorld {
             triggers: BTreeMap::new(),
             stat_rules: None,
             classes: HashMap::new(),
+            races: HashMap::new(),
             equip_rules: HashMap::new(),
             accessory_slots: BTreeMap::new(),
             buffs: HashMap::new(),
@@ -1428,6 +1431,16 @@ impl SimWorld {
     #[must_use]
     pub fn class(&self, id: ClassId) -> Option<&ClassDef> {
         self.classes.get(&id)
+    }
+
+    /// 종족을 정의한다 — 설정 작업이다 (스폰보다 먼저).
+    pub fn define_race(&mut self, id: crate::RaceId, def: crate::RaceDef) {
+        self.races.insert(id, def);
+    }
+
+    #[must_use]
+    pub fn race(&self, id: crate::RaceId) -> Option<&crate::RaceDef> {
+        self.races.get(&id)
     }
 
     /// 장비의 스탯 보너스·직업 제한을 등록한다 (설정 작업).
@@ -2697,6 +2710,15 @@ impl SimWorld {
                     equip.stats.resize(stat + 1, 0);
                 }
                 equip.stats[stat] = equip.stats[stat].saturating_add(add);
+            }
+        }
+        // 종족 보너스 — 장비가 더하는 기본 스탯과 같은 자리에 더한다 (레벨에 따라 늘지 않는다).
+        if let Some(race) = u.def.race.and_then(|r| self.races.get(&r)) {
+            for (stat, add) in race.stats.iter().enumerate() {
+                if equip.stats.len() <= stat {
+                    equip.stats.resize(stat + 1, 0);
+                }
+                equip.stats[stat] = equip.stats[stat].saturating_add(*add);
             }
         }
         let sheet = match (&self.stat_rules, u.def.class) {

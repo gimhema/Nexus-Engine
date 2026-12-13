@@ -11,10 +11,12 @@
 mod anim;
 mod font;
 mod glyphs;
+mod model;
 
 pub use anim::{AnimState, Clip, SpriteAnimator, SpriteSheet};
 pub use font::{BitmapFont, FontError, Glyph};
 pub use glyphs::{GlyphError, GlyphSheet, RasterGlyph};
+pub use model::{Model, ModelPart};
 
 use nexus_core::Vec2;
 use nexus_render::{TextureDesc, UvRect};

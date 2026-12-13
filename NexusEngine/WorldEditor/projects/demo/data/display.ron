@@ -17,6 +17,8 @@
             // WorldCanvas 원본: WorldCanvas/sprites/grim_obj_lantern.canvas
             sheet: "assets/worldcanvas/grim_obj_lantern.sheet.ron",
             views: {"Iso": "assets/worldcanvas/iso_obj_lantern_traveler.sheet.ron"},
+            // 3D 모델 (시범 2026-12-13) — 이 시점 레벨에서는 시트 대신 이 모델을 그린다. WorldCanvas/models/alliance_human_male.model.ron (인간)
+            models: {"Iso": (path: "assets/models/alliance_human_male.glb")},
         ),
         // NPC 는 오브젝트헤드 한 벌 시트 — 머리·차림이 한 그림이다 (WorldCanvas/sprites/grim_obj_*.canvas).
         10: (
@@ -28,12 +30,14 @@
             name: "상인",
             sheet: "assets/worldcanvas/grim_obj_cage_coat.sheet.ron",
             views: {"Iso": "assets/worldcanvas/iso_obj_cage_noble.sheet.ron"},
+            models: {"Iso": (path: "assets/models/case2_silver.glb")},
             profile: "마을 잡화점 주인. 물약과 마도서를 팔고, 먼 곳으로 가는 길도 안다.",
         ),
         12: (
             name: "대장장이",
             sheet: "assets/worldcanvas/grim_obj_bell_rags.sheet.ron",
             views: {"Iso": "assets/worldcanvas/iso_obj_bell_rags.sheet.ron"},
+            models: {"Iso": (path: "assets/models/case5_student.glb")},
             profile: "젤리만 넉넉하면 뭐든 만들어 준다. 짐도 맡아 준다.",
         ),
         100: (
@@ -218,6 +222,16 @@
         1: (name: "전사", description: "힘과 체력으로 버틴다. 칼을 든다."),
         2: (name: "마법사", description: "지능이 높아 MP 가 많고 빨리 찬다. 칼은 들 수 없다."),
         3: (name: "궁수", description: "민첩이 공격력이 된다."),
+    },
+
+    // 종족의 이름·설명·외형 (번호는 rules.ron 의 races). templates = 캐릭터 만들기에서 고를 종이 인형 템플릿 키,
+    // 비우면 concept 로 고른다(Some(ObjectHead) = 머리 사물 템플릿). 둘 다 없으면 외형 애셋이 아직 없는 종족 —
+    // 캐릭터 만들기를 건너뛰고 액터 기본 그림으로 시작한다. 장비 외형은 items 의 parts 에 race: Some(N) 으로 종족마다 나눠 적는다.
+    races: {
+        1: (name: "인간", description: "어디에나 사는 평범한 사람들. 힘과 지혜가 고르다."),
+        2: (name: "정령", description: "머리 대신 사물을 얹고 사는 이들. 등불·새장·종·촛대는 저마다 빛을 낸다.", concept: Some(ObjectHead)),
+        3: (name: "트롤", description: "크고 질긴 몸. 웬만한 상처는 금세 아문다."),
+        4: (name: "용인", description: "비늘과 뿔을 지닌 용의 후예. 타고난 힘이 세다."),
     },
 
     // 기본 스탯의 화면 이름 (R2). 키는 rules.ron 의 stats.base. 없으면 규칙 이름 그대로 보인다.

@@ -21,6 +21,10 @@
 //! | `WORLDCANVAS_ONION=1` | 애니메이션 탭에 이전 프레임 잔상 |
 //! | `WORLDCANVAS_SCREENSHOT=out.png` | 몇 프레임 뒤 창을 PNG 로 저장하고 종료 |
 //! | `WORLDCANVAS_SCREENSHOT_FRAME=15` | 캡처 프레임 (기본 15). 실행 중 파일 변경을 확인할 때 늘린다 |
+//! | `WORLDCANVAS_TURNTABLE=dir` | 3D 탭에서 8방향(30°)+얼굴 확대 PNG 를 한 번에 저장하고 종료 |
+//! | `WORLDCANVAS_CLEAN=1` | 3D 탭에서 사이드바·툴바를 숨겨 순수 뷰포트만 표시 |
+//! | `WORLDCANVAS_BG=white\|light\|dark` | 초기 배경색 |
+//! | `WORLDCANVAS_SIZE=WxH` | 창 초기 크기 (예: `720x900`) |
 //! | `WORLDCANVAS_FONT=/path/font.ttc` | 한글 폰트 직접 지정 |
 
 #![forbid(unsafe_code)]
@@ -64,9 +68,16 @@ fn main() -> eframe::Result {
     let target = std::env::args()
         .nth(1)
         .map_or_else(|| PathBuf::from("sprites"), PathBuf::from);
+    let win_size = std::env::var("WORLDCANVAS_SIZE")
+        .ok()
+        .and_then(|s| {
+            let (w, h) = s.split_once('x').or_else(|| s.split_once(','))?;
+            Some([w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?])
+        })
+        .unwrap_or([1180.0, 780.0]);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 780.0])
+            .with_inner_size(win_size)
             .with_title("WorldCanvas 뷰어"),
         ..Default::default()
     };
@@ -124,8 +135,30 @@ enum Tab {
 enum Background {
     Dark,
     Light,
+    White,
     Checker,
 }
+
+/// 8방향 + 얼굴 확대 연속 캡처 상태.
+struct Turntable {
+    dir: PathBuf,
+    step: usize,
+    wait: u32,
+    pending: bool,
+}
+
+const TURNTABLE_SHOTS: &[(&str, f32, f32, bool)] = &[
+    ("S", 0.0, 30.0, false),
+    ("SE", -45.0, 30.0, false),
+    ("E", -90.0, 30.0, false),
+    ("NE", -135.0, 30.0, false),
+    ("N", 180.0, 30.0, false),
+    ("NW", 135.0, 30.0, false),
+    ("W", 90.0, 30.0, false),
+    ("SW", 45.0, 30.0, false),
+    ("face_S", 0.0, 8.0, true),
+    ("face_SE", -35.0, 8.0, true),
+];
 
 /// 읽어 둔 원본 하나 — 마지막으로 성공한 결과와 텍스처.
 struct Loaded {
@@ -202,6 +235,8 @@ struct Viewer {
     frames: u64,
     screenshot: Option<PathBuf>,
     screenshot_frame: u64,
+    turntable: Option<Turntable>,
+    clean: bool,
     /// 원본을 고른 뒤 처음 읽혔을 때 탭을 문서에 맞춘다 (시트 → 애니메이션, 아틀라스 → 시트).
     auto_tab: bool,
     /// 우측 대화 패널 — 프롬프트 입력과 에이전트 연동.
@@ -228,7 +263,12 @@ impl Viewer {
             zoom: env("WORLDCANVAS_ZOOM")
                 .and_then(|z| z.parse().ok())
                 .unwrap_or(4),
-            background: Background::Dark,
+            background: match env("WORLDCANVAS_BG").as_deref() {
+                Some("light") => Background::Light,
+                Some("white") => Background::White,
+                Some("checker") => Background::Checker,
+                _ => Background::Dark,
+            },
             mode: match env("WORLDCANVAS_VIEW").as_deref() {
                 Some("value") => Mode::Value,
                 Some("silhouette") => Mode::Silhouette,
@@ -244,6 +284,13 @@ impl Viewer {
             screenshot_frame: env("WORLDCANVAS_SCREENSHOT_FRAME")
                 .and_then(|f| f.parse().ok())
                 .unwrap_or(15),
+            turntable: env("WORLDCANVAS_TURNTABLE").map(|d| Turntable {
+                dir: PathBuf::from(d),
+                step: 0,
+                wait: 22,
+                pending: false,
+            }),
+            clean: env("WORLDCANVAS_CLEAN").is_some_and(|v| v != "0"),
             auto_tab: tab.is_none(),
             chat: chat::Chat::new(),
             view3d: view3d::View3d::new(),
@@ -354,6 +401,71 @@ impl Viewer {
             self.screenshot = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+
+    fn handle_turntable(&mut self, ctx: &egui::Context) {
+        let Some(tt) = self.turntable.as_mut() else {
+            return;
+        };
+        if !self.view3d.has_model() {
+            return;
+        }
+        let shot = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if tt.pending {
+            let Some(image) = shot else {
+                return;
+            };
+            let (name, _, _, _) = TURNTABLE_SHOTS[tt.step];
+            let _ = std::fs::create_dir_all(&tt.dir);
+            let path = tt.dir.join(format!("{name}.png"));
+            let [w, h] = image.size;
+            let mut out = Rgba8::new(w as u32, h as u32);
+            for (i, c) in image.pixels.iter().enumerate() {
+                out.put((i % w) as u32, (i / w) as u32, c.to_array());
+            }
+            match export::encode_png(&out)
+                .map_err(|e| e.to_string())
+                .and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()))
+            {
+                Ok(()) => eprintln!("턴테이블 저장 — {} ({w}x{h})", path.display()),
+                Err(e) => eprintln!("턴테이블 실패 — {e}"),
+            }
+            tt.pending = false;
+            tt.step += 1;
+            if tt.step >= TURNTABLE_SHOTS.len() {
+                self.turntable = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            let (_, yaw, pitch, head) = TURNTABLE_SHOTS[tt.step];
+            if head {
+                self.view3d.focus_head_angle(yaw, pitch);
+            } else {
+                self.view3d.set_view_angle(yaw, pitch);
+            }
+            tt.wait = 4;
+            return;
+        }
+        // 첫 샷 준비 시점
+        if tt.step == 0 && tt.wait == 22 {
+            let (_, yaw, pitch, head) = TURNTABLE_SHOTS[0];
+            if head {
+                self.view3d.focus_head_angle(yaw, pitch);
+            } else {
+                self.view3d.set_view_angle(yaw, pitch);
+            }
+        }
+        if tt.wait > 0 {
+            tt.wait -= 1;
+            return;
+        }
+        tt.pending = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
     }
 }
 
@@ -546,31 +658,41 @@ impl eframe::App for Viewer {
             self.auto_tab = false;
         }
 
-        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
-        egui::Panel::left("sources")
-            .default_size(190.0)
-            .show(ui, |ui| self.source_list(ui));
         let busy = self.chat.poll();
-        egui::Panel::right("chat")
-            .default_size(340.0)
-            .min_size(240.0)
-            .show(ui, |ui| self.chat.ui(ui));
-        egui::Panel::bottom("prompt").show(ui, |ui| self.chat.input_ui(ui));
-        egui::CentralPanel::default_margins().show(ui, |ui| {
+        let clean_model = self.clean && self.tab == Tab::Model;
+        if !clean_model {
+            egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+            egui::Panel::left("sources")
+                .default_size(190.0)
+                .show(ui, |ui| self.source_list(ui));
+            egui::Panel::right("chat")
+                .default_size(340.0)
+                .min_size(240.0)
+                .show(ui, |ui| self.chat.ui(ui));
+            egui::Panel::bottom("prompt").show(ui, |ui| self.chat.input_ui(ui));
+        }
+        let central = if clean_model {
+            egui::CentralPanel::default().frame(egui::Frame::NONE)
+        } else {
+            egui::CentralPanel::default_margins()
+        };
+        central.show(ui, |ui| {
             if self.tab == Tab::Model {
                 let bg = match self.background {
+                    Background::White => [1.0, 1.0, 1.0, 1.0],
                     Background::Light => [0.85, 0.86, 0.89, 1.0],
                     _ => [0.12, 0.13, 0.16, 1.0],
                 };
-                self.view3d.content(ui, bg);
+                self.view3d.content(ui, bg, clean_model);
             } else {
                 self.content(ui);
             }
         });
 
         self.handle_screenshot(&ctx);
+        self.handle_turntable(&ctx);
         // 재생 중이 아니어도 파일 감시는 계속한다.
-        if self.playing || self.screenshot.is_some() || busy {
+        if self.playing || self.screenshot.is_some() || self.turntable.is_some() || busy {
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(POLL);
@@ -848,6 +970,9 @@ fn show_over(
         }
         Background::Light => {
             painter.rect_filled(rect, 0.0, Color32::from_rgb(0xd8, 0xdc, 0xe2));
+        }
+        Background::White => {
+            painter.rect_filled(rect, 0.0, Color32::WHITE);
         }
         Background::Checker => {
             let cell = 8.0;

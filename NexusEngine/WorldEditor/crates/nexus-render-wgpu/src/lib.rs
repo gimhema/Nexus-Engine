@@ -33,6 +33,7 @@
 #![forbid(unsafe_code)]
 
 mod capture;
+mod mesh;
 #[cfg(feature = "ui")]
 mod ui;
 
@@ -42,8 +43,9 @@ pub use ui::{TextureCarry, UiFrame, egui};
 use bytemuck::{Pod, Zeroable};
 use nexus_core::{Mat4, Vec2, Vec3};
 use nexus_render::{
-    Capture, DrawLayer, FrameStatus, Lighting, MAX_LIGHTS, PointLight, RenderBackend,
-    RenderCommand, RenderDeviceInfo, RenderError, Renderer, Space, TextureDesc, TextureId, UvRect,
+    Capture, DrawLayer, FrameStatus, Lighting, MAX_LIGHTS, MeshDesc, MeshId, PointLight,
+    RenderBackend, RenderCommand, RenderDeviceInfo, RenderError, Renderer, Space, TextureDesc,
+    TextureId, UvRect,
 };
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
@@ -142,6 +144,12 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// 인스턴스 버퍼 초기 용량 (쿼드 개수).
 const INITIAL_INSTANCE_CAPACITY: usize = 4096;
 
+/// 메쉬 조각 인스턴스 버퍼 초기 용량.
+const INITIAL_MESH_INSTANCES: usize = 256;
+
+/// 메쉬 외곽선 두께 (화면 픽셀).
+const OUTLINE_PX: f32 = 1.0;
+
 /// GPU 로 넘어가는 쿼드 인스턴스. WGSL `Instance` 구조체와 레이아웃이 일치해야 한다.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -199,6 +207,8 @@ enum PipelineKind {
     Blend,
     /// 알파 컷아웃 — 스프라이트.
     Cutout,
+    /// 3D 메쉬 하나 — 배치의 `start` 가 `Frame::meshes` 번호다.
+    Mesh,
 }
 
 /// 파이프라인과 텍스처가 같아 한 번에 그릴 수 있는 인스턴스 구간.
@@ -395,6 +405,8 @@ struct Frame {
     viewport: Option<ViewportRect>,
     quads: Vec<QuadInstance>,
     batches: Vec<Batch>,
+    /// 이번 프레임에 그릴 메쉬 — 제출 순서대로 배치 사이에 끼어 그려진다.
+    meshes: Vec<mesh::MeshDraw>,
     /// 이번 프레임 조명 — `SetLighting` 이 없으면 꺼짐.
     lighting: Option<Lighting>,
     lights: Vec<PointLight>,
@@ -430,6 +442,19 @@ impl Frame {
                 count: 1,
             }),
         }
+    }
+
+    /// 메쉬 하나를 배치 사이에 끼운다 — 제출 순서를 지킨다.
+    fn push_mesh(&mut self, draw: mesh::MeshDraw) {
+        let start = u32::try_from(self.meshes.len()).unwrap_or(u32::MAX);
+        self.meshes.push(draw);
+        self.batches.push(Batch {
+            kind: PipelineKind::Mesh,
+            texture: TextureId::WHITE,
+            space: self.space,
+            start,
+            count: 1,
+        });
     }
 }
 
@@ -473,6 +498,13 @@ pub struct WgpuRenderer {
     textures: Vec<Option<TextureEntry>>,
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
+    /// 메쉬 파이프라인 (불투명·양면·반투명·외곽선).
+    mesh_pipelines: mesh::MeshPipelines,
+    /// [`MeshId`] 의 인덱스로 찾는다. 푼 자리는 `None`.
+    meshes: Vec<Option<mesh::GpuMesh>>,
+    /// 메쉬 조각 인스턴스 — 프레임마다 다시 채운다.
+    mesh_instance_buffer: wgpu::Buffer,
+    mesh_instance_capacity: usize,
     depth_view: wgpu::TextureView,
 
     frame: Option<Frame>,
@@ -770,6 +802,19 @@ impl WgpuRenderer {
         );
         // 컷아웃은 블렌딩을 끈다 — discard 로 이미 구멍을 뚫었으므로 섞을 것이 없다.
         let pipeline_cutout = make_pipeline("nexus-quad-cutout", "fs_cutout", None);
+        let mesh_pipelines = mesh::MeshPipelines::new(
+            &device,
+            config.format,
+            DEPTH_FORMAT,
+            &camera_layout,
+            &texture_layout,
+        );
+        let mesh_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nexus-mesh-instances"),
+            size: (INITIAL_MESH_INSTANCES * core::mem::size_of::<mesh::MeshInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         // TextureId::WHITE — 단색 쿼드가 샘플링할 1×1 흰색.
         // 이것이 있어야 DrawRect 와 DrawSprite 가 같은 셰이더를 지난다.
@@ -828,6 +873,10 @@ impl WgpuRenderer {
             textures: vec![Some(white)],
             instance_buffer,
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
+            mesh_pipelines,
+            meshes: Vec::new(),
+            mesh_instance_buffer,
+            mesh_instance_capacity: INITIAL_MESH_INSTANCES,
             depth_view,
             frame: None,
             last_quad_count: 0,
@@ -1023,6 +1072,7 @@ impl Renderer for WgpuRenderer {
             viewport: None,
             quads: Vec::new(),
             batches: Vec::new(),
+            meshes: Vec::new(),
             lighting: None,
             lights: Vec::new(),
             #[cfg(feature = "ui")]
@@ -1048,6 +1098,26 @@ impl Renderer for WgpuRenderer {
         self.release_texture(texture)
     }
 
+    fn load_mesh(&mut self, desc: &MeshDesc<'_>) -> Result<MeshId, RenderError> {
+        let gpu = mesh::upload(&self.device, desc)?;
+        let index = u32::try_from(self.meshes.len())
+            .map_err(|_| RenderError::MeshFailed(String::from("메쉬 수가 u32 를 넘음")))?;
+        self.meshes.push(Some(gpu));
+        Ok(MeshId::from_index(index))
+    }
+
+    fn unload_mesh(&mut self, mesh: MeshId) -> Result<(), RenderError> {
+        if self.frame.is_some() {
+            return Err(RenderError::MeshFailed(String::from(
+                "프레임 도중에는 메쉬를 풀 수 없음",
+            )));
+        }
+        if let Some(slot) = self.meshes.get_mut(mesh.index() as usize) {
+            *slot = None;
+        }
+        Ok(())
+    }
+
     fn submit(&mut self, command: RenderCommand) -> Result<(), RenderError> {
         // frame 을 빌리기 전에 읽어 둔다 — 아래에서 self 를 다시 빌릴 수 없다.
         let textures = &self.textures;
@@ -1056,6 +1126,8 @@ impl Renderer for WgpuRenderer {
                 .get(t.index() as usize)
                 .is_some_and(Option::is_some)
         };
+        let meshes = &self.meshes;
+        let mesh_alive = |m: MeshId| meshes.get(m.index() as usize).is_some_and(Option::is_some);
         let frame = self
             .frame
             .as_mut()
@@ -1184,6 +1256,25 @@ impl Renderer for WgpuRenderer {
                     },
                 );
             }
+            RenderCommand::DrawMesh {
+                mesh,
+                transform,
+                tint,
+            } => {
+                // 푼(없는) 메쉬는 그리지 않는다 — 텍스처처럼 대신 그릴 것이 없다.
+                // 화면 좌표(HUD)에는 메쉬를 그리지 않는다.
+                if mesh_alive(mesh) && !frame.space.is_screen() {
+                    let (o, s) = frame.space.depth_span(frame.layer);
+                    let lit = frame.lit();
+                    frame.push_mesh(mesh::MeshDraw {
+                        mesh: mesh.index(),
+                        transform,
+                        tint: linear_rgba(tint),
+                        span: [o, s],
+                        lit,
+                    });
+                }
+            }
         }
 
         Ok(())
@@ -1239,6 +1330,63 @@ impl Renderer for WgpuRenderer {
                 .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&frame.quads));
         }
 
+        // ── 메쉬 조각 인스턴스 ───────────────────────────────────────────────
+        // 외곽선 두께: 화면 1픽셀이 몇 m 인가 — 정사영의 첫 행 길이가 1m 당 NDC 폭이다.
+        let row0 = Vec3::new(
+            frame.view_proj.x_axis.x,
+            frame.view_proj.y_axis.x,
+            frame.view_proj.z_axis.x,
+        );
+        let px_per_m = row0.length() * vw * 0.5;
+        let outline_m = if px_per_m > 0.0 {
+            OUTLINE_PX / px_per_m
+        } else {
+            0.0
+        };
+        // 메쉬마다 (조각, 그리는 법, 인스턴스 번호)
+        let mut mesh_plans: Vec<Vec<(usize, mesh::Pass, u32)>> =
+            Vec::with_capacity(frame.meshes.len());
+        let mut mesh_instances: Vec<mesh::MeshInstance> = Vec::new();
+        for draw in &frame.meshes {
+            let Some(Some(gpu)) = self.meshes.get(draw.mesh as usize) else {
+                mesh_plans.push(Vec::new());
+                continue;
+            };
+            let parts = gpu.parts();
+            let first = mesh_instances.len();
+            mesh_instances.extend(
+                parts
+                    .iter()
+                    .map(|p| mesh::instance(draw, p, outline_m, linear_rgba)),
+            );
+            mesh_plans.push(
+                mesh::plan(parts)
+                    .into_iter()
+                    .map(|(i, pass)| (i, pass, (first + i) as u32))
+                    .collect(),
+            );
+        }
+        if !mesh_instances.is_empty() {
+            if mesh_instances.len() > self.mesh_instance_capacity {
+                let mut cap = self.mesh_instance_capacity.max(1);
+                while cap < mesh_instances.len() {
+                    cap *= 2;
+                }
+                self.mesh_instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nexus-mesh-instances"),
+                    size: (cap * core::mem::size_of::<mesh::MeshInstance>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.mesh_instance_capacity = cap;
+            }
+            self.queue.write_buffer(
+                &self.mesh_instance_buffer,
+                0,
+                bytemuck::cast_slice(&mesh_instances),
+            );
+        }
+
         {
             let mut pass = frame
                 .encoder
@@ -1278,7 +1426,8 @@ impl Renderer for WgpuRenderer {
                 .unwrap_or(full)
                 .clamped(self.config.width, self.config.height);
 
-            if !frame.quads.is_empty() && !rect.is_empty() {
+            let nothing = frame.quads.is_empty() && mesh_instances.is_empty();
+            if !nothing && !rect.is_empty() {
                 // 씬은 뷰포트 사각형 안에만 그린다. 카메라 투영은 이 사각형의 종횡비 기준이다.
                 pass.set_viewport(
                     rect.x as f32,
@@ -1291,7 +1440,8 @@ impl Renderer for WgpuRenderer {
                 pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
 
                 let used = (frame.quads.len() * core::mem::size_of::<QuadInstance>()) as u64;
-                pass.set_vertex_buffer(0, self.instance_buffer.slice(..used));
+                // 쿼드 인스턴스 버퍼가 0번 자리에 묶여 있는가 — 메쉬를 그리면 풀린다.
+                let mut quads_bound = false;
 
                 // 배치마다 드로우 콜 하나. 같은 파이프라인·텍스처가 이어지는 동안은
                 // 인스턴싱으로 묶이므로, 단색만 그리던 때와 드로우 콜 수가 같다.
@@ -1309,10 +1459,53 @@ impl Renderer for WgpuRenderer {
                         );
                         bound_space = Some(batch.space);
                     }
+                    if batch.kind == PipelineKind::Mesh {
+                        let plan = &mesh_plans[batch.start as usize];
+                        let draw = &frame.meshes[batch.start as usize];
+                        if let Some(Some(gpu)) = self.meshes.get(draw.mesh as usize) {
+                            pass.set_vertex_buffer(0, gpu.vertex_slice());
+                            pass.set_vertex_buffer(1, self.mesh_instance_buffer.slice(..));
+                            pass.set_index_buffer(gpu.index_slice(), wgpu::IndexFormat::Uint32);
+                            let mut current: Option<mesh::Pass> = None;
+                            for &(i, kind, inst) in plan {
+                                let part = &gpu.parts()[i];
+                                if current != Some(kind) {
+                                    let p = &self.mesh_pipelines;
+                                    pass.set_pipeline(match kind {
+                                        mesh::Pass::Opaque => &p.opaque,
+                                        mesh::Pass::Double => &p.double,
+                                        mesh::Pass::Outline => &p.outline,
+                                        mesh::Pass::Blend => &p.blend,
+                                    });
+                                    current = Some(kind);
+                                }
+                                let entry = self
+                                    .textures
+                                    .get(part.texture.index() as usize)
+                                    .and_then(Option::as_ref)
+                                    .or(self.textures[0].as_ref())
+                                    .expect("흰색 텍스처는 풀지 않는다");
+                                pass.set_bind_group(1, &entry.bind_group, &[]);
+                                pass.draw_indexed(
+                                    part.first..part.first + part.count,
+                                    0,
+                                    inst..inst + 1,
+                                );
+                            }
+                        }
+                        bound = None;
+                        quads_bound = false;
+                        continue;
+                    }
+                    if !quads_bound {
+                        pass.set_vertex_buffer(0, self.instance_buffer.slice(..used));
+                        quads_bound = true;
+                    }
                     if bound != Some((batch.kind, batch.texture)) {
                         pass.set_pipeline(match batch.kind {
                             PipelineKind::Blend => &self.pipeline_blend,
                             PipelineKind::Cutout => &self.pipeline_cutout,
+                            PipelineKind::Mesh => unreachable!("메쉬 배치는 위에서 그렸다"),
                         });
                         // submit 이 살아 있는 텍스처만 배치에 넣고, 프레임 도중에는 풀 수 없다.
                         // 그래도 비어 있으면 흰색으로 — 프레임을 버리는 것보다 낫다.

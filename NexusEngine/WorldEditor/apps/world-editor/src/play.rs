@@ -327,6 +327,10 @@ pub(crate) struct PlayOptions {
     pub(crate) save: Option<SaveData>,
     /// 새 게임에서 고른 직업 (R2). 이어 하기면 저장한 직업이 이긴다. 둘 다 없으면 기본 직업.
     pub(crate) class: Option<ClassId>,
+    /// 새 게임에서 고른 종족·진영 번호. 이어 하기면 저장한 것이 이긴다.
+    /// 종족이 데이터에 없으면 종족 없이, 진영이 없으면 플레이어 액터의 진영으로 시작한다.
+    pub(crate) race: Option<u32>,
+    pub(crate) faction: Option<u32>,
     /// 포털이 가리키는 레벨들의 사정 (R6) — 지금 레벨과 입장 조건.
     pub(crate) links: LevelLinks,
     /// 플레이어 외형 (C3) — 저장할 외형과, 카탈로그로 푼 그릴 외형(카탈로그가 없으면 `None`).
@@ -625,6 +629,14 @@ pub(crate) struct PlaySession {
     trading: Option<Entity>,
     /// NPC 창의 지금 쪽 (R4b). 말을 걸 때마다 메뉴부터.
     npc_page: NpcPage,
+    /// 플레이어 종족·진영 번호 — 저장 파일에 그대로 남긴다.
+    race: Option<u32>,
+    faction: Option<u32>,
+    /// 인벤토리 칸 창 — 보고 있는 가방과 위에서 몇 줄 내렸나.
+    bag_tab: BagKind,
+    bag_scroll: u32,
+    /// 제작 창에서 고른 레시피 (지금 제작 표 안의 번호).
+    craft_pick: usize,
     /// 다른 레벨로 가는 텔레포트 요청 `(레벨, 도착 위치)` (R4-2) — 에디터가 꺼내 레벨을 연다.
     travel: Option<(String, Vec2)>,
     /// 포털이 가는 레벨 — `PORTAL_TRAVEL_BASE + 색인` 이 `travel` 번호다 (R6).
@@ -709,6 +721,18 @@ impl PlaySession {
             .flatten()
             .find(|c| data.has_class(*c))
             .or_else(|| data.default_class());
+        // 종족·진영 — 저장한 것 → 새 게임에서 고른 것. 데이터에서 사라진 종족은 버린다(직업과 같은 규칙).
+        let player_race = [options.save.as_ref().and_then(|s| s.race), options.race]
+            .into_iter()
+            .flatten()
+            .find(|r| data.race(nexus_sim::RaceId(*r)).is_some());
+        let player_faction = [
+            options.save.as_ref().and_then(|s| s.faction),
+            options.faction,
+        ]
+        .into_iter()
+        .flatten()
+        .next();
 
         let mut labels = HashMap::new();
         let mut player = None;
@@ -788,6 +812,10 @@ impl PlaySession {
                 let mut def = item.overrides.apply(data.unit_def(actor));
                 if is_player {
                     def.class = player_class;
+                    def.race = player_race.map(nexus_sim::RaceId);
+                    if let Some(f) = player_faction {
+                        def.faction = nexus_sim::FactionId(f);
+                    }
                 }
                 let unit = world.spawn_unit(pos, item.orientation, def);
                 let name = if is_player {
@@ -870,8 +898,13 @@ impl PlaySession {
         let mut auth = LocalAuthority::new(world);
         auth.set_script_host(Box::new(scripts));
 
+        // 그릴 외형에 종족을 붙인다 — 입은 장비의 종족 전용 파츠를 고르는 데 쓴다.
+        let mut look = options.look;
+        if let Some((_, Some(resolved))) = look.as_mut() {
+            resolved.race = player_race;
+        }
         let mut session = Self {
-            look: options.look,
+            look,
             auth,
             player,
             labels,
@@ -892,6 +925,11 @@ impl PlaySession {
             revive_at: None,
             trading: None,
             npc_page: NpcPage::Menu,
+            race: player_race,
+            faction: player_faction,
+            bag_tab: BagKind::Consumable,
+            bag_scroll: 0,
+            craft_pick: 0,
             travel: None,
             portal_levels,
             scripted_revive,
@@ -1706,7 +1744,10 @@ impl PlaySession {
             return;
         }
         match row.act {
-            NpcAct::Page(page) => self.npc_page = page,
+            NpcAct::Page(page) => {
+                self.npc_page = page;
+                self.craft_pick = 0;
+            }
             NpcAct::Trade(action) => self.trade(action),
             NpcAct::None => {}
         }
@@ -1811,6 +1852,8 @@ impl PlaySession {
                 .map(|i| i.worn().map(|(_, item)| item).collect())
                 .unwrap_or_default(),
             class: u.and_then(|u| u.def().class),
+            race: self.race,
+            faction: self.faction,
             skills: Some(u.map(|u| u.learned_skills().collect()).unwrap_or_default()),
             hotbar: Some(self.hotbar.clone()),
             flags: u.map(|u| u.flags().iter().collect()).unwrap_or_default(),
@@ -2196,15 +2239,276 @@ impl PlaySession {
         }
     }
 
+    // ── 인벤토리 칸 창 · 장비창 ─────────────────────────────────────────────
+
+    /// 아이템 칸 하나에 그릴 것 — 이름·색·아이콘·개수.
+    fn item_cell(&self, item: ItemId, count: u32) -> crate::screen::ItemCell {
+        crate::screen::ItemCell {
+            name: self.data.item_name(item),
+            color: self.data.item_color(item),
+            icon: self.data.item_icon(item).cloned(),
+            count,
+        }
+    }
+
+    /// 보고 있는 가방의 모든 칸 — **칸 번호 그대로**(빈 칸은 `None`). 칸 번호가 프로토콜이라 당겨 채우지 않는다.
+    pub(crate) fn bag_values(&self) -> crate::screen::BagValues {
+        use crate::screen::{BagTab, BagValues};
+        let bag = self
+            .world()
+            .unit(self.player)
+            .map(|u| u.inventory().bag(self.bag_tab));
+        BagValues {
+            tab: match self.bag_tab {
+                BagKind::Consumable => BagTab::Consumable,
+                BagKind::Equipment => BagTab::Equipment,
+            },
+            scroll: self.bag_scroll,
+            cells: (0..nexus_sim::BAG_SLOTS)
+                .map(|i| {
+                    bag.and_then(|b| b.get(i))
+                        .map(|s| self.item_cell(s.item, s.count))
+                })
+                .collect(),
+        }
+    }
+
+    /// 인벤토리 칸 창의 가방을 바꾼다 — 맨 위 줄부터.
+    pub(crate) fn set_bag_tab(&mut self, tab: crate::screen::BagTab) {
+        self.bag_tab = match tab {
+            crate::screen::BagTab::Consumable => BagKind::Consumable,
+            crate::screen::BagTab::Equipment => BagKind::Equipment,
+        };
+        self.bag_scroll = 0;
+    }
+
+    /// 인벤토리 칸 격자를 그 줄로 내린다 — 넘치는 값은 격자가 그릴 때 줄인다.
+    pub(crate) fn scroll_bag_to(&mut self, row: u32) {
+        self.bag_scroll = row.min(nexus_sim::BAG_SLOTS as u32);
+    }
+
+    /// 가방 칸을 누른다 — 소모품 가방이면 쓰고, 장비 가방이면 입는다. 빈 칸이면 아무 일도 없다.
+    pub(crate) fn bag_click(&mut self, slot: u32) {
+        let Ok(slot) = u16::try_from(slot) else {
+            return;
+        };
+        let full = self
+            .world()
+            .unit(self.player)
+            .and_then(|u| u.inventory().bag(self.bag_tab).get(usize::from(slot)))
+            .is_some();
+        if !full {
+            return;
+        }
+        self.inventory(match self.bag_tab {
+            BagKind::Consumable => InventoryAction::Use(slot),
+            BagKind::Equipment => InventoryAction::Equip(slot),
+        });
+    }
+
+    /// 장비 칸마다 — 자리 이름과 입은 것. 장신구 칸 수는 `rules.ron` 이 정한다.
+    pub(crate) fn equip_values(&self) -> Vec<crate::screen::EquipValue> {
+        let me = self.world().unit(self.player);
+        self.world()
+            .equip_positions()
+            .into_iter()
+            .map(|pos| crate::screen::EquipValue {
+                pos,
+                label: self.slot_label(pos),
+                item: me
+                    .and_then(|u| u.inventory().equipped(pos))
+                    .map(|i| self.item_cell(i, 1)),
+            })
+            .collect()
+    }
+
+    /// 장비 칸을 누른다 — 입은 것을 벗는다.
+    pub(crate) fn unequip(&mut self, pos: EquipPos) {
+        self.inventory(InventoryAction::Unequip(pos));
+    }
+
+    /// 장비창 가운데 그림 — 플레이어의 지금 모습(앞모습, 입은 장비까지). 시트가 아직 없으면 `None`.
+    pub(crate) fn player_preview(
+        &self,
+        sprites: &SpriteLibrary,
+    ) -> Option<crate::screen::LookView> {
+        let u = self.world().unit(self.player)?;
+        let worn: Vec<(EquipSlot, ItemId)> = u
+            .inventory()
+            .worn()
+            .map(|(pos, item)| (pos.slot, item))
+            .collect();
+        let (body, parts, skin) = self.body_and_parts(self.player, &worn, None, sprites);
+        let label = self.labels.get(&self.player);
+        let look = Look {
+            heading: -core::f32::consts::FRAC_PI_2,
+            tint: skin.unwrap_or_else(|| label.map_or(NO_TINT, |l| l.tint)),
+            fallback: label.map_or(NO_TINT, |l| l.fallback),
+        };
+        let idle = SpriteAnimator::default();
+        let animator = self.animators.get(&self.player).unwrap_or(&idle);
+        Some(crate::screen::LookView {
+            cell: body.cell(),
+            views: vec![body.stack(look, &parts, animator)],
+            ..Default::default()
+        })
+    }
+
+    // ── 제작 창 ─────────────────────────────────────────────────────────────
+
+    /// 제작 창이 떠 있어야 하나 — NPC 창에서 제작을 골랐다.
+    pub(crate) fn craft_open(&self) -> bool {
+        self.trading.is_some() && matches!(self.npc_page, NpcPage::Craft(_))
+    }
+
+    /// 지금 제작 표와 그 레시피들.
+    fn craft_table(&self) -> Option<(CraftId, &[nexus_sim::Recipe])> {
+        let NpcPage::Craft(id) = self.npc_page else {
+            return None;
+        };
+        self.trading?;
+        Some((id, self.world().craft_def(id)?.recipes.as_slice()))
+    }
+
+    /// 두 가방을 합친 개수 — 제작 재료는 이렇게 센다.
+    fn carried(&self, item: ItemId) -> u32 {
+        self.world().unit(self.player).map_or(0, |u| {
+            let inv = u.inventory();
+            inv.bag(BagKind::Consumable).count_of(item) + inv.bag(BagKind::Equipment).count_of(item)
+        })
+    }
+
+    /// 레시피를 지금 만들 수 없는 까닭 — 비면 만들 수 있다. 판정은 권한자가 다시 한다(여기는 표시용).
+    fn recipe_blockers(&self, recipe: &nexus_sim::Recipe) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if recipe
+            .inputs
+            .iter()
+            .any(|(item, n)| self.carried(*item) < *n)
+        {
+            out.push("재료가 모자라다");
+        }
+        if let Some(fee) = recipe.fee
+            && self
+                .world()
+                .unit(self.player)
+                .is_none_or(|u| u.wallet().get(fee.currency) < u64::from(fee.amount))
+        {
+            out.push("소지금이 모자라다");
+        }
+        if !self.world().check(&recipe.requires, self.player) {
+            out.push("제작 조건이 맞지 않는다");
+        }
+        out
+    }
+
+    /// 제작 창 오른쪽 — 레시피마다 결과물 아이콘·이름·만들 수 있나. 늘 누를 수 있다(고르기).
+    fn recipe_rows(&self) -> Vec<crate::screen::ListRow> {
+        let Some((_, recipes)) = self.craft_table() else {
+            return Vec::new();
+        };
+        recipes
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let ok = self.recipe_blockers(r).is_empty();
+                crate::screen::ListRow {
+                    icon: Some(self.item_cell(r.output, 1)),
+                    selected: i == self.craft_pick,
+                    ..crate::screen::ListRow::new(
+                        format!("{} ×{}", self.data.item_name(r.output), r.count),
+                        String::from(if ok { "제작 가능" } else { "불가" }),
+                        true,
+                    )
+                }
+            })
+            .collect()
+    }
+
+    /// 제작 창 왼쪽 — 고른 레시피의 재료(가진 수 / 필요한 수)와 수수료. 모자라면 흐리다.
+    fn material_rows(&self) -> Vec<crate::screen::ListRow> {
+        let Some(recipe) = self.picked_recipe() else {
+            return Vec::new();
+        };
+        let mut rows: Vec<_> = recipe
+            .inputs
+            .iter()
+            .map(|(item, n)| {
+                let have = self.carried(*item);
+                crate::screen::ListRow {
+                    icon: Some(self.item_cell(*item, 1)),
+                    ..crate::screen::ListRow::new(
+                        self.data.item_name(*item),
+                        format!("{have} / {n}"),
+                        have >= *n,
+                    )
+                }
+            })
+            .collect();
+        if let Some(fee) = recipe.fee {
+            let enough = self
+                .world()
+                .unit(self.player)
+                .is_some_and(|u| u.wallet().get(fee.currency) >= u64::from(fee.amount));
+            rows.push(crate::screen::ListRow::new(
+                String::from("수수료"),
+                self.data.price_text(fee),
+                enough,
+            ));
+        }
+        rows
+    }
+
+    fn picked_recipe(&self) -> Option<&nexus_sim::Recipe> {
+        self.craft_table()?.1.get(self.craft_pick)
+    }
+
+    /// 제작 창의 고른 레시피 — 결과물·이름·만들 수 있나. 제작 창이 아니면 `None`.
+    pub(crate) fn recipe_values(&self) -> Option<crate::screen::RecipeValues> {
+        let recipe = self.picked_recipe()?;
+        let blockers = self.recipe_blockers(recipe);
+        Some(crate::screen::RecipeValues {
+            output: self.item_cell(recipe.output, recipe.count),
+            name: format!("{} ×{}", self.data.item_name(recipe.output), recipe.count),
+            info: if blockers.is_empty() {
+                String::from("지금 만들 수 있다.")
+            } else {
+                format!("{}.", blockers.join(" · "))
+            },
+        })
+    }
+
+    /// 제작 창에서 레시피를 고른다.
+    pub(crate) fn craft_select(&mut self, index: usize) {
+        if self
+            .craft_table()
+            .is_some_and(|(_, recipes)| index < recipes.len())
+        {
+            self.craft_pick = index;
+        }
+    }
+
+    /// 고른 레시피를 한 번 만든다 — 판정은 권한자가 한다 (모자라면 거절 이벤트).
+    pub(crate) fn craft_selected(&mut self) {
+        let Some((craft, recipes)) = self.craft_table() else {
+            return;
+        };
+        if self.craft_pick >= recipes.len() {
+            return;
+        }
+        let recipe = u16::try_from(self.craft_pick).unwrap_or(u16::MAX);
+        self.trade(TradeAction::Craft {
+            craft,
+            recipe,
+            times: 1,
+        });
+    }
+
     /// HUD 단축키 칸 — 키 번호·남은 쿨타임 비율·MP 충분 여부.
     /// NPC 창 밖의 목록 위젯 (T2).
     pub(crate) fn list_values(&self) -> crate::screen::ListValues {
         use crate::screen::{ListRow, ListValues};
-        let row = |text: String, right: String, enabled: bool| ListRow {
-            text,
-            right,
-            enabled,
-        };
+        let row = ListRow::new;
         let mut tracker = Vec::new();
         if let Some((cleared, goals)) = self.clear_lines() {
             let title = if cleared {
@@ -2273,6 +2577,10 @@ impl PlaySession {
                     row(q.title.clone(), right.to_owned(), true)
                 })
                 .collect(),
+            factions: Vec::new(),
+            races: Vec::new(),
+            recipes: self.recipe_rows(),
+            materials: self.material_rows(),
         }
     }
 
@@ -2281,7 +2589,12 @@ impl PlaySession {
         use crate::screen::ListSource;
         let quest_click = source == ListSource::Quests;
         match source {
-            ListSource::Npc | ListSource::Tracker => {}
+            ListSource::Npc
+            | ListSource::Tracker
+            | ListSource::Factions
+            | ListSource::Races
+            | ListSource::Materials => {}
+            ListSource::Recipes => self.craft_select(index),
             ListSource::Equipment => {
                 if let Some((slot, _, Some(_))) = self.equipped_lines().into_iter().nth(index) {
                     self.inventory(InventoryAction::Unequip(slot));
@@ -3409,6 +3722,7 @@ impl PlaySession {
         alpha: f32,
         px: f32,
         sprites: &SpriteLibrary,
+        models: &crate::models::ModelLibrary,
         out: &mut Vec<RenderCommand>,
     ) {
         let idle_animator = SpriteAnimator::default();
@@ -3429,6 +3743,16 @@ impl PlaySession {
             } else {
                 None
             };
+            // 이 시점에 3D 모델이 있는 액터는 시트 대신 메쉬 — 월드 방향 그대로 돌린다 (카메라 yaw 무관).
+            if let Some(model) = models.model(self.actor_of(unit), self.view) {
+                let at = u.render_pos(alpha);
+                out.push(RenderCommand::DrawMesh {
+                    mesh: model.mesh,
+                    transform: model.transform(at.extend(self.ground_z(at)), u.heading()),
+                    tint: effect.unwrap_or(NO_TINT),
+                });
+                continue;
+            }
             let (tint, fallback) = match (effect, self.labels.get(&unit)) {
                 (Some(c), _) => (c, c),
                 (None, Some(l)) => (l.tint, l.fallback),
@@ -3502,6 +3826,7 @@ impl PlaySession {
         alpha: f32,
         px: f32,
         sprites: Option<&SpriteLibrary>,
+        models: &crate::models::ModelLibrary,
         out: &mut Vec<RenderCommand>,
     ) {
         const WIDTH_PX: f32 = 30.0;
@@ -3511,9 +3836,12 @@ impl PlaySession {
         const NO_SHEET_HEIGHT: f32 = 1.5;
 
         for (unit, u) in self.world().units().filter(|(_, u)| u.is_alive()) {
-            let height = sprites.map_or(NO_SHEET_HEIGHT, |s| {
-                self.body_and_parts(unit, &[], None, s).0.height(px)
-            });
+            let height = match models.model(self.actor_of(unit), self.view) {
+                Some(m) => m.height,
+                None => sprites.map_or(NO_SHEET_HEIGHT, |s| {
+                    self.body_and_parts(unit, &[], None, s).0.height(px)
+                }),
+            };
             let at = u.render_pos(alpha);
             let above = height + GAP_PX * px + self.ground_z(at);
             let ratio = u.hp() as f32 / u.max_hp() as f32;
@@ -3873,6 +4201,8 @@ mod tests {
                 spawn: Some(second),
                 save: None,
                 class: None,
+                race: None,
+                faction: None,
                 links: Default::default(),
             },
         )
@@ -3916,6 +4246,8 @@ mod tests {
                 spawn: None,
                 save: Some(save.clone()),
                 class: None,
+                race: None,
+                faction: None,
                 links: Default::default(),
             },
         )
@@ -4421,6 +4753,8 @@ mod tests {
                 spawn: None,
                 save: Some(save),
                 class: None,
+                race: None,
+                faction: None,
                 links: Default::default(),
             },
         )
@@ -4443,6 +4777,8 @@ mod tests {
                 spawn: None,
                 save: Some(save),
                 class: None,
+                race: None,
+                faction: None,
                 links: Default::default(),
             },
         )
@@ -4472,6 +4808,8 @@ mod tests {
                 spawn: None,
                 save: Some(save),
                 class: None,
+                race: None,
+                faction: None,
                 links: Default::default(),
             },
         )
@@ -4524,6 +4862,8 @@ mod tests {
                 spawn: None,
                 save: Some(save),
                 class: None,
+                race: None,
+                faction: None,
                 links: Default::default(),
             },
         )
@@ -4607,6 +4947,8 @@ mod tests {
                 spawn: None,
                 save: Some(save),
                 class: None,
+                race: None,
+                faction: None,
                 links: Default::default(),
             },
         )
@@ -4847,6 +5189,8 @@ mod tests {
                 spawn: None,
                 save,
                 class,
+                race: None,
+                faction: None,
                 links: Default::default(),
             },
         )
@@ -4872,6 +5216,8 @@ mod tests {
                     spawn: None,
                     save,
                     class: None,
+                    race: None,
+                    faction: None,
                     links: Default::default(),
                 },
             )
@@ -5590,6 +5936,182 @@ mod tests {
         panic!("{name} 에게 닿지 못했다: {:?}", s.log);
     }
 
+    /// 제작 창 — NPC 메뉴에서 제작을 고르면 열리고, 레시피를 골라 재료를 보고 만든다.
+    #[test]
+    fn the_craft_window_picks_a_recipe_shows_materials_and_crafts() {
+        use crate::screen::ListSource;
+        let mut s = village();
+        let me = s.player();
+        assert!(s.auth.world_mut().give_item(me, ItemId(909), 7));
+        talk_to(&mut s, "대장장이");
+        assert!(!s.craft_open() && s.recipe_values().is_none());
+        let menu = s.npc_screen().unwrap();
+        let craft = menu.rows.iter().position(|r| r.text == "제작").unwrap();
+        s.npc_pick(craft);
+        assert!(s.craft_open());
+
+        // 오른쪽 목록 — 결과물 아이콘·이름·만들 수 있나. 고른 줄은 0 번.
+        let rows = s.list_values().recipes;
+        assert_eq!(rows[0].text, "빨간 포션 ×1");
+        assert_eq!(
+            (rows[0].right.as_str(), rows[0].selected),
+            ("제작 가능", true)
+        );
+        assert_eq!(rows[0].icon.as_ref().unwrap().name, "빨간 포션");
+        assert_eq!(rows[1].right, "불가", "숏소드는 레벨 3 부터");
+
+        // 왼쪽 — 재료(가진 수 / 필요한 수)와 수수료.
+        let mats = s.list_values().materials;
+        assert_eq!(
+            (mats[0].text.as_str(), mats[0].right.as_str()),
+            ("젤리", "7 / 5")
+        );
+        assert!(mats[0].enabled);
+        assert_eq!(mats[1].text, "수수료");
+        assert_eq!(s.recipe_values().unwrap().info, "지금 만들 수 있다.");
+
+        // 숏소드를 고르면 재료가 바뀌고, 못 만드는 까닭이 나온다.
+        s.list_pick(ListSource::Recipes, 1);
+        assert!(s.list_values().recipes[1].selected);
+        let mats = s.list_values().materials;
+        assert_eq!(mats[0].right, "7 / 10");
+        assert!(!mats[0].enabled);
+        let info = s.recipe_values().unwrap().info;
+        assert!(
+            info.contains("재료가 모자라다") && info.contains("제작 조건"),
+            "{info}"
+        );
+        let bag = |s: &PlaySession, item| {
+            let inv = s.world().unit(me).unwrap().inventory();
+            inv.bag(BagKind::Consumable).count_of(ItemId(item))
+                + inv.bag(BagKind::Equipment).count_of(ItemId(item))
+        };
+        let (swords, potions) = (bag(&s, 1101), bag(&s, 501));
+        s.craft_selected();
+        s.tick(DT, None);
+        assert_eq!(bag(&s, 1101), swords, "못 만드는 레시피는 거절된다");
+
+        // 포션으로 돌아와 만든다 — 젤리 5·10 골드가 빠진다.
+        s.list_pick(ListSource::Recipes, 0);
+        let gold = s.gold();
+        s.craft_selected();
+        s.tick(DT, None);
+        assert_eq!(
+            (bag(&s, 501), bag(&s, 909), s.gold()),
+            (potions + 1, 2, gold - 10)
+        );
+        assert_eq!(s.list_values().materials[0].right, "2 / 5");
+
+        // 뒤로 — 제작 창이 닫힐 자리(메뉴)로.
+        s.npc_back();
+        assert!(!s.craft_open() && s.list_values().recipes.is_empty());
+    }
+
+    /// 인벤토리 칸 창 — 가방을 칸 번호대로 보여 주고, 칸을 누르면 입고, 장비 칸을 누르면 벗는다.
+    #[test]
+    fn the_bag_grid_shows_slots_and_equips_from_a_cell() {
+        use crate::screen::BagTab;
+        let mut s = new_game(None, None);
+        let me = s.player();
+        assert!(s.auth.world_mut().give_item(me, ItemId(1101), 1));
+        let sword = s
+            .world()
+            .unit(me)
+            .unwrap()
+            .inventory()
+            .bag(BagKind::Equipment)
+            .iter()
+            .find(|(_, st)| st.item == ItemId(1101))
+            .map(|(slot, _)| u16::try_from(slot).unwrap())
+            .unwrap();
+        s.set_bag_tab(BagTab::Equipment);
+        let bag = s.bag_values();
+        assert_eq!(bag.tab, BagTab::Equipment);
+        assert_eq!(
+            bag.cells.len(),
+            nexus_sim::BAG_SLOTS,
+            "빈 칸까지 칸 번호 그대로"
+        );
+        let cell = bag.cells[usize::from(sword)].as_ref().unwrap();
+        assert_eq!(cell.name, "숏소드");
+        s.scroll_bag_to(3);
+        assert_eq!(s.bag_values().scroll, 3);
+        s.set_bag_tab(BagTab::Equipment);
+        assert_eq!(s.bag_values().scroll, 0, "가방을 바꾸면 맨 위부터");
+
+        s.bag_click(u32::from(sword));
+        s.tick(DT, None);
+        let weapon = nexus_sim::EquipPos::from(EquipSlot::Weapon);
+        let worn = |s: &PlaySession| {
+            s.equip_values()
+                .into_iter()
+                .find(|e| e.pos == weapon)
+                .and_then(|e| e.item)
+                .map(|c| c.name)
+        };
+        assert_eq!(worn(&s).as_deref(), Some("숏소드"));
+        assert!(s.bag_values().cells[usize::from(sword)].is_none());
+        // 빈 칸을 눌러도 아무 일도 없다.
+        s.bag_click(119);
+        s.unequip(weapon);
+        s.tick(DT, None);
+        assert_eq!(worn(&s), None);
+        let swords = s
+            .world()
+            .unit(me)
+            .unwrap()
+            .inventory()
+            .bag(BagKind::Equipment)
+            .count_of(ItemId(1101));
+        assert!(swords >= 1, "벗은 칼은 가방으로");
+    }
+
+    /// 종족 — 새 게임에서 고른 종족의 보너스가 스탯에 더해지고, 저장에 남아 이어 하기가 이긴다.
+    #[test]
+    fn a_chosen_race_shapes_the_player_and_is_saved() {
+        let start = |race, faction, save| {
+            PlaySession::start(
+                &Scene::server_default(),
+                Camera2d::default(),
+                GameData::embedded(),
+                PlayOptions {
+                    race,
+                    faction,
+                    save,
+                    ..PlayOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let plain = start(None, None, None);
+        let base = plain
+            .world()
+            .unit(plain.player())
+            .unwrap()
+            .stat_sheet()
+            .unwrap()
+            .base
+            .clone();
+        // 트롤(3) — 체력 +2. 진영은 고르지 않으므로 플레이어 액터의 진영 그대로.
+        let faction = plain.world().unit(plain.player()).unwrap().def().faction;
+        let troll = start(Some(3), None, None);
+        let u = troll.world().unit(troll.player()).unwrap();
+        assert_eq!(u.def().faction, faction);
+        assert_eq!(u.def().race, Some(nexus_sim::RaceId(3)));
+        let vit = 1; // stats.base 순서: str, vit, int, agi
+        assert_eq!(u.stat_sheet().unwrap().base[vit], base[vit] + 2);
+        let save = troll.save_data(String::new());
+        assert_eq!((save.race, save.faction), (Some(3), None));
+        // 이어 하기는 저장한 종족으로 — 새 게임 값은 무시된다.
+        let again = start(Some(1), None, Some(save));
+        let u = again.world().unit(again.player()).unwrap();
+        assert_eq!(u.def().race, Some(nexus_sim::RaceId(3)));
+        // 없는 종족은 버린다.
+        let gone = start(Some(99), None, None);
+        let u = gone.world().unit(gone.player()).unwrap();
+        assert_eq!(u.def().race, None);
+    }
+
     #[test]
     fn the_blacksmith_crafts_stores_and_teleports() {
         let mut s = village();
@@ -5652,6 +6174,8 @@ mod tests {
                 spawn: None,
                 save: Some(save),
                 class: None,
+                race: None,
+                faction: None,
                 links: Default::default(),
             },
         )
@@ -5801,6 +6325,8 @@ mod tests {
                 spawn: None,
                 save: Some(save),
                 class: None,
+                race: None,
+                faction: None,
                 links: Default::default(),
             },
         )

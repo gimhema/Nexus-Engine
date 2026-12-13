@@ -46,6 +46,8 @@ pub struct UnitDef {
     /// 직업 (R2). 있고 등록돼 있으면 HP·MP·MP 회복·공격·방어를 **스탯 수식**으로 계산하고
     /// 아래의 같은 수치와 `growth` 는 쓰지 않는다. 없으면 지금처럼 수치를 그대로 쓴다.
     pub class: Option<ClassId>,
+    /// 종족. 직업이 있는 유닛만 본다 — 종족 보너스를 직업 기본 스탯에 더한다 ([`crate::RaceDef`]).
+    pub race: Option<crate::RaceId>,
     /// 이동 속도 (m/s). 음수·NaN 은 0 으로 본다.
     pub move_speed: f32,
     /// 최대 HP. 0 은 1 로 본다 — 태어나자마자 죽은 유닛은 만들지 않는다.
@@ -88,6 +90,7 @@ impl Default for UnitDef {
         Self {
             actor: ActorType::default(),
             class: None,
+            race: None,
             move_speed: 0.0,
             max_hp: 1,
             max_mp: 0,

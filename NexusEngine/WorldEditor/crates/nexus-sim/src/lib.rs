@@ -63,7 +63,7 @@ pub use skills::{SkillRules, skill_variables};
 pub use spawn::{Anchor, SpawnRuleDef, SpawnRuleId};
 pub use stats::{
     ClassDef, ClassId, Derived, DerivedStat, EquipRules, EquipTotals, Formula, FormulaError,
-    MAX_STATS, RESERVED, StatRules, StatSheet,
+    MAX_STATS, RESERVED, RaceDef, RaceId, StatRules, StatSheet,
 };
 pub use tilemap::{Tile, TileCoord, TileMap};
 pub use trade::{

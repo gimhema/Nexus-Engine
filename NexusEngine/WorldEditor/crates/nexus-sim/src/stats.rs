@@ -426,6 +426,19 @@ impl Derived {
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ClassId(pub u32);
 
+/// 종족 번호 — 인간·정령·트롤·용인 같은 구분. 서버와 **같은 ID 공간**이다.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RaceId(pub u32);
+
+/// 종족 하나 — 지금은 기본 스탯 보너스뿐이다. 진영(어느 편에 설 수 있나)과 외형은 앱 데이터가 정한다:
+/// 진영은 새 게임에서 한 번 골라 유닛의 [`crate::UnitDef::faction`] 이 되고, 외형은 표시 데이터다.
+///
+/// 보너스는 직업 기본 스탯에 **더한다** — 레벨이 올라도 늘지 않는다. 벡터는 [`StatRules::stats`] 순서.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RaceDef {
+    pub stats: Vec<i64>,
+}
+
 /// 직업 하나. 벡터는 [`StatRules::stats`] 와 **같은 순서·같은 길이**다 (모자라면 0).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClassDef {
@@ -764,6 +777,41 @@ mod tests {
                 (110, 110, 16, 6)
             );
             assert_eq!((u.max_mp(), u.mp(), u.mp_regen()), (5, 5, 0));
+            assert_eq!(u.stat_sheet().unwrap().base, [8, 6, 1]);
+        }
+
+        #[test]
+        fn a_race_adds_its_bonus_to_the_class_base() {
+            let (mut auth, _) = world();
+            let troll = crate::RaceId(3);
+            auth.world_mut().define_race(
+                troll,
+                crate::RaceDef {
+                    stats: vec![2, 0, -1],
+                },
+            );
+            let hero = auth.world_mut().spawn_unit(
+                Vec2::new(8.5, 8.5),
+                0.0,
+                UnitDef {
+                    class: Some(WARRIOR),
+                    race: Some(troll),
+                    ..UnitDef::default()
+                },
+            );
+            let u = auth.world().unit(hero).unwrap();
+            assert_eq!(u.stat_sheet().unwrap().base, [10, 6, 0]);
+            // 등록되지 않은 종족은 보너스 없이 직업 그대로.
+            let plain = auth.world_mut().spawn_unit(
+                Vec2::new(9.5, 8.5),
+                0.0,
+                UnitDef {
+                    class: Some(WARRIOR),
+                    race: Some(crate::RaceId(99)),
+                    ..UnitDef::default()
+                },
+            );
+            let u = auth.world().unit(plain).unwrap();
             assert_eq!(u.stat_sheet().unwrap().base, [8, 6, 1]);
         }
 

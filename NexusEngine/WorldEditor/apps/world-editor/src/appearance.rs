@@ -273,6 +273,25 @@ impl Catalog {
         true
     }
 
+    /// 종족에 맞는 템플릿만 남긴다 — 템플릿 키 목록이 있으면 그 키들, 없으면 체형(`concept`).
+    /// 둘 다 비었거나 맞는 템플릿이 하나도 없으면 **그대로 두고** `false` — 그 종족의 외형 애셋이
+    /// 아직 없다 (부르는 쪽이 캐릭터 만들기를 건너뛰고 액터 기본 그림으로 시작한다).
+    pub(crate) fn keep_race(
+        &mut self,
+        templates: &[String],
+        concept: Option<crate::level::CharacterConcept>,
+    ) -> bool {
+        if templates.is_empty() {
+            return concept.is_some_and(|c| self.keep_concept(c));
+        }
+        let keep = |t: &TemplateEntry| templates.contains(&t.key);
+        if !self.templates.iter().any(keep) {
+            return false;
+        }
+        self.templates.retain(keep);
+        true
+    }
+
     fn template(&self, key: &str) -> Option<&TemplateEntry> {
         self.templates.iter().find(|t| t.key == key)
     }
@@ -304,6 +323,8 @@ pub(crate) struct ResolvedLook {
     pub(crate) body: String,
     pub(crate) skin: [f32; 4],
     pub(crate) parts: Vec<PartRef>,
+    /// 이 캐릭터의 종족 — 입은 장비의 종족 전용 파츠(`race`)를 고른다. 외형 파일에는 없고 그리는 쪽이 채운다.
+    pub(crate) race: Option<u32>,
 }
 
 impl ResolvedLook {
@@ -340,6 +361,7 @@ impl Appearance {
                         crate::sprites::NO_TINT
                     },
                     slot: p.slot,
+                    race: None,
                 })
             })
             .collect();
@@ -347,6 +369,7 @@ impl Appearance {
             body: t.sheet_in(view, &t.body),
             skin: rgba(self.skin),
             parts,
+            race: None,
         })
     }
 }
@@ -371,6 +394,8 @@ pub(crate) struct Creator {
     seed: u64,
     /// 게임이 시작할 레벨의 시점 — 미리보기를 그 시점의 시트로 그린다.
     pub(crate) view: ViewMode,
+    /// 새 게임에서 고른 종족 — 미리보기에 종족 전용 장비 파츠를 고를 때 (지금은 맨몸이라 쓰이지 않는다).
+    pub(crate) race: Option<u32>,
 }
 
 /// 처음 고른 차림 — 무엇이든 보이도록 흔한 것으로.
@@ -435,6 +460,7 @@ impl Creator {
             animator,
             seed,
             view: ViewMode::default(),
+            race: None,
         }
     }
 
@@ -612,7 +638,9 @@ impl Creator {
     }
 
     pub(crate) fn resolved(&self) -> Option<ResolvedLook> {
-        self.appearance().resolve(&self.catalog, self.view)
+        let mut look = self.appearance().resolve(&self.catalog, self.view)?;
+        look.race = self.race;
+        Some(look)
     }
 
     /// 화면 문구 `{look_*}` 의 값 — `(이름, 글)`.
@@ -749,6 +777,38 @@ mod tests {
                 .collect(),
             palettes: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn a_race_keeps_its_templates_or_says_it_has_none() {
+        use crate::level::CharacterConcept;
+        let all = [
+            ("sd_human", &["eyes", "face", "hair"][..]),
+            ("sd_orc", &["eyes", "face"][..]),
+            ("grim", &["head", "top"][..]),
+        ];
+        let keys = |c: &Catalog| {
+            c.templates
+                .iter()
+                .map(|t| t.key.clone())
+                .collect::<Vec<_>>()
+        };
+        // 정령 — 체형으로 (머리 사물 템플릿).
+        let mut cat = tiny_catalog(&all);
+        assert!(cat.keep_race(&[], Some(CharacterConcept::ObjectHead)));
+        assert_eq!(keys(&cat), ["grim"]);
+        // 키 목록이 이긴다.
+        let mut cat = tiny_catalog(&all);
+        assert!(cat.keep_race(
+            &[String::from("sd_orc")],
+            Some(CharacterConcept::ObjectHead)
+        ));
+        assert_eq!(keys(&cat), ["sd_orc"]);
+        // 외형 애셋이 아직 없는 종족 — 둘 다 비었거나 맞는 키가 없으면 그대로 두고 `false`.
+        let mut cat = tiny_catalog(&all);
+        assert!(!cat.keep_race(&[], None));
+        assert!(!cat.keep_race(&[String::from("dragonkin")], None));
+        assert_eq!(cat.templates.len(), 3);
     }
 
     #[test]

@@ -116,6 +116,10 @@ struct RulesFile {
     /// 직업 (R2) — 새 게임에서 고른다.
     #[serde(default)]
     classes: BTreeMap<u32, ClassFile>,
+    /// 종족 — 설 수 있는 진영과 기본 스탯 보너스. 새 게임에서 진영 → 종족 순으로 고른다.
+    /// 이름·설명·외형 템플릿은 `display.ron` 의 `races`.
+    #[serde(default)]
+    races: BTreeMap<u32, RaceFile>,
     /// 경험치 곡선 (R3) — 변수 `level`. 적지 않으면 서버와 같은 `level * level * 100`.
     #[serde(default)]
     exp_curve: String,
@@ -905,6 +909,79 @@ struct StackFile {
     count: u32,
 }
 
+/// 종족 하나의 규칙 (`rules.ron` 의 `races`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RaceFile {
+    /// 설 수 있는 진영 — 새 게임에서 고른 진영이 여기 있어야 이 종족을 고를 수 있다.
+    /// 비우면 진영과 무관하게 늘 고를 수 있고, 플레이어 액터의 진영을 그대로 쓴다.
+    #[serde(default)]
+    factions: Vec<u32>,
+    /// 기본 스탯 보너스 — `{"str": 2, "int": -1}`. 직업 기본 스탯에 더한다(레벨이 올라도 그대로).
+    #[serde(default)]
+    stats: BTreeMap<String, i64>,
+}
+
+/// 종족 하나의 표시 (`display.ron` 의 `races`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RaceLookFile {
+    name: String,
+    /// 종족 고르기 화면의 설명.
+    #[serde(default)]
+    description: String,
+    /// 캐릭터 만들기에서 고를 수 있는 종이 인형 템플릿 키 (`assets/worldcanvas/paperdoll` 카탈로그).
+    /// 비우면 `concept` 로 고르고, 둘 다 없으면 카탈로그 전부.
+    #[serde(default)]
+    templates: Vec<String>,
+    /// 템플릿을 체형으로 고른다 — `Some(ObjectHead)` 면 머리 사물 템플릿만.
+    #[serde(default)]
+    concept: Option<crate::level::CharacterConcept>,
+}
+
+/// 아이템 아이콘 — 인벤토리·장비창·제작 창에 그린다. 그림은 작업 디렉터리 기준 PNG.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IconFile {
+    pub(crate) image: String,
+    /// 그림의 일부만 — 픽셀 사각형 `(x, y, 너비, 높이)`. 아이콘 여러 개를 한 장에 모은 그림이면.
+    #[serde(default)]
+    pub(crate) region: Option<(u32, u32, u32, u32)>,
+}
+
+impl IconFile {
+    /// 표 편집기가 다시 쓰는 모양 — 손으로 쓴 것과 같다.
+    fn to_ron(&self) -> String {
+        match self.region {
+            Some((x, y, w, h)) => format!(
+                "(image: {}, region: Some(({x}, {y}, {w}, {h})))",
+                crate::ron_patch::quote(&self.image)
+            ),
+            None => format!("(image: {})", crate::ron_patch::quote(&self.image)),
+        }
+    }
+}
+
+/// 읽은 종족 하나 — 규칙 반쪽과 표시 반쪽을 합친 것.
+#[derive(Clone, Debug)]
+pub(crate) struct RaceInfo {
+    pub(crate) id: nexus_sim::RaceId,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    /// 설 수 있는 진영. 비면 진영과 무관.
+    pub(crate) factions: Vec<FactionId>,
+    pub(crate) templates: Vec<String>,
+    pub(crate) concept: Option<crate::level::CharacterConcept>,
+    def: nexus_sim::RaceDef,
+}
+
+impl RaceInfo {
+    /// 이 진영에서 고를 수 있나 — 진영을 고르지 않았거나(진영 없는 게임) 종족이 진영을 가리지 않으면 늘.
+    pub(crate) fn allows(&self, faction: Option<FactionId>) -> bool {
+        self.factions.is_empty() || faction.is_none_or(|f| self.factions.contains(&f))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DisplayFile {
@@ -937,6 +1014,9 @@ struct DisplayFile {
     /// 직업 이름·설명 (R2). 번호는 `rules.ron` 의 `classes`.
     #[serde(default)]
     classes: BTreeMap<u32, ClassLookFile>,
+    /// 종족 이름·설명·외형 템플릿. 번호는 `rules.ron` 의 `races`.
+    #[serde(default)]
+    races: BTreeMap<u32, RaceLookFile>,
     /// 기본 스탯의 화면 이름 (R2) — `{"str": (name: "힘")}`. 없으면 규칙 이름 그대로.
     #[serde(default)]
     stats: BTreeMap<String, SkillLookFile>,
@@ -998,6 +1078,42 @@ struct ActorLookFile {
     /// 레벨 시점마다 다른 몸 시트 — `{"Iso": "assets/…/iso_obj_….sheet.ron"}`. 없는 시점은 `sheet`.
     #[serde(default)]
     views: BTreeMap<String, String>,
+    /// 레벨 시점마다 3D 모델 — `{"Iso": (path: "assets/models/….glb")}`. 있는 시점에서는 시트 대신 이것을 그린다.
+    #[serde(default)]
+    models: BTreeMap<String, ModelLookFile>,
+}
+
+/// 3D 모델 하나 (`.glb`) — `models.rs` 가 읽는다.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModelLookFile {
+    /// 작업 디렉터리 기준 경로.
+    pub(crate) path: String,
+    /// 서 있을 자세 — 모델 안 애니메이션 이름 (첫 장면을 굳힌다). 비우면 묶기 자세(T자).
+    #[serde(default = "idle_pose")]
+    pub(crate) pose: String,
+    /// 키 (m) — 이 키로 늘이거나 줄인다. 0 이면 모델 크기 그대로.
+    #[serde(default)]
+    pub(crate) height: f32,
+}
+
+fn idle_pose() -> String {
+    String::from("idle")
+}
+
+impl ModelLookFile {
+    /// `(path: "…")` — 기본값인 필드는 적지 않는다.
+    pub(crate) fn to_ron(&self) -> String {
+        let mut s = format!("(path: {}", crate::ron_patch::quote(&self.path));
+        if self.pose != idle_pose() {
+            s.push_str(&format!(", pose: {}", crate::ron_patch::quote(&self.pose)));
+        }
+        if self.height != 0.0 {
+            s.push_str(&format!(", height: {:?}", self.height));
+        }
+        s.push(')');
+        s
+    }
 }
 
 /// 파츠 한 장 — 시트 정의 경로와 곱할 색(머리색·옷 색).
@@ -1012,6 +1128,10 @@ struct PartLookFile {
     /// 아이템 파츠에는 적지 않는다 — 아이템의 자리는 `rules.ron` 이 정한다.
     #[serde(default)]
     slot: Option<SlotFile>,
+    /// **아이템 파츠만** — 이 종족의 캐릭터에게만 그린다 (종족마다 체형이 달라 투구·갑옷 그림이 다르다).
+    /// 없으면 어느 종족에게나 — 몸과 칸이 맞는 시트만 실제로 그려진다(`Sheet::fits`).
+    #[serde(default)]
+    race: Option<u32>,
 }
 
 impl PartLookFile {
@@ -1021,6 +1141,7 @@ impl PartLookFile {
             sheet: self.sheet.clone(),
             tint: [r, g, b, 1.0],
             slot: self.slot.map(EquipSlot::from),
+            race: self.race,
         }
     }
 }
@@ -1040,6 +1161,9 @@ struct ItemLookFile {
     /// (목걸이·반지). 장비에만 적을 수 있다.
     #[serde(default)]
     parts: Vec<PartLookFile>,
+    /// 아이콘 — 인벤토리·장비창·제작 창. 없으면 `color` 네모로 그린다.
+    #[serde(default)]
+    icon: Option<IconFile>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1053,6 +1177,7 @@ struct ItemLook {
     color: [f32; 4],
     /// 입으면 겹치는 파츠. 비면 외형에 영향이 없다.
     parts: Vec<PartRef>,
+    icon: Option<IconFile>,
 }
 
 /// 액터 타입 하나의 표시 정보.
@@ -1069,6 +1194,8 @@ pub(crate) struct ActorLook {
     parts: Vec<PartRef>,
     /// 레벨 시점(`Iso` 등) → 그 시점에서 쓸 몸 시트.
     pub(crate) views: BTreeMap<String, String>,
+    /// 레벨 시점 → 3D 모델.
+    pub(crate) models: BTreeMap<String, ModelLookFile>,
 }
 
 impl ActorLook {
@@ -1139,6 +1266,8 @@ pub(crate) struct GameData {
     class_skills: BTreeMap<ClassId, Vec<SkillId>>,
     /// 직업 `(이름, 설명)` (`display.ron`).
     class_looks: BTreeMap<ClassId, (String, String)>,
+    /// 종족 — 번호 순.
+    races: Vec<RaceInfo>,
     /// 기본 스탯 규칙 이름 → 화면 이름.
     stat_names: BTreeMap<String, String>,
     /// 장비의 스탯 보너스·직업 제한 — 둘 다 없는 장비는 빠진다.
@@ -1595,6 +1724,38 @@ impl GameData {
         for id in d.classes.keys().filter(|id| !r.classes.contains_key(id)) {
             errors.push(format!("표시 직업 {id}: rules.ron 에 없는 직업"));
         }
+        // 종족 — 진영은 이름이 있어야 고르기 화면에 나오고, 스탯은 stats.base 에 있어야 한다.
+        for (id, race) in &r.races {
+            for f in race.factions.iter().filter(|f| !d.factions.contains_key(f)) {
+                errors.push(format!(
+                    "종족 {id}: 진영 {f} 의 이름이 display.ron 의 factions 에 없음"
+                ));
+            }
+            for name in race
+                .stats
+                .keys()
+                .filter(|n| r.stats_block().is_none_or(|s| !s.base_has(n)))
+            {
+                errors.push(format!(
+                    "종족 {id}: 스탯 '{name}' 이(가) rules.ron 의 stats.base 에 없음"
+                ));
+            }
+        }
+        for id in d.races.keys().filter(|id| !r.races.contains_key(id)) {
+            errors.push(format!("표시 종족 {id}: rules.ron 에 없는 종족"));
+        }
+        for (id, look) in &d.items {
+            for p in &look.parts {
+                if let Some(race) = p.race.filter(|race| !r.races.contains_key(race)) {
+                    errors.push(format!("아이템 {id} 파츠 {}: 없는 종족 {race}", p.sheet));
+                }
+            }
+            if let Some(icon) = &look.icon
+                && let Err(e) = crate::screen::check_image_path(&icon.image)
+            {
+                errors.push(format!("아이템 {id} 아이콘: {e}"));
+            }
+        }
         for name in d
             .stats
             .keys()
@@ -1838,6 +1999,7 @@ impl GameData {
                             parts: l.parts.iter().map(PartLookFile::to_ref).collect(),
                             name: l.name,
                             color: [r_, g, b, 1.0],
+                            icon: l.icon,
                         },
                     )
                 })
@@ -1856,6 +2018,7 @@ impl GameData {
                             profile: l.profile,
                             parts: l.parts.iter().map(PartLookFile::to_ref).collect(),
                             views: l.views,
+                            models: l.models,
                         },
                     )
                 })
@@ -1958,6 +2121,35 @@ impl GameData {
                 .classes
                 .iter()
                 .map(|(id, l)| (ClassId(*id), (l.name.clone(), l.description.clone())))
+                .collect(),
+            races: r
+                .races
+                .iter()
+                .map(|(id, race)| {
+                    let look = d.races.get(id);
+                    let index = |name: &str| {
+                        r.stats_block()
+                            .and_then(|s| s.names().iter().position(|b| b == name))
+                    };
+                    let mut stats = Vec::new();
+                    for (name, add) in &race.stats {
+                        if let Some(i) = index(name) {
+                            if stats.len() <= i {
+                                stats.resize(i + 1, 0);
+                            }
+                            stats[i] = *add;
+                        }
+                    }
+                    RaceInfo {
+                        id: nexus_sim::RaceId(*id),
+                        name: look.map_or_else(|| format!("종족 #{id}"), |l| l.name.clone()),
+                        description: look.map(|l| l.description.clone()).unwrap_or_default(),
+                        factions: race.factions.iter().map(|f| FactionId(*f)).collect(),
+                        templates: look.map(|l| l.templates.clone()).unwrap_or_default(),
+                        concept: look.and_then(|l| l.concept),
+                        def: nexus_sim::RaceDef { stats },
+                    }
+                })
                 .collect(),
             stat_names: d
                 .stats
@@ -2173,6 +2365,9 @@ impl GameData {
         }
         for (id, def) in &self.classes {
             world.define_class(*id, def.clone());
+        }
+        for race in &self.races {
+            world.define_race(race.id, race.def.clone());
         }
         for (id, rules) in &self.equip_rules {
             world.define_equip_rules(*id, rules.clone());
@@ -2453,6 +2648,39 @@ impl GameData {
             .map_or_else(|| format!("직업 #{}", id.0), |(n, _)| n.clone())
     }
 
+    /// 종족 — 번호 순. 비면 종족이 없는 게임이다 (종족 고르기를 건너뛴다).
+    pub(crate) fn races(&self) -> &[RaceInfo] {
+        &self.races
+    }
+
+    pub(crate) fn race(&self, id: nexus_sim::RaceId) -> Option<&RaceInfo> {
+        self.races.iter().find(|r| r.id == id)
+    }
+
+    /// 새 게임에서 고를 수 있는 진영 — 종족이 가리키는 진영을 처음 나온 순서로.
+    /// 비면 진영 고르기를 건너뛴다.
+    pub(crate) fn playable_factions(&self) -> Vec<FactionId> {
+        let mut out: Vec<FactionId> = Vec::new();
+        for f in self.races.iter().flat_map(|r| r.factions.iter()) {
+            if !out.contains(f) {
+                out.push(*f);
+            }
+        }
+        out
+    }
+
+    /// 진영 이름. 표시 파일에 없으면 번호로.
+    pub(crate) fn faction_name(&self, id: FactionId) -> String {
+        self.faction_names
+            .get(&id.0)
+            .map_or_else(|| format!("진영 #{}", id.0), Clone::clone)
+    }
+
+    /// 아이템 아이콘. 없으면 색 네모로 그린다.
+    pub(crate) fn item_icon(&self, id: ItemId) -> Option<&IconFile> {
+        self.looks.get(&id.0).and_then(|l| l.icon.as_ref())
+    }
+
     /// 직업의 단축키 스킬. 비어 있으면 액터 타입의 것을 쓴다.
     pub(crate) fn class_skills(&self, id: ClassId) -> Option<&[SkillId]> {
         self.class_skills.get(&id).map(Vec::as_slice)
@@ -2673,6 +2901,18 @@ impl GameData {
                 .collect(),
         }
     }
+
+    /// 3D 모델을 쓰는 액터 — `(액터, 시점 이름, 모델)`. `models.rs` 가 읽어 올린다.
+    pub(crate) fn model_sources(&self) -> Vec<(ActorId, String, ModelLookFile)> {
+        self.actor_looks
+            .iter()
+            .flat_map(|(id, look)| {
+                look.models
+                    .iter()
+                    .map(move |(view, m)| (*id, view.clone(), m.clone()))
+            })
+            .collect()
+    }
 }
 
 /// 내장 스크립트 본문.
@@ -2801,6 +3041,7 @@ impl From<&UnitFile> for UnitDef {
         Self {
             actor: ActorType::default(),
             class: None,
+            race: None,
             // 처치 보상은 기본 재화가 필요해 표를 읽는 쪽이 채운다.
             bounty: None,
             move_speed: u.move_speed,
@@ -2880,6 +3121,8 @@ pub(crate) struct ActorForm {
     pub(crate) profile: String,
     /// 시점별 몸 시트 — 편집기가 고치지 않아도 저장할 때 그대로 다시 쓴다.
     pub(crate) views: BTreeMap<String, String>,
+    /// 시점별 3D 모델 — 편집기가 고치지 않아도 그대로 다시 쓴다.
+    pub(crate) models: BTreeMap<String, ModelLookFile>,
 }
 
 /// AI 종류 — 편집기 드롭다운용 (파일 형식 `AiFile` 과 같은 세 가지).
@@ -2951,6 +3194,7 @@ impl ActorForm {
             tint: (1.0, 1.0, 1.0),
             profile: String::new(),
             views: BTreeMap::new(),
+            models: BTreeMap::new(),
         }
     }
 
@@ -3068,6 +3312,14 @@ impl ActorForm {
                 .collect();
             s.push_str(&format!("    views: {{{}}},\n", list.join(", ")));
         }
+        if !self.models.is_empty() {
+            let list: Vec<String> = self
+                .models
+                .iter()
+                .map(|(v, m)| format!("{}: {}", crate::ron_patch::quote(v), m.to_ron()))
+                .collect();
+            s.push_str(&format!("    models: {{{}}},\n", list.join(", ")));
+        }
         s.push_str("),");
         s
     }
@@ -3117,6 +3369,7 @@ pub(crate) fn actor_forms(rules: &str, display: &str) -> Result<BTreeMap<u32, Ac
         form.tint = look.tint;
         form.profile = look.profile;
         form.views = look.views;
+        form.models = look.models;
     }
     Ok(out)
 }
@@ -3147,6 +3400,8 @@ pub(crate) struct ItemForm {
     pub(crate) value: u32,
     /// 입으면 겹치는 그림 — 장비만. 비우면 외형에 영향이 없다(목걸이·반지).
     pub(crate) parts: Vec<PartForm>,
+    /// 아이콘 — 표 편집기는 고치지 않고 그대로 다시 쓴다.
+    pub(crate) icon: Option<IconFile>,
 }
 
 /// 장비 외형 파츠 한 장 — 시트 정의 경로와 곱할 색 (sRGB).
@@ -3154,6 +3409,8 @@ pub(crate) struct ItemForm {
 pub(crate) struct PartForm {
     pub(crate) sheet: String,
     pub(crate) tint: (f32, f32, f32),
+    /// 이 종족에게만 그린다 — 표 편집기는 고치지 않고 그대로 다시 쓴다.
+    pub(crate) race: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3294,6 +3551,7 @@ impl ItemForm {
             color: (0.9, 0.9, 0.9),
             value: 0,
             parts: Vec::new(),
+            icon: None,
         }
     }
 
@@ -3360,16 +3618,23 @@ impl ItemForm {
                 .iter()
                 .map(|p| {
                     let (r, g, b) = p.tint;
+                    let race = p
+                        .race
+                        .map_or_else(String::new, |race| format!(", race: Some({race})"));
                     format!(
-                        "(sheet: {}, tint: ({r:?}, {g:?}, {b:?}))",
+                        "(sheet: {}, tint: ({r:?}, {g:?}, {b:?}){race})",
                         crate::ron_patch::quote(&p.sheet)
                     )
                 })
                 .collect();
             parts = format!(", parts: [{}]", list.join(", "));
         }
+        let icon = self
+            .icon
+            .as_ref()
+            .map_or_else(String::new, |i| format!(", icon: Some({})", i.to_ron()));
         format!(
-            "{id}: (name: {}, color: ({r:?}, {g:?}, {b:?}){parts}),",
+            "{id}: (name: {}, color: ({r:?}, {g:?}, {b:?}){parts}{icon}),",
             crate::ron_patch::quote(&self.name)
         )
     }
@@ -3795,10 +4060,12 @@ pub(crate) fn table_forms(rules: &str, display: &str) -> Result<TableForms, Stri
                                 .map(|p| PartForm {
                                     sheet: p.sheet.clone(),
                                     tint: p.tint,
+                                    race: p.race,
                                 })
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    icon: look.and_then(|l| l.icon.clone()),
                 },
             )
         })
@@ -4636,6 +4903,7 @@ mod tests {
         form.parts.push(PartForm {
             sheet: String::from("assets/parts/plate.sheet.ron"),
             tint: (0.8, 0.8, 0.9),
+            race: None,
         });
         let line = form.display_entry(2301);
         assert_eq!(

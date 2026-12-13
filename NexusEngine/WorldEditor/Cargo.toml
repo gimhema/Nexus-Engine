@@ -43,6 +43,8 @@ egui              = "0.36"
 egui-wgpu         = "0.36"
 egui-winit        = "0.36"
 png               = "0.18"
+# 3D 모델 (glTF 2.0 / .glb). nexus-assets 만 쓴다 — 바이트를 받아 메쉬를 만든다(파일·이미지 크레이트 없이).
+gltf              = { version = "1.4", default-features = false, features = ["utils", "names", "extensions", "extras", "KHR_materials_unlit"] }
 # 소리 (T8). nexus-audio 만 쓴다. 리눅스 빌드에 alsa-lib-devel(libasound2-dev) 이 필요하다.
 rodio             = { version = "0.23", default-features = false, features = ["playback", "vorbis", "wav"] }
 # 시스템 폰트 글자 래스터 (P7-E). egui(epaint) 가 이미 쓰는 크레이트다.

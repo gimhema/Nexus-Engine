@@ -210,10 +210,11 @@ fn out_alpha(a: f32) -> f32 { return select(1.0, a, m.params.w > 0.5); }
         }
         var t: f32;
         if (m.extra.y > 0.5) {
-            // 2D SDF 얼굴 그림자 맵 — 구면 노멀 그라데이션 대신 볼·콧대·턱선 일러스트 그림자를 만든다.
+            // 2D SDF 얼굴 그림자 맵 — 정면·3/4뿐 아니라 측면(E/W)에서도 카메라 쪽 볼이 어둡게 꺾이지 않도록 측면광 바이어스 적용.
             let flip = select(1.0 - i.uv.x, i.uv.x, i.head_dir.x >= 0.0);
             let sdf = textureSample(t_shade, samp, vec2<f32>(flip, i.uv.y)).r;
-            let ang_t = 1.0 - (i.head_dir.y * 0.5 + 0.5);
+            let front_bias = max(i.head_dir.y, abs(i.head_dir.x) * 0.58);
+            let ang_t = 1.0 - (front_bias * 0.5 + 0.5);
             let thresh = clamp(ang_t + shift * 0.45, 0.0, 1.0);
             t = smoothstep(thresh - 0.04, thresh + 0.04, sdf);
         } else {
@@ -228,20 +229,19 @@ fn out_alpha(a: f32) -> f32 { return select(1.0, a, m.params.w > 0.5); }
             let h = normalize(l + v);
             let ty = normalize(vec3<f32>(0.0, 1.0, 0.0) - n * n.y + vec3<f32>(0.0, 1e-5, 0.0));
             let th = dot(ty, h);
-            // 부드러운 애니풍 지그재그 엔젤링 — 앞머리에 노이즈 줄무늬 없이 깔끔하고 선명한 광택 띠를 만든다.
+            // 선명한 애니 일러스트 지그재그 엔젤링 — 360° 전 방향(정면·측면·뒷모습)에서 균일한 광택 띠 형성
             let ang = atan2(n.x, n.z);
-            let tooth = sin(ang * 12.0) * 0.60 + sin(ang * 23.0 + 1.1) * 0.28 + sin(ang * 6.0 - 0.6) * 0.12;
-            let th_s = clamp(th + tooth * 0.075, -1.0, 1.0);
+            let tooth = sin(ang * 14.0) * 0.58 + sin(ang * 27.0 + 1.1) * 0.28 + sin(ang * 7.0 - 0.5) * 0.14;
+            let th_s = clamp(th + tooth * 0.068, -1.0, 1.0);
             let sin_th = sqrt(max(1.0 - th_s * th_s, 0.0));
             let band = pow(sin_th, max(m.hair_shine.w, 1.0));
-            let elev = smoothstep(-0.02, 0.24, n.y) * smoothstep(0.74, 0.30, n.y);
-            // 깔끔한 2단 셀 셰이딩 엔젤링 하이라이트
-            let ring1 = smoothstep(0.36, 0.46, band) * elev;
-            let ring2 = smoothstep(0.68, 0.78, band) * elev;
-            // 아주 은은한 실크 머릿결 변화 (과도한 세로 줄무늬 방지)
-            let groove = sin(ang * 16.0 + sin(ang * 5.0) * 0.8) * 0.5 + 0.5;
-            let strand_shade = mix(0.965, 1.025, smoothstep(0.25, 0.75, groove));
-            col = col * strand_shade + m.hair_shine.rgb * (ring1 * 0.70 + ring2 * 0.50) * (0.55 + 0.45 * t);
+            let elev = smoothstep(0.04, 0.22, n.y) * smoothstep(0.76, 0.34, n.y);
+            // 또렷한 2단 셀 셰이딩 엔젤링 하이라이트
+            let ring1 = smoothstep(0.42, 0.50, band) * elev;
+            let ring2 = smoothstep(0.72, 0.80, band) * elev;
+            let groove = sin(ang * 18.0 + sin(ang * 5.0) * 0.7) * 0.5 + 0.5;
+            let strand_shade = mix(0.96, 1.03, smoothstep(0.25, 0.75, groove));
+            col = col * strand_shade + m.hair_shine.rgb * (ring1 * 0.64 + ring2 * 0.52) * (0.62 + 0.38 * t);
         }
     } else {
         let sky = mix(0.18, 0.35, n.y * 0.5 + 0.5);
@@ -310,18 +310,18 @@ fn apply_crease(c: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
     let ddU = select(0.0, ndU.w - nd0.w, length(ndU.xyz) > 0.1);
     let ddD = select(0.0, ndD.w - nd0.w, length(ndD.xyz) > 0.1);
     let d_jump = max(max(ddL, ddR), max(ddU, ddD));
-    let edge_d = smoothstep(0.028, 0.068, d_jump);
+    let edge_d = smoothstep(0.022, 0.056, d_jump);
     // 법선 꺾임(다이아몬드 헤어 능선·치마 주름·리본·책 모서리) 내부 선화.
     let dnL = select(0.0, length(nd0.xyz - ndL.xyz), length(ndL.xyz) > 0.1);
     let dnR = select(0.0, length(nd0.xyz - ndR.xyz), length(ndR.xyz) > 0.1);
     let dnU = select(0.0, length(nd0.xyz - ndU.xyz), length(ndU.xyz) > 0.1);
     let dnD = select(0.0, length(nd0.xyz - ndD.xyz), length(ndD.xyz) > 0.1);
     let n_jump = max(max(dnL, dnR), max(dnU, dnD));
-    let edge_n = smoothstep(0.68, 1.22, n_jump);
-    let edge = clamp(max(edge_d, edge_n * 0.62), 0.0, 1.0) * bu.crease;
+    let edge_n = smoothstep(0.60, 1.15, n_jump);
+    let edge = clamp(max(edge_d, edge_n * 0.66), 0.0, 1.0) * bu.crease;
     // 표면 색에 맞춘 웜-플럼 색선(colored lineart)으로 자연스럽게 블렌딩.
-    let ink = c.rgb * vec3<f32>(0.34, 0.22, 0.28);
-    return vec4<f32>(mix(c.rgb, ink, edge * 0.64), c.a);
+    let ink = c.rgb * vec3<f32>(0.32, 0.20, 0.26);
+    return vec4<f32>(mix(c.rgb, ink, edge * 0.72), c.a);
 }
 @fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
     return apply_crease(textureSample(tex, samp, i.uv), i.uv);
@@ -470,6 +470,8 @@ pub struct Gpu {
     material_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// 데칼·얼굴 SDF용 — UV 가장자리가 반대쪽으로 되감기지 않는다.
+    clamp_sampler: wgpu::Sampler,
     /// 도트 텍스처용 — 확대해도 뭉개지 않는다.
     nearest: wgpu::Sampler,
     /// 대체 텍스처 — 흰색(색·그늘·발광 자리), 평평한 노멀.
@@ -954,6 +956,16 @@ impl Gpu {
             anisotropy_clamp: 8,
             ..Default::default()
         });
+        let clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("wc3d-clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
         let nearest = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("wc3d-nearest"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -997,6 +1009,7 @@ impl Gpu {
             material_layout,
             blit_layout,
             sampler,
+            clamp_sampler,
             nearest,
             white,
             flat_normal,
@@ -1141,6 +1154,8 @@ impl Gpu {
                         &self.material_layout,
                         if mat.nearest {
                             &self.nearest
+                        } else if mat.alpha == AlphaMode::Blend || mat.face_sdf {
+                            &self.clamp_sampler
                         } else {
                             &self.sampler
                         },

@@ -390,10 +390,10 @@ impl EyeSpec {
                 }
             }
         }
-        // 쌍꺼풀 선 — 윗속눈썹 위 가느다란 곡선 (애니 일러스트 얼굴의 핵심 포인트).
+        // 쌍꺼풀 선 — 윗속눈썹 위 가느다란 곡선 (텍스처 상단 경계 밖으로 나가지 않도록 안전 클램프).
         if self.crease > 0.0 && (-0.82..0.92).contains(&x) {
-            let lift = lw * 0.95 + 0.06;
-            let cy = self.upper(x * 0.96) + lift;
+            let lift = lw * 0.82 + 0.05;
+            let cy = (self.upper(x * 0.96) + lift).min(0.91);
             let taper = (1.0 - ((x - 0.05) / 0.88).powi(2)).max(0.0).sqrt();
             let d = (y - cy).abs() - lw * 0.065 * (0.25 + 0.75 * taper);
             let cc = mix(lash_c, [0.58, 0.36, 0.36], 0.52);

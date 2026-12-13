@@ -35,6 +35,7 @@ mod launcher;
 mod level;
 mod level_editor;
 mod map_piece;
+mod models;
 mod palette;
 mod play;
 mod project;
@@ -83,6 +84,7 @@ use nexus_sim::ClassId;
 use edit::{Editing, PointerInput, Tool};
 use game_data::GameData;
 use level::{Levels, Shell};
+use models::ModelLibrary;
 use play::{PlayOptions, PlaySession};
 use scene::{Handle, Pick, Scene, Target};
 use screen::{Screens, Values};
@@ -114,6 +116,8 @@ const BOX_FILL: [f32; 4] = [1.0, 0.82, 0.25, 0.012];
 const HUD_SCREEN: &str = "hud";
 /// NPC 창 화면 (R4b) — 말을 걸면 띄운다. 위젯 편집기로 디자인한다 (`ui/npc.ui.ron`).
 const NPC_SCREEN: &str = "npc";
+/// 제작 창 — NPC 창에서 제작을 고르면 그 위에 뜬다. 없는 작업 폴더면 NPC 창의 목록 쪽으로 만든다.
+const CRAFT_SCREEN: &str = "craft";
 /// 캐릭터 창 (T2) — 스탯·장비·가방·스킬·퀘스트.
 const CHARACTER_SCREEN: &str = "character";
 /// 캐릭터 만들기 화면 (C3) — `Customize` 버튼이 띄운다.
@@ -220,6 +224,14 @@ pub fn run_editor() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// 새 게임의 진영·종족 고르기 — 종족 고르기 화면(`ui/race_select`)의 목록 두 개가 채운다.
+/// 진영을 바꾸면 그 진영에 설 수 없는 종족은 풀린다.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Creation {
+    faction: Option<u32>,
+    race: Option<u32>,
+}
+
 /// 로딩 화면을 띄워 두고 기다리는 레벨.
 #[derive(Debug)]
 struct PendingLevel {
@@ -257,6 +269,8 @@ struct Editor {
     commands: Vec<RenderCommand>,
     /// 마커 스프라이트 시트. 렌더러 초기화 후에 올라간다.
     sprites: Option<SpriteLibrary>,
+    /// 3D 모델 — 시점마다 시트 대신 그리는 것 (`models.rs`). 렌더러 초기화 후에 올라간다.
+    models: ModelLibrary,
     /// 지형 그림(타일 아트·건물). 렌더러 초기화 후에 올라간다. 실패하면 비어 있다.
     terrain: Terrain,
     /// 화면(UI) — 테마와 화면 파일들 (P5·P7). 렌더러 초기화 후에 올라간다.
@@ -284,6 +298,8 @@ struct Editor {
     ui_press: Option<String>,
     /// NPC 창 화면을 띄워 두었다 (R4b) — 사람이 닫은 것과 거래가 끝난 것을 가린다.
     npc_shown: bool,
+    /// 제작 창을 띄웠다 — NPC 창에서 제작을 고르면 그 위에 뜬다.
+    craft_shown: bool,
     /// 지난 프레임의 화면 스택 `(레벨, 화면들)` — 새로 뜬 화면의 `on_open` 을 부르려고.
     open_screens: (String, Vec<String>),
     /// 지금 쓰는 저장 칸 (1부터, 플레이 메뉴에서 바꾼다).
@@ -294,6 +310,8 @@ struct Editor {
     new_game: Option<ClassId>,
     /// 캐릭터 만들기에서 고른 외형 (C3) — 새 게임과 함께 다음 플레이 시작이 꺼내 쓴다.
     new_look: Option<appearance::Appearance>,
+    /// 새 게임의 진영·종족 고르기 — 종족 고르기 화면이 채우고 다음 새 게임 시작이 꺼내 쓴다.
+    creation: Creation,
     /// 캐릭터 만들기 창의 상태 (C3) — `(고르는 중인 외형, 직업, 시작할 레벨)`.
     making: Option<(appearance::Creator, ClassId, String)>,
     /// 다른 레벨로 떠나는 텔레포트의 도착지 `(존 파일, 위치)` (R4-2) — 다음 저장이 꺼내 쓴다.
@@ -361,6 +379,7 @@ impl Default for Editor {
             script_jump: false,
             commands: Vec::new(),
             sprites: None,
+            models: ModelLibrary::default(),
             terrain: Terrain::default(),
             screens: Screens::default(),
             show_items: false,
@@ -375,11 +394,13 @@ impl Default for Editor {
             ui_hover: None,
             ui_press: None,
             npc_shown: false,
+            craft_shown: false,
             open_screens: (String::new(), Vec::new()),
             save_slot: 1,
             continue_prompt: None,
             new_game: None,
             new_look: None,
+            creation: Creation::default(),
             making: None,
             arrival: None,
             data: None,
@@ -807,6 +828,13 @@ impl Editor {
         let new_game = self.new_game.take();
         // 캐릭터 만들기의 외형 (C3) — 새 게임일 때만 쓴다. 어느 쪽이든 꺼내 버려 다음 시작에 남지 않게.
         let new_look = self.new_look.take().filter(|_| new_game.is_some());
+        // 새 게임에서 고른 진영·종족 — 외형과 같은 규칙(새 게임일 때만, 꺼내 버린다).
+        let picked = std::mem::take(&mut self.creation);
+        let (new_race, new_faction) = if new_game.is_some() {
+            (picked.race, picked.faction)
+        } else {
+            (None, None)
+        };
         let choice = if new_game.is_some() {
             SaveChoice::Fresh
         } else {
@@ -911,6 +939,8 @@ impl Editor {
             spawn: self.selected_player_spawn(),
             save,
             class: new_game,
+            race: new_race,
+            faction: new_faction,
             links: play::LevelLinks {
                 clear: self.levels.clear_of(&here),
                 here,
@@ -1010,6 +1040,39 @@ impl Editor {
                 self.npc_shown = false;
             }
             (false, _, false) => self.npc_shown = false,
+            (true, true, true) => {}
+        }
+    }
+
+    /// 제작 창을 NPC 창의 쪽에 맞춘다 — 제작 쪽이면 NPC 창 위에 띄우고, 다른 쪽·거래 끝이면 내린다.
+    /// 사람이 제작 창을 닫으면(닫기·Esc) NPC 창의 처음 메뉴로 돌아간다. `craft` 화면이 없으면 아무것도
+    /// 하지 않는다 — NPC 창의 제작 목록 쪽이 그대로 쓰인다.
+    fn sync_craft_screen(&mut self) {
+        let open = self.play.as_ref().is_some_and(PlaySession::craft_open);
+        let has_screen = self.screens.screen(CRAFT_SCREEN).is_some();
+        let Some(shell) = self.shell.as_mut().filter(|_| has_screen) else {
+            self.craft_shown = false;
+            return;
+        };
+        let shown = shell.screens.iter().skip(1).any(|s| s == CRAFT_SCREEN);
+        match (open, self.craft_shown, shown) {
+            (true, false, _) => {
+                if !shown {
+                    shell.push(CRAFT_SCREEN);
+                }
+                self.craft_shown = true;
+            }
+            (true, true, false) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.npc_back();
+                }
+                self.craft_shown = false;
+            }
+            (false, _, true) => {
+                shell.screens.retain(|s| s != CRAFT_SCREEN);
+                self.craft_shown = false;
+            }
+            (false, _, false) => self.craft_shown = false,
             (true, true, true) => {}
         }
     }
@@ -1219,6 +1282,13 @@ impl Editor {
             }
             Err(e) => warnings.push(format!("스프라이트 시트 로드 실패: {e}")),
         }
+        let model_sources = self
+            .data
+            .as_ref()
+            .map(GameData::model_sources)
+            .unwrap_or_default();
+        let fresh = ModelLibrary::load(renderer, &model_sources, &mut warnings);
+        std::mem::replace(&mut self.models, fresh).release(renderer);
         match Terrain::load(renderer) {
             Ok(fresh) => {
                 warnings.extend(
@@ -1414,6 +1484,7 @@ impl Editor {
             // 새 게임 (R2) — 고른 직업을 맡겨 두고 레벨을 연다. 레벨이 존을 열며 플레이를 시작할 때
             // `start_play` 가 꺼내 쓴다 (저장 칸을 쓰지 않는 새 시작으로).
             Action::NewGame { class, level } => {
+                self.settle_creation();
                 self.new_game = Some(ClassId(class));
                 self.open_level(&level);
             }
@@ -1447,16 +1518,89 @@ impl Editor {
                     play.npc_back();
                 }
             }
+            // 새 게임의 진영·종족 — 플레이 전이라 에디터가 든다.
+            Action::ListRow {
+                source: screen::ListSource::Factions,
+                row,
+            } => {
+                if let Some(f) = self.faction_choices().get(row as usize) {
+                    self.creation.faction = Some(f.0);
+                    // 그 진영에 설 수 없는 종족은 풀린다.
+                    let still = self
+                        .creation
+                        .race
+                        .is_some_and(|r| self.race_choices().iter().any(|(id, ..)| *id == r));
+                    if !still {
+                        self.creation.race = None;
+                    }
+                }
+            }
+            Action::ListRow {
+                source: screen::ListSource::Races,
+                row,
+            } => {
+                if let Some((id, ..)) = self.race_choices().get(row as usize) {
+                    self.creation.race = Some(*id);
+                }
+            }
             Action::ListRow { source, row } => {
                 if let Some(play) = self.play.as_mut() {
                     play.list_pick(source, row as usize);
                 }
             }
+            // 인벤토리 칸 창 · 장비창 · 제작 창.
+            Action::BagTab(tab) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.set_bag_tab(tab);
+                }
+            }
+            Action::ScrollBag(row) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.scroll_bag_to(row);
+                }
+            }
+            Action::BagCell(slot) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.bag_click(slot);
+                }
+            }
+            Action::EquipCell { slot, index } => {
+                if let Some(play) = self.play.as_mut() {
+                    play.unequip(slot.pos(index));
+                }
+            }
+            Action::Craft => {
+                if let Some(play) = self.play.as_mut() {
+                    play.craft_selected();
+                }
+            }
             Action::Customize { class, level } => {
-                match appearance::Catalog::load(std::path::Path::new(".")) {
-                    Ok(mut catalog) => {
-                        // 게임의 캐릭터 컨셉 (data/project.ron) — 오브젝트헤드 게임이면 그 체형만 고른다.
-                        if !catalog.keep_concept(self.levels.characters()) {
+                self.settle_creation();
+                let race = self
+                    .creation
+                    .race
+                    .and_then(|r| self.data.as_ref()?.race(nexus_sim::RaceId(r)).cloned());
+                // 종족의 외형 템플릿만 남긴다 — 없으면 `Ok(None)`.
+                let loaded = appearance::Catalog::load(std::path::Path::new(".")).map(|mut c| {
+                    let fits = race
+                        .as_ref()
+                        .is_none_or(|r| c.keep_race(&r.templates, r.concept));
+                    fits.then_some(c)
+                });
+                match loaded {
+                    // 종족을 골랐는데 그 종족의 외형 템플릿이 아직 없다 — 액터 기본 그림으로 바로 시작한다.
+                    Ok(None) => {
+                        let name = race.map(|r| r.name).unwrap_or_default();
+                        self.notify(
+                            format!("{name} — 외형 애셋이 아직 없어 기본 모습으로 시작합니다"),
+                            false,
+                        );
+                        self.new_game = Some(ClassId(class));
+                        self.open_level(&level);
+                    }
+                    Ok(Some(mut catalog)) => {
+                        // 종족이 없는 게임 — 게임의 캐릭터 컨셉 (data/project.ron) 으로 고른다.
+                        if race.is_none() && !catalog.keep_concept(self.levels.characters()) {
                             self.notify(
                                 String::from(
                                     "캐릭터 컨셉에 맞는 템플릿이 카탈로그에 없어 전부 보여 줍니다 — 생성기를 돌렸는지 확인하세요",
@@ -1468,6 +1612,7 @@ impl Editor {
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(1, |d| d.as_nanos() as u64);
                         let mut creator = appearance::Creator::new(catalog, seed);
+                        creator.race = race.map(|r| r.id.0);
                         // 미리보기는 게임이 시작할 레벨의 시점 시트로 (아이소면 8방향판).
                         creator.view = self.levels.view_of(if level.trim().is_empty() {
                             self.levels.startup()
@@ -1505,11 +1650,88 @@ impl Editor {
         }
     }
 
-    /// 화면이 읽는 값 — 플레이 값에 캐릭터 만들기 미리보기(C3)를 얹는다.
+    /// 화면이 읽는 값 — 플레이 값에 캐릭터 만들기 미리보기(C3)·진영/종족 고르기·장비창 그림을 얹는다.
     fn screen_values(&self, show_items: bool) -> Values {
         let mut values = Values::of(self.play.as_ref(), show_items);
         values.look = self.look_view();
+        values.player = self
+            .play
+            .as_ref()
+            .zip(self.sprites.as_ref())
+            .and_then(|(p, s)| p.player_preview(s));
+        // 새 게임 — 진영·종족 목록과 고른 것의 글.
+        let factions = self.faction_choices();
+        let races = self.race_choices();
+        values.lists.factions = factions
+            .iter()
+            .map(|(id, name)| screen::ListRow {
+                selected: self.creation.faction == Some(*id),
+                ..screen::ListRow::new(name.clone(), String::new(), true)
+            })
+            .collect();
+        values.lists.races = races
+            .iter()
+            .map(|(id, name, _)| screen::ListRow {
+                selected: self.creation.race == Some(*id),
+                ..screen::ListRow::new(name.clone(), String::new(), true)
+            })
+            .collect();
+        values.creation = screen::CreationValues {
+            faction: factions
+                .iter()
+                .find(|(id, _)| self.creation.faction == Some(*id))
+                .map(|(_, n)| n.clone())
+                .unwrap_or_default(),
+            race: races
+                .iter()
+                .find(|(id, ..)| self.creation.race == Some(*id))
+                .map(|(_, n, _)| n.clone())
+                .unwrap_or_default(),
+            description: races
+                .iter()
+                .find(|(id, ..)| self.creation.race == Some(*id))
+                .map(|(.., d)| d.clone())
+                .unwrap_or_default(),
+        };
         values
+    }
+
+    /// 새 게임에서 고를 수 있는 진영 `(번호, 이름)` — 종족이 가리키는 진영들.
+    fn faction_choices(&self) -> Vec<(u32, String)> {
+        self.data.as_ref().map_or_else(Vec::new, |d| {
+            d.playable_factions()
+                .into_iter()
+                .map(|f| (f.0, d.faction_name(f)))
+                .collect()
+        })
+    }
+
+    /// 고른 진영에 설 수 있는 종족 `(번호, 이름, 설명)`. 진영을 고르지 않았으면 전부.
+    fn race_choices(&self) -> Vec<(u32, String, String)> {
+        let faction = self.creation.faction.map(nexus_sim::FactionId);
+        self.data.as_ref().map_or_else(Vec::new, |d| {
+            d.races()
+                .iter()
+                .filter(|r| r.allows(faction))
+                .map(|r| (r.id.0, r.name.clone(), r.description.clone()))
+                .collect()
+        })
+    }
+
+    /// 새 게임을 시작하기 전에 빈 고르기를 채운다 — 종족 고르기 화면을 거치지 않은 길(직업 고르기 바로)이어도
+    /// 종족이 있는 게임이면 첫 진영·그 진영의 첫 종족으로 시작한다.
+    fn settle_creation(&mut self) {
+        if self.creation.faction.is_none() {
+            self.creation.faction = self.faction_choices().first().map(|(id, _)| *id);
+        }
+        let races = self.race_choices();
+        if self
+            .creation
+            .race
+            .is_none_or(|r| !races.iter().any(|(id, ..)| *id == r))
+        {
+            self.creation.race = races.first().map(|(id, ..)| *id);
+        }
     }
 
     /// 캐릭터 만들기 창의 미리보기 — 남·동·북·서. 시트가 아직 올라가지 않았으면 문구만.
@@ -2770,7 +2992,7 @@ impl Editor {
         }
         play.build_raised_items(px, &mut self.commands);
         if let Some(sprites) = &self.sprites {
-            play.build_objects(alpha, px, sprites, &mut self.commands);
+            play.build_objects(alpha, px, sprites, &self.models, &mut self.commands);
         }
 
         self.commands
@@ -2780,7 +3002,13 @@ impl Editor {
             backdrop::fog(height_map, &self.camera, b, 0.0, &mut self.commands);
         }
         // 시트가 없으면(로드 실패) 기본 칸 높이 48px 를 기준으로 막대를 띄운다.
-        play.build_overlay(alpha, px, self.sprites.as_ref(), &mut self.commands);
+        play.build_overlay(
+            alpha,
+            px,
+            self.sprites.as_ref(),
+            &self.models,
+            &mut self.commands,
+        );
 
         // 화면(UI)은 맨 마지막 — 화면 좌표라 카메라를 따라가지 않는다 (P5).
         self.build_screen_commands(viewport);
@@ -3062,6 +3290,13 @@ impl Editor {
             Ok(s) => self.sprites = Some(s),
             Err(e) => warnings.push(format!("스프라이트 시트 로드 실패: {e}")),
         }
+        // 3D 모델 — 시점마다 시트 대신 쓰는 것. 실패한 모델의 액터는 시트로 그려진다.
+        let model_sources = self
+            .data
+            .as_ref()
+            .map(GameData::model_sources)
+            .unwrap_or_default();
+        self.models = ModelLibrary::load(renderer, &model_sources, &mut warnings);
         // 지형 그림(타일 아트·건물). 실패하면 그림 없이 돈다 — 규칙 색만 보인다.
         match Terrain::load(renderer) {
             Ok(t) => {
@@ -3285,6 +3520,7 @@ impl App for Editor {
             None => (None, None),
         };
         self.sync_npc_screen();
+        self.sync_craft_screen();
         self.run_open_hooks();
         // 뷰포트가 확정된 뒤여야 배율이 맞는다.
         if viewport.is_some() {

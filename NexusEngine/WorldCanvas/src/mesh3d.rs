@@ -12,7 +12,7 @@
 //! 색은 sRGB 16진수(`"#rrggbb"` / `"#rrggbbaa"`)이고 glTF 의 선형 값으로 바꿔 넣는다.
 
 use std::collections::{BTreeMap, HashMap};
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::path::{Path, PathBuf};
 
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
@@ -460,6 +460,9 @@ enum Shape {
         /// 단면 모양 (기본 Round · Diamond · Crescent · Ribbon).
         #[serde(default)]
         profile: SweepProfile,
+        /// 레이스·프릴 물결 진폭(0 없음)과 파동 횟수 — 경로를 따라 반지름이 물결친다.
+        #[serde(default)]
+        wave: Option<(f32, f32)>,
         #[serde(default = "yes")]
         cap: bool,
     },
@@ -497,6 +500,40 @@ enum Shape {
         #[serde(default)]
         segments: Option<u32>,
     },
+    /// 서브컬처 3D 애니 헤드 — 턱 끝에서 귀 아래(턱각)·뒤목으로 사선 상승하는 입체 하악선(Sloped Mandible),
+    /// 사각 쿼드 턱 끝(핀칭 없음), 3/4 볼곡선(볼살), 미세 눈두덩 함몰, 측면 코·입술·턱 E-라인을 직접 조각한다.
+    AnimeHead {
+        /// 가장 넓은 곳(관자놀이) 전체 폭.
+        width: f32,
+        /// 정수리 ~ 턱 끝 높이.
+        height: f32,
+        /// 앞뒤 전체 깊이.
+        depth: f32,
+        /// 0 통통한 치비/블루아카형 .. 0.5 표준 미소녀 .. 1 날렵한 샤프 V턱.
+        #[serde(default = "half")]
+        jaw: f32,
+        /// 턱 끝 앞뒤 깊이 (0 부드럽게 뒤로 빠짐 .. 1 또렷함).
+        #[serde(default = "half")]
+        chin: f32,
+        /// 3/4 시점 볼록한 볼곡선(볼살) 강도 (0..1).
+        #[serde(default = "half")]
+        cheek: f32,
+        /// 측면·3/4 오똑한 코·입술 실루엣 강도 (0..1).
+        #[serde(default = "half")]
+        nose: f32,
+        /// 눈두덩 미세 함몰 깊이 (0..1).
+        #[serde(default = "half")]
+        eye_depth: f32,
+        /// 귀 아래→턱 끝 하악선 경사 각도 (0 완만 .. 1 샤프).
+        #[serde(default = "half")]
+        jaw_angle: f32,
+        /// 가로 세그먼트 수 (기본 40).
+        #[serde(default)]
+        segments: Option<u32>,
+        /// 세로 링 수 (기본 28).
+        #[serde(default)]
+        rings: Option<u32>,
+    },
     /// 몸통 — 어깨·가슴·허리·엉덩이 폭과 가슴·엉덩이 볼륨으로 체형을 만든다 (단면 적층).
     /// 원점 = 가랑이 높이 가운데, 위로 `height` 에서 목 밑동. 폭은 전체 폭, 깊이는 가슴 높이 앞뒤 전체.
     Torso {
@@ -523,6 +560,31 @@ enum Shape {
         slope: f32,
         #[serde(default)]
         segments: Option<u32>,
+    },
+    /// 주름치마·페티코트·프릴·테일러드 자락 — 원점 = 밑단(y=0), 위로 `height` 에서 허리.
+    /// `pleats`·`pleat_depth`·`pleat_sharp` 으로 주름(0 물결 레이스 .. 1 나이프 플리츠)을 만들고,
+    /// `hem_profile` 로 방위각(°, 0=+Z 정면, +90=+X 좌, 180=-Z 뒤, 270=-X 우)별 밑단 높이 변화를 주어
+    /// 사선 치마·V자 블레이저 자락을 만든다. `thickness` > 0 이면 닫힌 입체(외곽선 지원).
+    Skirt {
+        height: f32,
+        waist: (f32, f32),
+        hem: (f32, f32),
+        #[serde(default)]
+        pleats: u32,
+        #[serde(default)]
+        pleat_depth: f32,
+        #[serde(default)]
+        pleat_sharp: f32,
+        #[serde(default)]
+        flare: f32,
+        #[serde(default)]
+        hem_profile: Vec<(f32, f32)>,
+        #[serde(default)]
+        thickness: f32,
+        #[serde(default)]
+        segments: Option<u32>,
+        #[serde(default)]
+        rings: Option<u32>,
     },
     /// 껍질 — 앞서 놓은 부품(`of`)의 표면을 법선 방향으로 `offset` 띄워 복제한다. 얼굴판·머리 덮개·옷.
     /// 이 부품의 at·rotate·scale 은 쓰지 않는다 (모델 좌표 그대로). 걸러내기는 삼각형 중심 기준.
@@ -920,6 +982,7 @@ fn shape_geo(shape: &Shape) -> Result<Geo> {
             twist,
             twists,
             profile,
+            wave,
             cap,
         } => {
             sweep(
@@ -932,6 +995,7 @@ fn shape_geo(shape: &Shape) -> Result<Geo> {
                 *twist,
                 twists,
                 *profile,
+                *wave,
                 (*cap, *cap),
             )?;
         }
@@ -959,6 +1023,34 @@ fn shape_geo(shape: &Shape) -> Result<Geo> {
         } => {
             let secs = head_sections(*width, *height, *depth, *jaw, *chin, *cheek, *back);
             loft(&mut g, &secs, segs(*segments, 40), 4)?;
+        }
+        Shape::AnimeHead {
+            width,
+            height,
+            depth,
+            jaw,
+            chin,
+            cheek,
+            nose,
+            eye_depth,
+            jaw_angle,
+            segments,
+            rings,
+        } => {
+            anime_head(
+                &mut g,
+                *width,
+                *height,
+                *depth,
+                *jaw,
+                *chin,
+                *cheek,
+                *nose,
+                *eye_depth,
+                *jaw_angle,
+                segs(*segments, 40),
+                rings.unwrap_or(28).clamp(12, 64),
+            );
         }
         Shape::Torso {
             height,
@@ -988,6 +1080,34 @@ fn shape_geo(shape: &Shape) -> Result<Geo> {
                 *slope,
             );
             loft(&mut g, &secs, segs(*segments, 32), 4)?;
+        }
+        Shape::Skirt {
+            height,
+            waist,
+            hem,
+            pleats,
+            pleat_depth,
+            pleat_sharp,
+            flare,
+            hem_profile,
+            thickness,
+            segments,
+            rings,
+        } => {
+            skirt(
+                &mut g,
+                *height,
+                *waist,
+                *hem,
+                *pleats,
+                *pleat_depth,
+                *pleat_sharp,
+                *flare,
+                hem_profile,
+                *thickness,
+                *segments,
+                *rings,
+            )?;
         }
         Shape::Shell { .. } => {
             return Err(Error::new("Shell 은 부품 배치 단계에서 만든다"));
@@ -1094,6 +1214,360 @@ fn loft(g: &mut Geo, sections: &[SectionSrc], s: u32, steps: u32) -> Result<()> 
         g.flat(&ring, None);
     }
     Ok(())
+}
+
+/// 방위각 `deg` (0..360) 에서 주기 선형 보간으로 밑단 높이 오프셋을 구한다.
+fn eval_hem_profile(profile: &[(f32, f32)], deg: f32) -> f32 {
+    if profile.is_empty() {
+        return 0.0;
+    }
+    if profile.len() == 1 {
+        return profile[0].1;
+    }
+    let mut pts: Vec<(f32, f32)> = profile
+        .iter()
+        .map(|&(a, y)| (a.rem_euclid(360.0), y))
+        .collect();
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let d = deg.rem_euclid(360.0);
+    for w in pts.windows(2) {
+        if d >= w[0].0 && d <= w[1].0 {
+            let span = (w[1].0 - w[0].0).max(1e-5);
+            let t = (d - w[0].0) / span;
+            return w[0].1 + (w[1].1 - w[0].1) * t;
+        }
+    }
+    // 마지막 점 → 첫 점 + 360 구간.
+    let (a0, y0) = pts[pts.len() - 1];
+    let (a1, y1) = (pts[0].0 + 360.0, pts[0].1);
+    let dd = if d < pts[0].0 { d + 360.0 } else { d };
+    let span = (a1 - a0).max(1e-5);
+    let t = ((dd - a0) / span).clamp(0.0, 1.0);
+    y0 + (y1 - y0) * t
+}
+
+/// 주름치마·페티코트·테일러드 자락 메쉬 생성기.
+/// 원점 = 밑단(y=0), 위로 `height` 에서 허리. UV: u=방위각(0=+Z→+X→-Z→-X), v=0(허리)..1(밑단).
+#[allow(clippy::too_many_arguments)]
+fn skirt(
+    g: &mut Geo,
+    height: f32,
+    waist: (f32, f32),
+    hem: (f32, f32),
+    pleats: u32,
+    pleat_depth: f32,
+    pleat_sharp: f32,
+    flare: f32,
+    hem_profile: &[(f32, f32)],
+    thickness: f32,
+    segments: Option<u32>,
+    rings: Option<u32>,
+) -> Result<()> {
+    if height <= 1e-4 {
+        return Err(Error::new("Skirt height 는 0 보다 커야 함"));
+    }
+    let default_segs = if pleats > 0 {
+        (pleats * 6).clamp(48, 240)
+    } else {
+        48
+    };
+    let s = segments.unwrap_or(default_segs).clamp(12, 256);
+    let r_count = rings.unwrap_or(10).clamp(2, 48);
+    let sharp = pleat_sharp.clamp(0.0, 1.0);
+    let flare_exp = (1.0 - flare.clamp(-0.6, 0.7)).max(0.25);
+
+    let eval_pt = |ri: u32, k: u32, inset: f32| -> Vec3 {
+        let t = ri as f32 / r_count as f32; // 0 = 밑단, 1 = 허리
+        let a = TAU * k as f32 / s as f32;
+        let (sa, ca) = a.sin_cos();
+        let s_t = 1.0 - t;
+        let blend = s_t.powf(flare_exp);
+        let mut rx = waist.0 + (hem.0 - waist.0) * blend;
+        let mut rz = waist.1 + (hem.1 - waist.1) * blend;
+        if pleats > 0 && pleat_depth.abs() > 1e-6 {
+            let phase = a * pleats as f32;
+            let w_sin = phase.sin();
+            let f = (phase / TAU).rem_euclid(1.0);
+            let w_knife = if f < 0.72 {
+                -1.0 + 2.0 * (f / 0.72)
+            } else {
+                1.0 - 2.0 * ((f - 0.72) / 0.28)
+            };
+            let w = w_sin * (1.0 - sharp) + w_knife * sharp;
+            let env = s_t.powf(0.82);
+            let dr = pleat_depth * w * env;
+            rx = (rx + dr).max(0.004);
+            rz = (rz + dr).max(0.004);
+        }
+        rx = (rx - inset).max(0.002);
+        rz = (rz - inset).max(0.002);
+        let dy_hem = eval_hem_profile(hem_profile, a.to_degrees());
+        let y = dy_hem * (1.0 - t) + height * t;
+        Vec3::new(rx * sa, y, rz * ca)
+    };
+
+    let row = s + 1;
+    let build_wall = |g: &mut Geo, inset: f32, flip: bool| -> Vec<Vec3> {
+        let base = g.v.len() as u32;
+        let mut pos = Vec::with_capacity(((r_count + 1) * row) as usize);
+        for ri in 0..=r_count {
+            let t = ri as f32 / r_count as f32;
+            for k in 0..=s {
+                let p = eval_pt(ri, k, inset);
+                pos.push(p);
+                g.push(p, Vec3::Y, Vec2::new(k as f32 / s as f32, 1.0 - t));
+            }
+        }
+        let mut idx = Vec::with_capacity((r_count * s * 6) as usize);
+        for ri in 0..r_count {
+            for k in 0..s {
+                let a = ri * row + k;
+                let b = a + row;
+                if flip {
+                    idx.extend([a, b + 1, a + 1, a, b, b + 1]);
+                } else {
+                    idx.extend([a, a + 1, b + 1, a, b + 1, b]);
+                }
+            }
+        }
+        let normals = welded_normals(&pos, &idx, false);
+        for (k, n) in normals.into_iter().enumerate() {
+            g.v[base as usize + k].normal = n;
+        }
+        g.i.extend(idx.into_iter().map(|i| i + base));
+        pos
+    };
+
+    let outer = build_wall(g, 0.0, false);
+    if thickness > 1e-5 {
+        let inner = build_wall(g, thickness, true);
+        // 밑단(ri=0)과 허리(ri=r_count) 테두리 닫기.
+        let mut bridge = |ri: u32, flip: bool| {
+            let off = (ri * row) as usize;
+            let v_uv = 1.0 - ri as f32 / r_count as f32;
+            for k in 0..s as usize {
+                let o0 = outer[off + k];
+                let o1 = outer[off + k + 1];
+                let i1 = inner[off + k + 1];
+                let i0 = inner[off + k];
+                let quad = if flip {
+                    [o0, i0, i1, o1]
+                } else {
+                    [o0, o1, i1, i0]
+                };
+                let n = (quad[1] - quad[0])
+                    .cross(quad[2] - quad[0])
+                    .normalize_or(Vec3::Y);
+                let b = g.v.len() as u32;
+                let u0 = k as f32 / s as f32;
+                let u1 = (k + 1) as f32 / s as f32;
+                let uvs = if flip {
+                    [
+                        Vec2::new(u0, v_uv),
+                        Vec2::new(u0, v_uv),
+                        Vec2::new(u1, v_uv),
+                        Vec2::new(u1, v_uv),
+                    ]
+                } else {
+                    [
+                        Vec2::new(u0, v_uv),
+                        Vec2::new(u1, v_uv),
+                        Vec2::new(u1, v_uv),
+                        Vec2::new(u0, v_uv),
+                    ]
+                };
+                for (p, uv) in quad.into_iter().zip(uvs) {
+                    g.push(p, n, uv);
+                }
+                g.i.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+            }
+        };
+        bridge(0, true);
+        bridge(r_count, false);
+    }
+    Ok(())
+}
+
+/// 서브컬처 3D 애니 헤드 메쉬 생성기.
+/// 수평 단면 `Loft` 와 달리 하악선(턱 끝 → 턱각 → 귀 아래 → 뒤목)이 3D 공간에서 사선으로 자연스럽게 올라가며,
+/// 턱 끝은 사각 쿼드로 닫고 바닥 극점을 목 안쪽으로 숨겨 턱 핀칭·오리부리 왜곡을 원천 제거한다.
+#[allow(clippy::too_many_arguments)]
+fn anime_head(
+    g: &mut Geo,
+    width: f32,
+    height: f32,
+    depth: f32,
+    jaw: f32,
+    chin: f32,
+    cheek: f32,
+    nose: f32,
+    eye_depth: f32,
+    jaw_angle: f32,
+    s: u32,
+    rings: u32,
+) {
+    let (w, h, d) = (width * 0.5, height * 0.5, depth * 0.5);
+    let jaw = jaw.clamp(0.0, 1.0);
+    let chin = chin.clamp(0.0, 1.0);
+    let cheek = cheek.clamp(0.0, 1.0);
+    let nose = nose.clamp(0.0, 1.0);
+    let eye_depth = eye_depth.clamp(0.0, 1.0);
+    let jaw_angle = jaw_angle.clamp(0.0, 1.0);
+
+    // 목 소켓(바닥 극점) 위치 — 턱 끝보다 살짝만 위(완만한 8~11° 턱밑선)에 두어
+    // 측면에서 턱 끝이 뾰족한 부리처럼 꺾이지 않고 매끄럽고 귀여운 애니 턱선으로 이어진다.
+    let neck_pole = Vec3::new(0.0, -(0.90 - 0.06 * jaw_angle) * h, -0.06 * d);
+    let base = g.v.len() as u32;
+    let mut pos = Vec::with_capacity(((rings + 1) * (s + 1)) as usize);
+
+    // 턱선 림(u = RIM) 위의 한 점 계산 (방위각 a).
+    let rim_pt = |sa: f32, ca: f32| -> Vec3 {
+        // 앞 턱(ca=1) → 턱각(ca≈0.05)까지는 완만하게, 귀 뒤(ca<0)부터 후두골로 자연스럽게 상승!
+        let front_f = ((ca + 0.25) / 1.25).clamp(0.0, 1.0);
+        let y_back = -(0.56 - 0.08 * jaw_angle) * h;
+        let y_rim = y_back + (-h - y_back) * front_f.powf(1.05);
+        // 정면 윤곽: 볼에서 턱 끝으로 부드럽게 모이는 자연스러운 V곡선
+        let rx_scale = 0.80 - (0.14 + 0.14 * jaw) * front_f.powf(1.25);
+        let x = sa * rx_scale * w;
+        // 측면 턱 끝은 코·입술보다 자연스럽게 뒤로(0.56~0.66 d) 배치해 부리 없이 부드러운 애니 측면 윤곽 형성!
+        let z_front = (0.56 + 0.09 * chin) * d;
+        let z_back = 0.62 * d;
+        let z = if ca >= 0.0 {
+            ca * z_front
+        } else {
+            ca * z_back
+        };
+        Vec3::new(x, y_rim, z)
+    };
+
+    // 얼굴 하반부(턱~눈썹)에 수직 링의 58%를 집중 배치하고, 정면 중심선(a=0)에 방위각 밀도를 1.5배 집중해
+    // 측면·3/4 시점에서 코끝·콧대·인중·윗입술·아랫입술의 섬세한 애니 E-라인이 뭉개지지 않고 선명하게 살아난다!
+    const RIM: f32 = 0.14;
+    const EQ: f32 = 0.72; // 눈·관자놀이 적도선
+    for ri in 0..=rings {
+        let u = ri as f32 / rings as f32;
+        for j in 0..=s {
+            let t_az = j as f32 / s as f32;
+            let raw_a = TAU * t_az;
+            let a = raw_a - 0.34 * raw_a.sin();
+            let (sa, ca) = a.sin_cos();
+            let mut p = if u < RIM {
+                // 턱밑면: 목 소켓 극점(u=0) → 턱선 림(u=RIM) — 턱 끝에서 수평 접선으로 부드럽게 회전
+                let su = u / RIM;
+                let rp = rim_pt(sa, ca);
+                let ease_xz = su.powf(0.72);
+                let ease_y = (su * FRAC_PI_2).sin();
+                Vec3::new(
+                    neck_pole.x + (rp.x - neck_pole.x) * ease_xz,
+                    neck_pole.y + (rp.y - neck_pole.y) * ease_y,
+                    neck_pole.z + (rp.z - neck_pole.z) * ease_xz,
+                )
+            } else if u <= EQ {
+                // 얼굴 하반부: 턱선 림(u=RIM) → 눈/관자놀이 적도(u=EQ)
+                let vf = (EQ - u) / (EQ - RIM); // 0 적도 .. 1 턱선 림
+                let rp = rim_pt(sa, ca);
+                let eq_x = sa * w;
+                let eq_z = if ca >= 0.0 {
+                    ca * 0.82 * d
+                } else {
+                    ca * 1.08 * d
+                } - 0.03 * d;
+                // 적도에서 볼·입까지는 볼륨을 유지하다가 턱 끝으로 부드럽게 뒤로 감기는 애니 측면 곡선
+                let blend_x = vf.powf(1.50);
+                let blend_y = vf.powf(0.90);
+                let blend_z = vf.powf(1.75);
+                let mut x = eq_x + (rp.x - eq_x) * blend_x;
+                let y = rp.y * blend_y;
+                let mut z = eq_z + (rp.z - eq_z) * blend_z;
+
+                // 3/4 시점 볼록한 볼살(Cheek Bulge / Puchi — 옆으로 통통하되 측면 코 실루엣을 가리지 않게 Z 절제)
+                let yn = y / h;
+                if ca > 0.25 {
+                    let cb = (-((sa.abs() - 0.54) / 0.28).powi(2)
+                        - ((yn + 0.48) / 0.21).powi(2))
+                    .exp()
+                        * ((ca - 0.25) / 0.75).clamp(0.0, 1.0);
+                    x += sa.signum() * cb * cheek * 0.048 * w;
+                    z += cb * cheek * 0.024 * d;
+                }
+                // 눈두덩 완만한 함몰 (측면에서 이마→눈→코끝 곡선이 뚜렷이 읽히도록!)
+                if ca > 0.50 {
+                    let es = (-((sa.abs() - 0.34) / 0.22).powi(2)
+                        - ((yn + 0.30) / 0.14).powi(2))
+                    .exp()
+                        * ((ca - 0.50) / 0.50).clamp(0.0, 1.0);
+                    z -= es * eye_depth * 0.032 * d;
+                }
+                // 측면·3/4 시그니처 애니 코(비대칭 오똑한 코끝 yn=-0.49) + 오목한 콧대(-0.33) + 인중(-0.62) + 윗/아랫입술 E-라인!
+                if ca > 0.72 && sa.abs() < 0.34 {
+                    let nx_sharp = (-((sa / 0.110).powi(2))).exp();
+                    let nx_soft = (-((sa / 0.200).powi(2))).exp();
+                    let nx_lip = (-((sa / 0.165).powi(2))).exp();
+                    // 콧대(눈높이)는 살짝 오목하게 들어가 코끝과의 대비를 선명하게
+                    let bridge = (-((yn + 0.32) / 0.105).powi(2)).exp();
+                    // 비대칭 애니 코끝: 위쪽(콧등)은 매끈하게 올라오고 아래쪽(코밑)은 깔끔하게 꺾임!
+                    let dy_nose = yn + 0.49;
+                    let sig_nose = if dy_nose >= 0.0 { 0.095 } else { 0.046 };
+                    let tip = (-((dy_nose / sig_nose).powi(2))).exp();
+                    // 코밑 인중 오목 + 귀여운 윗입술·입틈·아랫입술 곡선
+                    let philtrum = (-((yn + 0.62) / 0.052).powi(2)).exp();
+                    let upper_lip = (-((yn + 0.705) / 0.046).powi(2)).exp();
+                    let mouth_seam = (-((yn + 0.755) / 0.030).powi(2)).exp();
+                    let lower_lip = (-((yn + 0.815) / 0.052).powi(2)).exp();
+                    let chin_dip = (-((yn + 0.885) / 0.055).powi(2)).exp();
+                    z += nose
+                        * (nx_soft * (-0.044 * bridge)
+                            + (0.78 * nx_sharp + 0.22 * nx_soft) * (0.148 * tip)
+                            + nx_lip
+                                * (-0.024 * philtrum
+                                    + 0.038 * upper_lip
+                                    - 0.014 * mouth_seam
+                                    + 0.026 * lower_lip
+                                    - 0.016 * chin_dip))
+                        * d;
+                }
+                Vec3::new(x, y, z)
+            } else {
+                // 두개골 상반부: 적도(u=EQ) → 정수리 극점(u=1)
+                let vc = (u - EQ) / (1.0 - EQ);
+                let ang = vc * FRAC_PI_2;
+                let c = ang.cos();
+                let x = sa * c * w;
+                let y = ang.sin() * h;
+                let z = (if ca >= 0.0 {
+                    ca * 0.83 * d
+                } else {
+                    ca * 1.08 * d
+                } - 0.03 * d)
+                    * c;
+                Vec3::new(x, y, z)
+            };
+            // 정수리 극점 미세 정합
+            if ri == rings {
+                p = Vec3::new(0.0, h, -0.02 * d);
+            }
+            pos.push(p);
+            g.push(
+                p,
+                Vec3::Y,
+                Vec2::new(j as f32 / s as f32, (h - p.y) / (2.0 * h).max(1e-5)),
+            );
+        }
+    }
+    let row = s + 1;
+    let mut idx = Vec::new();
+    for ri in 0..rings {
+        for j in 0..s {
+            let a = ri * row + j;
+            let b = a + row;
+            idx.extend([a, a + 1, b + 1, a, b + 1, b]);
+        }
+    }
+    let normals = welded_normals(&pos, &idx, false);
+    for (k, n) in normals.into_iter().enumerate() {
+        g.v[base as usize + k].normal = n;
+    }
+    g.i.extend(idx.into_iter().map(|i| i + base));
 }
 
 /// 애니풍 머리 단면 — 부드러운 볼·턱선과 자연스러운 옆 실루엣.
@@ -1489,6 +1963,7 @@ fn sweep(
     twist: f32,
     twists: &[f32],
     profile: SweepProfile,
+    wave: Option<(f32, f32)>,
     caps: (bool, bool),
 ) -> Result<()> {
     if path.len() < 2 {
@@ -1571,16 +2046,18 @@ fn sweep(
         prev_t = t;
         let nrm = (Quat::from_axis_angle(t, tws[k].to_radians()) * base_nrm).normalize_or(base_nrm);
         let bin = t.cross(nrm).normalize_or(Vec3::Z);
+        let v_frac = len[k] / total;
+        let rk = if let Some((amp, freq)) = wave {
+            rads[k] * (1.0 + amp * (v_frac * TAU * freq).sin().abs())
+        } else {
+            rads[k]
+        };
         for j in 0..=s {
             let a = TAU * j as f32 / s as f32;
             let (px, py, nx, ny) = sweep_section(profile, a, flat);
-            let off = nrm * (px * rads[k]) + bin * (py * rads[k]);
+            let off = nrm * (px * rk) + bin * (py * rk);
             let normal = (nrm * nx + bin * ny).normalize_or(nrm);
-            g.push(
-                pts[k] + off,
-                normal,
-                Vec2::new(j as f32 / s as f32, len[k] / total),
-            );
+            g.push(pts[k] + off, normal, Vec2::new(j as f32 / s as f32, v_frac));
         }
     }
     let row = s + 1;
@@ -2092,6 +2569,7 @@ impl Builder {
                     twist,
                     twists,
                     profile,
+                    wave,
                     cap,
                 } if part.attach.is_some() => {
                     let at = part
@@ -2155,6 +2633,7 @@ impl Builder {
                         *twist,
                         &full_twists,
                         *profile,
+                        *wave,
                         (*cap && socket == Socket::Shoulder, *cap),
                     )
                     .map_err(|e| Error::new(format!("{label}: {e}")))?;
@@ -3425,6 +3904,7 @@ Model(
                 twist: 30.0,
                 twists: Vec::new(),
                 profile: SweepProfile::Round,
+                wave: None,
                 cap: true,
             },
             Shape::Loft {
@@ -3933,7 +4413,7 @@ Model(
                 (name: "b2", shape: Sweep(path: [(0.03, 0.12, 0.08), (0.03, 0.0, 0.12)],
                  radius: [0.02, 0.002], flat: 0.25, profile: Crescent), material: "bang"),
                 (name: "b3", shape: Sweep(path: [(-0.03, 0.12, 0.08), (-0.03, 0.0, 0.12)],
-                 radius: [0.02, 0.002], flat: 0.25, profile: Ribbon), material: "bang"),
+                 radius: [0.02, 0.002], flat: 0.25, profile: Ribbon, wave: (0.4, 8.0)), material: "bang"),
             ],
         )"##;
         let j = json_of(&build(text).unwrap().glb);
@@ -3947,5 +4427,102 @@ Model(
         assert_eq!(bang["extras"]["worldcanvas"]["castHairShadow"], true);
         // twists 길이 불일치는 오류.
         assert!(build(r##"Model(materials: {"a": (color: "#ffffff")}, parts: [(shape: Sweep(path: [(0,0,0), (0,1,0)], radius: [0.1], twists: [0, 10, 20]), material: "a")])"##).is_err());
+    }
+
+    #[test]
+    fn anime_head_has_sloped_mandible_and_outward_winding() {
+        let g = shape_geo(&Shape::AnimeHead {
+            width: 0.22,
+            height: 0.27,
+            depth: 0.21,
+            jaw: 0.5,
+            chin: 0.5,
+            cheek: 0.5,
+            nose: 0.5,
+            eye_depth: 0.5,
+            jaw_angle: 0.5,
+            segments: Some(32),
+            rings: Some(24),
+        })
+        .unwrap();
+        assert!(!g.i.is_empty());
+        // 부피가 양수(바깥 감기).
+        let vol: f32 = g
+            .i
+            .chunks_exact(3)
+            .map(|t| {
+                let (a, b, c) = (
+                    g.v[t[0] as usize].pos,
+                    g.v[t[1] as usize].pos,
+                    g.v[t[2] as usize].pos,
+                );
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum();
+        assert!(vol > 0.002, "volume={vol}");
+        // 앞 턱 끝(z > 0.04)의 최저점이 뒤통수(z < -0.03)의 최저점보다 확연히 낮아야 사선 하악선이다.
+        let min_front = g
+            .v
+            .iter()
+            .filter(|v| v.pos.z > 0.04)
+            .map(|v| v.pos.y)
+            .fold(f32::MAX, f32::min);
+        let min_back = g
+            .v
+            .iter()
+            .filter(|v| v.pos.z < -0.03)
+            .map(|v| v.pos.y)
+            .fold(f32::MAX, f32::min);
+        assert!(
+            min_front < min_back - 0.025,
+            "front={min_front} back={min_back}"
+        );
+    }
+
+    #[test]
+    fn skirt_has_pleats_hem_profile_and_outward_winding() {
+        let g = shape_geo(&Shape::Skirt {
+            height: 0.24,
+            waist: (0.08, 0.06),
+            hem: (0.18, 0.16),
+            pleats: 16,
+            pleat_depth: 0.014,
+            pleat_sharp: 0.65,
+            flare: 0.15,
+            hem_profile: vec![(0.0, 0.0), (45.0, 0.06), (90.0, 0.0), (270.0, 0.0)],
+            thickness: 0.004,
+            segments: None,
+            rings: Some(8),
+        })
+        .unwrap();
+        assert!(!g.i.is_empty());
+        // 닫힌 입체 부피가 양수(바깥 감기).
+        let vol: f32 = g
+            .i
+            .chunks_exact(3)
+            .map(|t| {
+                let (a, b, c) = (
+                    g.v[t[0] as usize].pos,
+                    g.v[t[1] as usize].pos,
+                    g.v[t[2] as usize].pos,
+                );
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum();
+        assert!(vol > 1e-4, "skirt volume={vol}");
+        // 45°(+X,+Z) 방향 밑단이 270°(-X) 방향 밑단보다 높아야 함.
+        let min_pos_xz = g
+            .v
+            .iter()
+            .filter(|v| v.pos.x > 0.06 && v.pos.z > 0.06)
+            .map(|v| v.pos.y)
+            .fold(f32::MAX, f32::min);
+        let min_neg_x = g
+            .v
+            .iter()
+            .filter(|v| v.pos.x < -0.10)
+            .map(|v| v.pos.y)
+            .fold(f32::MAX, f32::min);
+        assert!(min_pos_xz > min_neg_x + 0.02, "pos={min_pos_xz} neg={min_neg_x}");
     }
 }

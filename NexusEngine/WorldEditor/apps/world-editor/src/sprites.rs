@@ -643,6 +643,8 @@ pub(crate) struct PartRef {
     pub(crate) tint: [f32; 4],
     /// 템플릿 파츠만 — 이 자리에 **외형이 있는** 장비를 입으면 빠진다. 장비 파츠는 `None`.
     pub(crate) slot: Option<EquipSlot>,
+    /// 장비 파츠만 — 이 종족의 외형에만 그린다. `None` 이면 어느 종족에게나.
+    pub(crate) race: Option<u32>,
 }
 
 /// [`SpriteLibrary::load`] 가 읽을 것 — `GameData::sprite_sources` 가 만든다.
@@ -743,7 +745,7 @@ pub(crate) struct SpriteLibrary {
     /// 액터 타입(템플릿)별 기본 파츠 — 몸 시트와 격자가 맞는 것만 남는다.
     parts_by_actor: BTreeMap<ActorId, Vec<(LoadedPart, Option<EquipSlot>)>>,
     /// 외형을 바꾸는 장비의 파츠. 입은 유닛의 몸과 맞는지는 그릴 때 본다([`Sheet::fits`]).
-    parts_by_item: BTreeMap<ItemId, Vec<LoadedPart>>,
+    parts_by_item: BTreeMap<ItemId, Vec<(LoadedPart, Option<u32>)>>,
     /// 캐릭터 외형(C3)이 쓰는 시트 — 경로별, 필요해질 때 올린다. 실패한 경로는 다시 시도하지 않는다.
     by_path: BTreeMap<String, Sheet>,
     failed_paths: std::collections::BTreeSet<String>,
@@ -766,7 +768,7 @@ impl SpriteLibrary {
             .chain(self.by_actor.values())
             .chain(self.by_actor_view.values())
             .chain(self.parts_by_actor.values().flatten().map(|((s, _), _)| s))
-            .chain(self.parts_by_item.values().flatten().map(|(s, _)| s))
+            .chain(self.parts_by_item.values().flatten().map(|((s, _), _)| s))
             .chain(self.by_path.values())
             .chain(self.ramped.values())
             .map(|s| s.texture)
@@ -857,7 +859,7 @@ impl SpriteLibrary {
                                 item.0, part.sheet
                             ));
                         }
-                        kept.push((sheet, part.tint));
+                        kept.push(((sheet, part.tint), part.race));
                     }
                     Err(e) => warnings.push(format!("아이템 {} 파츠를 쓸 수 없음 — {e}", item.0)),
                 }
@@ -998,14 +1000,7 @@ impl SpriteLibrary {
             .collect();
         let worn: Vec<(EquipSlot, Vec<TintedRef<'_>>)> = worn
             .iter()
-            .map(|(slot, item)| {
-                let parts = self
-                    .parts_by_item
-                    .get(item)
-                    .map(|v| v.iter().map(|(s, c)| (s, *c)).collect())
-                    .unwrap_or_default();
-                (*slot, parts)
-            })
+            .map(|(slot, item)| (*slot, self.worn_parts(*item, look.race)))
             .collect();
         let worn_refs: Vec<(EquipSlot, &[TintedRef<'_>])> =
             worn.iter().map(|(s, v)| (*s, v.as_slice())).collect();
@@ -1027,24 +1022,41 @@ impl SpriteLibrary {
         worn: &[(EquipSlot, ItemId)],
         tint: Option<[f32; 4]>,
     ) -> Vec<Part<'_>> {
-        let template = self
+        // 액터 타입 그림(NPC·외형이 없는 플레이어)에는 종족이 없다 — 종족을 가리지 않는 장비 파츠만.
+        let template: Vec<(TintedRef<'_>, Option<EquipSlot>)> = self
             .parts_by_actor
             .get(&actor)
-            .map_or(&[][..], Vec::as_slice);
-        let worn: Vec<(EquipSlot, &[LoadedPart])> = worn
+            .map_or(&[][..], Vec::as_slice)
             .iter()
-            .map(|(slot, item)| {
-                let parts = self.parts_by_item.get(item).map_or(&[][..], Vec::as_slice);
-                (*slot, parts)
-            })
+            .map(|((s, c), slot)| ((s, *c), *slot))
             .collect();
-        compose(template, &worn)
+        let worn: Vec<(EquipSlot, Vec<TintedRef<'_>>)> = worn
+            .iter()
+            .map(|(slot, item)| (*slot, self.worn_parts(*item, None)))
+            .collect();
+        let worn: Vec<(EquipSlot, &[TintedRef<'_>])> =
+            worn.iter().map(|(s, v)| (*s, v.as_slice())).collect();
+        compose(&template, &worn)
             .into_iter()
             .map(|(sheet, own)| Part {
                 sheet,
                 tint: tint.unwrap_or(*own),
             })
             .collect()
+    }
+
+    /// 입은 장비 한 개가 겹칠 파츠 — 종족을 가리지 않는 것과 `race` 전용인 것.
+    /// 투구·갑옷·무기처럼 종족마다 체형이 다른 그림은 `display.ron` 파츠의 `race` 로 나눠 적는다.
+    fn worn_parts(&self, item: ItemId, race: Option<u32>) -> Vec<TintedRef<'_>> {
+        self.parts_by_item
+            .get(&item)
+            .map(|v| {
+                v.iter()
+                    .filter(|(_, only)| only.is_none_or(|r| Some(r) == race))
+                    .map(|((s, c), _)| (s, *c))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// 이 액터 타입이 쓸 시트. 없으면 내장 플레이스홀더.

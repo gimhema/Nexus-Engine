@@ -966,6 +966,7 @@ fn item_form(
                         f.parts.push(PartForm {
                             sheet: String::new(),
                             tint: (1.0, 1.0, 1.0),
+                            race: None,
                         });
                     }
                     ui.weak("비우면 외형에 영향이 없다. 몸 시트와 칸 배치가 같은 시트만 겹쳐진다");

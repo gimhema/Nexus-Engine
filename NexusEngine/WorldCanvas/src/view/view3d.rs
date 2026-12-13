@@ -9,6 +9,7 @@
 //! `WORLDCANVAS_CLIP=walk` · `WORLDCANVAS_BONES=0` — 처음 클립, 뼈대 끄기.
 //! `WORLDCANVAS_FOCUS=head` — 얼굴 확대로 시작.
 //! `WORLDCANVAS_ORTHO=1` · `WORLDCANVAS_CREASE=0` — 정사영 아이소메트릭, 내부 선화 끄기.
+//! `WORLDCANVAS_GRID=0` — 바닥 격자 숨기기.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -136,6 +137,7 @@ pub struct View3d {
     outline: bool,
     crease: bool,
     ortho: bool,
+    cam_light: bool,
     /// 스프링 본 물리.
     physics: bool,
     spring: crate::model3d::SpringState,
@@ -165,7 +167,7 @@ impl View3d {
             selected: None,
             camera: None,
             camera_for: None,
-            grid: true,
+            grid: !std::env::var("WORLDCANVAS_GRID").is_ok_and(|v| v == "0"),
             clip: None,
             playing: true,
             time: 0.0,
@@ -175,6 +177,7 @@ impl View3d {
             outline: true,
             crease: !std::env::var("WORLDCANVAS_CREASE").is_ok_and(|v| v == "0"),
             ortho: std::env::var("WORLDCANVAS_ORTHO").is_ok_and(|v| v == "1"),
+            cam_light: !std::env::var("WORLDCANVAS_CAM_LIGHT").is_ok_and(|v| v == "0"),
             physics: true,
             spring: crate::model3d::SpringState::default(),
             spring_clock: None,
@@ -194,6 +197,41 @@ impl View3d {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// 모델이 로드되어 준비되었는지 여부.
+    pub fn has_model(&self) -> bool {
+        self.selected
+            .and_then(|i| self.files.get(i))
+            .is_some_and(|f| f.model.is_some())
+            && self.camera.is_some()
+    }
+
+    /// 전신 피팅 카메라로 맞춘 뒤 지정한 각도(yaw°, pitch°)로 전환한다.
+    pub fn set_view_angle(&mut self, yaw_deg: f32, pitch_deg: f32) {
+        if let Some(model) = self
+            .selected
+            .and_then(|i| self.files.get(i))
+            .and_then(|f| f.model.as_ref())
+        {
+            let mut cam = Camera::fit(model);
+            cam.set_angle(yaw_deg, pitch_deg);
+            self.camera = Some(cam);
+        }
+    }
+
+    /// 얼굴 확대 초점으로 맞춘 뒤 지정한 각도(yaw°, pitch°)로 전환한다.
+    pub fn focus_head_angle(&mut self, yaw_deg: f32, pitch_deg: f32) {
+        if let Some(model) = self
+            .selected
+            .and_then(|i| self.files.get(i))
+            .and_then(|f| f.model.as_ref())
+        {
+            let mut cam = Camera::fit(model);
+            cam.focus_head(model);
+            cam.set_angle(yaw_deg, pitch_deg);
+            self.camera = Some(cam);
+        }
     }
 
     pub fn rescan(&mut self) {
@@ -302,15 +340,17 @@ impl View3d {
         false
     }
 
-    pub fn content(&mut self, ui: &mut egui::Ui, background: [f32; 4]) {
+    pub fn content(&mut self, ui: &mut egui::Ui, background: [f32; 4], clean: bool) {
         let Some(f) = self.selected.and_then(|i| self.files.get(i)) else {
             ui.label("왼쪽 3D 모델 목록에서 고른다");
             return;
         };
-        ui.horizontal(|ui| {
-            ui.heading(f.name());
-            ui.label(RichText::new(f.path.display().to_string()).small().weak());
-        });
+        if !clean {
+            ui.horizontal(|ui| {
+                ui.heading(f.name());
+                ui.label(RichText::new(f.path.display().to_string()).small().weak());
+            });
+        }
         if let Some(err) = &f.error {
             ui.colored_label(Color32::from_rgb(0xe0, 0x60, 0x50), format!("오류: {err}"));
         }
@@ -319,74 +359,78 @@ impl View3d {
         };
         let generation = f.generation;
         let path = f.path.clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!(
-                "{}메시 {} · 정점 {} · 삼각형 {} · 재질 {} · 스킨 {} · 클립 {} · 모프 {}",
-                if model.format.is_empty() {
-                    String::new()
-                } else {
-                    format!("{} · ", model.format)
-                },
-                model.meshes.len(),
-                model.vertex_count(),
-                model.triangle_count(),
-                model.materials.len().saturating_sub(1),
-                model.skins.len(),
-                model.clips.len(),
-                model
-                    .morph_groups
-                    .iter()
-                    .map(|g| g.target_names.len())
-                    .sum::<usize>()
-            ));
-            ui.separator();
-            ui.toggle_value(&mut self.grid, "격자");
-            ui.toggle_value(&mut self.ortho, "정사영")
-                .on_hover_text("원근 왜곡 없는 아이소메트릭 정사영 카메라");
-            ui.separator();
-            ui.selectable_value(&mut self.shading, Shading::Lit, "조명")
-                .on_hover_text("기본 조명 (램버트)");
-            ui.selectable_value(&mut self.shading, Shading::Toon, "툰")
-                .on_hover_text("애니풍 — 명암 경계·그늘색·림. VRM MToon 재질은 그 설정을 쓴다");
-            ui.selectable_value(&mut self.shading, Shading::Unlit, "색만")
-                .on_hover_text("조명 없이 기본색·텍스처 그대로");
-            if !model.springs.is_empty() {
-                ui.toggle_value(&mut self.physics, format!("물리 ({})", model.springs.len()))
-                    .on_hover_text("스프링 본 — 머리카락·꼬리가 관성·중력으로 흔들린다");
-            }
-            ui.toggle_value(&mut self.outline, "외곽선")
-                .on_hover_text("툰 재질은 자기 외곽선 설정, 나머지는 모델 크기에 맞춘 기본 두께");
-            ui.toggle_value(&mut self.crease, "선화")
-                .on_hover_text("깊이·법선 경계 기반 내부 색선 (머리카락 가닥·턱선·주름)");
-            ui.separator();
-            if !model.skins.is_empty() {
-                ui.toggle_value(&mut self.bones, "뼈대");
-            }
-            if ui.button("시점 초기화").clicked() {
-                self.camera = None;
-            }
-            ui.separator();
-            if let Some(cam) = &mut self.camera {
-                for (label, yaw, pitch) in [
-                    ("정면", 0.0, 0.0),
-                    ("측면", 90.0, 0.0),
-                    ("3/4", 35.0, 10.0),
-                    ("뒤", 180.0, 0.0),
-                    ("위", 0.0, 80.0),
-                ] {
-                    if ui.small_button(label).clicked() {
-                        cam.set_angle(yaw, pitch);
+        if !clean {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "{}메시 {} · 정점 {} · 삼각형 {} · 재질 {} · 스킨 {} · 클립 {} · 모프 {}",
+                    if model.format.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} · ", model.format)
+                    },
+                    model.meshes.len(),
+                    model.vertex_count(),
+                    model.triangle_count(),
+                    model.materials.len().saturating_sub(1),
+                    model.skins.len(),
+                    model.clips.len(),
+                    model
+                        .morph_groups
+                        .iter()
+                        .map(|g| g.target_names.len())
+                        .sum::<usize>()
+                ));
+                ui.separator();
+                ui.toggle_value(&mut self.grid, "격자");
+                ui.toggle_value(&mut self.ortho, "정사영")
+                    .on_hover_text("원근 왜곡 없는 아이소메트릭 정사영 카메라");
+                ui.toggle_value(&mut self.cam_light, "카메라광")
+                    .on_hover_text("카메라 시점에 맞춰 상단 전면 광원을 유지해 8방향·뒷모습도 밝고 균일하게 표시");
+                ui.separator();
+                ui.selectable_value(&mut self.shading, Shading::Lit, "조명")
+                    .on_hover_text("기본 조명 (램버트)");
+                ui.selectable_value(&mut self.shading, Shading::Toon, "툰")
+                    .on_hover_text("애니풍 — 명암 경계·그늘색·림. VRM MToon 재질은 그 설정을 쓴다");
+                ui.selectable_value(&mut self.shading, Shading::Unlit, "색만")
+                    .on_hover_text("조명 없이 기본색·텍스처 그대로");
+                if !model.springs.is_empty() {
+                    ui.toggle_value(&mut self.physics, format!("물리 ({})", model.springs.len()))
+                        .on_hover_text("스프링 본 — 머리카락·꼬리가 관성·중력으로 흔들린다");
+                }
+                ui.toggle_value(&mut self.outline, "외곽선")
+                    .on_hover_text("툰 재질은 자기 외곽선 설정, 나머지는 모델 크기에 맞춘 기본 두께");
+                ui.toggle_value(&mut self.crease, "선화")
+                    .on_hover_text("깊이·법선 경계 기반 내부 색선 (머리카락 가닥·턱선·주름)");
+                ui.separator();
+                if !model.skins.is_empty() {
+                    ui.toggle_value(&mut self.bones, "뼈대");
+                }
+                if ui.button("시점 초기화").clicked() {
+                    self.camera = None;
+                }
+                ui.separator();
+                if let Some(cam) = &mut self.camera {
+                    for (label, yaw, pitch) in [
+                        ("정면", 0.0, 0.0),
+                        ("측면", 90.0, 0.0),
+                        ("3/4", 35.0, 10.0),
+                        ("뒤", 180.0, 0.0),
+                        ("위", 0.0, 80.0),
+                    ] {
+                        if ui.small_button(label).clicked() {
+                            cam.set_angle(yaw, pitch);
+                        }
+                    }
+                    if ui
+                        .small_button("얼굴")
+                        .on_hover_text("머리 높이를 가까이 — 얼굴형·표정 확인")
+                        .clicked()
+                    {
+                        cam.focus_head(&model);
                     }
                 }
-                if ui
-                    .small_button("얼굴")
-                    .on_hover_text("머리 높이를 가까이 — 얼굴형·표정 확인")
-                    .clicked()
-                {
-                    cam.focus_head(&model);
-                }
-            }
-        });
+            });
+        }
         if self.camera.is_none() || self.camera_for.as_ref() != Some(&path) {
             self.camera = Some(Camera::fit(&model));
             if self.camera_for.as_ref() != Some(&path) {
@@ -438,12 +482,14 @@ impl View3d {
             self.camera_for = Some(path);
         }
         self.clip = self.clip.filter(|&c| c < model.clips.len());
-        self.animation_bar(ui, &model);
-        ui.separator();
-        if !model.morph_groups.is_empty() {
-            egui::Panel::right("morphs")
-                .default_size(220.0)
-                .show(ui, |ui| self.morph_panel(ui, &model));
+        if !clean {
+            self.animation_bar(ui, &model);
+            ui.separator();
+            if !model.morph_groups.is_empty() {
+                egui::Panel::right("morphs")
+                    .default_size(220.0)
+                    .show(ui, |ui| self.morph_panel(ui, &model));
+            }
         }
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let Some(cam) = &mut self.camera else {
@@ -507,6 +553,14 @@ impl View3d {
         };
         let view_proj = cam.view_proj(rect.width() / rect.height().max(1.0), self.ortho);
         let morph = self.final_morph(&model, &pose);
+        let light = if self.cam_light {
+            let v = (raw_eye - target).normalize_or(Vec3::Z);
+            let flat = Vec3::new(v.x, 0.0, v.z).normalize_or(Vec3::Z);
+            let right = Vec3::Y.cross(flat).normalize_or(Vec3::X);
+            (-0.24 * right + 0.78 * Vec3::Y + 0.58 * flat).normalize()
+        } else {
+            Vec3::new(0.4, 0.8, 0.5)
+        };
         let paint = Paint {
             eye,
             target,
@@ -518,7 +572,7 @@ impl View3d {
             pose,
             bones,
             view_proj,
-            light: Vec3::new(0.4, 0.8, 0.5),
+            light,
             model,
             generation,
             rect,

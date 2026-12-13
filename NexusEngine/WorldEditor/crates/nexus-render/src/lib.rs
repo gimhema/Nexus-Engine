@@ -107,6 +107,75 @@ impl Default for UvRect {
     }
 }
 
+/// 렌더러가 발급하는 불투명 메쉬 핸들 — [`Renderer::load_mesh`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MeshId(u32);
+
+impl MeshId {
+    /// 렌더러 구현 전용 — 올린 순서대로 핸들을 만든다.
+    #[must_use]
+    pub fn from_index(index: u32) -> Self {
+        Self(index)
+    }
+
+    #[must_use]
+    pub fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// 메쉬 정점 하나 — **모델 공간**(m, Z-up, 정면 +X). 법선은 단위 벡터.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MeshVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    /// 좌상단 원점 UV (glTF 와 같다).
+    pub uv: [f32; 2],
+}
+
+/// 재질의 알파 처리.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum MeshAlpha {
+    /// 불투명 — 알파를 보지 않는다.
+    #[default]
+    Opaque,
+    /// 이 값 미만은 버린다 (눈·입 그림).
+    Cutout(f32),
+    /// 반투명 — 그 메쉬의 불투명 부분 **뒤에**, `order` 순으로 그린다. 깊이는 쓰지 않는다 (볼터치·얼굴 그림).
+    Blend { order: i32 },
+}
+
+/// 메쉬의 한 조각 — 인덱스 구간 하나와 그 재질.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshPart {
+    /// 인덱스 버퍼 안의 시작과 개수.
+    pub first: u32,
+    pub count: u32,
+    /// [`TextureId::WHITE`] 면 단색.
+    pub texture: TextureId,
+    /// 텍스처에 곱하는 sRGB 색.
+    pub color: [f32; 4],
+    /// 툰 그늘색 (sRGB). 빛을 등진 면이 이 색이 된다.
+    pub shade: [f32; 3],
+    pub alpha: MeshAlpha,
+    /// 조명을 받지 않는다 — 색 그대로 (눈·입 그림).
+    pub unlit: bool,
+    /// 뒷면도 그린다 (치마·머리카락 판). 양면 조각은 외곽선을 그리지 않는다.
+    pub double_sided: bool,
+    /// 외곽선 색 (sRGB). `None` 이면 외곽선 없음. 두께는 화면 픽셀 기준이라 렌더러가 정한다.
+    pub outline: Option<[f32; 3]>,
+}
+
+/// GPU 에 올릴 메쉬 하나 — `nexus-assets` 가 모델 파일에서 만든다.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshDesc<'a> {
+    pub label: &'a str,
+    pub vertices: &'a [MeshVertex],
+    /// 삼각형 목록 (반시계가 앞면).
+    pub indices: &'a [u32],
+    pub parts: &'a [MeshPart],
+}
+
 /// 점광원 하나 — [`RenderCommand::AddLight`].
 ///
 /// 빛은 월드 공간(m)에서 거리로 줄어든다: `반지름` 밖은 0, 안쪽은 `(1 - d/r)²`.
@@ -258,6 +327,18 @@ pub enum RenderCommand {
         texture: TextureId,
         tint: [f32; 4],
     },
+
+    /// 3D 메쉬 — [`Renderer::load_mesh`] 로 올린 것을 `transform`(모델 → 월드) 자리에 그린다.
+    ///
+    /// 지금 층([`SetLayer`](Self::SetLayer))의 깊이 구간에 눌러 넣는다 — 스프라이트와 **같은 층이면
+    /// 실제 깊이로 서로 가린다.** 그래서 캐릭터 메쉬는 오브젝트 층에 낸다(지면은 메쉬를 가리지 않는다).
+    /// 툰 셰이딩(고정 햇빛, 두 단계) + 장면 조명(주변광·점광원)을 받고, 외곽선은 1 화면 픽셀 남짓이다.
+    DrawMesh {
+        mesh: MeshId,
+        transform: Mat4,
+        /// 재질 색에 곱하는 sRGB 색 (피격·시체 색). `[1.0; 4]` 이면 그대로.
+        tint: [f32; 4],
+    },
 }
 
 /// 한 프레임에 쓸 수 있는 점광원 수.
@@ -399,6 +480,8 @@ pub enum RenderError {
     InvalidFrameState(&'static str),
     /// 텍스처를 올리지 못함 (크기 0, 바이트 길이 불일치, 디바이스 한계 초과).
     TextureFailed(String),
+    /// 메쉬를 올리지 못함 (빈 메쉬, 범위를 벗어난 인덱스).
+    MeshFailed(String),
 }
 
 impl std::fmt::Display for RenderError {
@@ -408,6 +491,7 @@ impl std::fmt::Display for RenderError {
             Self::FrameFailed(m) => write!(f, "프레임 처리 실패: {m}"),
             Self::InvalidFrameState(m) => write!(f, "프레임 상태 오류: {m}"),
             Self::TextureFailed(m) => write!(f, "텍스처 업로드 실패: {m}"),
+            Self::MeshFailed(m) => write!(f, "메쉬 업로드 실패: {m}"),
         }
     }
 }
@@ -495,6 +579,28 @@ pub trait Renderer {
     /// # Errors
     /// 프레임 도중이면 [`RenderError::TextureFailed`] — 그 프레임의 배치가 아직 텍스처를 쓴다.
     fn unload_texture(&mut self, texture: TextureId) -> Result<(), RenderError>;
+
+    /// 메쉬를 GPU 에 올린다. **프레임 바깥에서** 호출한다. 조각이 가리키는 텍스처는 먼저 올려 둔다.
+    ///
+    /// 기본 구현은 거절한다 — 메쉬를 모르는 백엔드.
+    ///
+    /// # Errors
+    /// 정점·인덱스가 비었거나, 인덱스·조각 구간이 범위를 벗어나면 [`RenderError::MeshFailed`].
+    fn load_mesh(&mut self, desc: &MeshDesc<'_>) -> Result<MeshId, RenderError> {
+        Err(RenderError::MeshFailed(format!(
+            "'{}': 이 렌더러는 메쉬를 그리지 않는다",
+            desc.label
+        )))
+    }
+
+    /// 올린 메쉬를 푼다. 푼 핸들로 그리면 아무것도 나오지 않는다. **프레임 바깥에서** 호출한다.
+    ///
+    /// # Errors
+    /// 프레임 도중이면 [`RenderError::MeshFailed`].
+    fn unload_mesh(&mut self, mesh: MeshId) -> Result<(), RenderError> {
+        let _ = mesh;
+        Ok(())
+    }
 
     /// 프레임 시작 — 스왑체인 이미지를 획득한다.
     ///

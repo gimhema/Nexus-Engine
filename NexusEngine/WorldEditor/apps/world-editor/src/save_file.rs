@@ -44,6 +44,10 @@ pub(crate) struct SaveData {
     pub(crate) actor: ActorId,
     /// 직업 (R2). `None` = 직업이 생기기 전의 저장 파일 — 기본 직업으로 이어 한다.
     pub(crate) class: Option<ClassId>,
+    /// 종족 번호 — 종족이 생기기 전의 저장이면 `None`.
+    pub(crate) race: Option<u32>,
+    /// 고른 진영 번호 — `None` 이면 플레이어 액터의 진영.
+    pub(crate) faction: Option<u32>,
     /// 가진 스킬 (R3). `None` = 스킬이 생기기 전의 저장 — 직업의 시작 스킬로 이어 한다.
     pub(crate) skills: Option<Vec<SkillId>>,
     /// 단축키 배치 (R3) — 칸마다 스킬 또는 빈 칸. `None` = 예전 저장 — 시작 스킬을 차례로.
@@ -207,6 +211,11 @@ struct SaveFile {
     /// 직업 (R2). 없는 예전 파일도 읽힌다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     class: Option<u32>,
+    /// 종족·진영 — 새 게임에서 고른 것. 없는 예전 파일은 종족 없이·액터의 진영으로 이어 한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    race: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    faction: Option<u32>,
     /// 가진 스킬 `[5, 8]` (R3). 스킬 레벨이 있던 예전 파일의 `{5: 2}` 도 읽힌다 (K1 — 레벨은 버린다).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     skills: Option<SkillsFile>,
@@ -292,6 +301,8 @@ pub(crate) fn to_ron(save: &SaveData) -> String {
         version: FORMAT_VERSION,
         actor: save.actor.raw(),
         class: save.class.map(|c| c.0),
+        race: save.race,
+        faction: save.faction,
         skills: save
             .skills
             .as_ref()
@@ -423,6 +434,8 @@ pub(crate) fn from_ron(text: &str) -> Result<SaveData, String> {
         world: file.world,
         actor: ActorId::new(file.actor),
         class: file.class.map(ClassId),
+        race: file.race,
+        faction: file.faction,
         skills: file.skills.map(|f| match f {
             SkillsFile::List(list) => list.into_iter().map(SkillId).collect(),
             SkillsFile::Levels(m) => m
@@ -552,6 +565,8 @@ mod tests {
             }),
             actor: ActorId::new(1),
             class: Some(ClassId(2)),
+            race: Some(2),
+            faction: Some(3),
             skills: Some(vec![SkillId(6), SkillId(8)]),
             hotbar: Some(vec![Some(SkillId(8)), None, Some(SkillId(6))]),
             level: 3,
