@@ -52,6 +52,7 @@
 //! contentmenu                 브라우저 빈 곳 오른쪽 클릭 메뉴 열기 (새로 만들기)
 //! trash                       휴지통 창 열기 (P20)
 //! character                   캐릭터 창 열고 닫기 (T2, C 키와 같다)
+//! skillwin | traitwin          스킬창 · 특성창 열고 닫기 (K · T 키와 같다)
 //! statdesigner                스탯·직업 디자이너 열기 (R2)
 //! questdesigner               퀘스트 디자이너 열기 (R5)
 //! triggers                    트리거 편집기 열기 (T5)
@@ -201,6 +202,10 @@ pub(crate) enum Step {
     /// 스탯·직업 디자이너 열기 (R2).
     /// 캐릭터 창 열고 닫기 (T2).
     Character,
+    /// 스킬창 열고 닫기 (K).
+    SkillWindow,
+    /// 특성창 열고 닫기 (T).
+    TraitWindow,
     StatDesigner,
     /// 퀘스트 디자이너 열기 (R5).
     QuestDesigner,
@@ -458,6 +463,8 @@ fn parse_step(text: &str) -> Result<Step, String> {
         "content" => return Ok(Step::ContentToggle),
         "trash" => return Ok(Step::Trash),
         "character" => return Ok(Step::Character),
+        "skillwin" => return Ok(Step::SkillWindow),
+        "traitwin" => return Ok(Step::TraitWindow),
         "statdesigner" => return Ok(Step::StatDesigner),
         "questdesigner" => return Ok(Step::QuestDesigner),
         "triggers" => return Ok(Step::TriggerEditor),

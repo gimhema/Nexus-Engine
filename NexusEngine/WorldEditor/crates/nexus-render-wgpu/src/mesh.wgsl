@@ -29,10 +29,15 @@ struct Lighting {
 @group(1) @binding(0) var t_color: texture_2d<f32>;
 @group(1) @binding(1) var s_color: sampler;
 
+// 이번 프레임의 관절 묶음 (모델 공간 행렬, 묶기 자세 → 지금 자세). 스킨 없는 프레임은 단위 행렬 하나.
+@group(2) @binding(0) var<storage, read> joints: array<mat4x4<f32>>;
+
 struct Vertex {
     @location(0) pos:    vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv:     vec2<f32>,
+    @location(11) joint: vec4<u32>,   // 영향을 주는 관절 넷 (메쉬 관절 번호)
+    @location(12) weight: vec4<f32>,  // 가중치 — 합이 0 이면 스킨 없음
 };
 
 struct Instance {
@@ -44,6 +49,7 @@ struct Instance {
     @location(8) shade: vec4<f32>,   // 선형 그늘색, a = 1 이면 조명 없음(unlit)
     @location(9) outline: vec4<f32>, // 선형 외곽선 색, a = 두께 (m)
     @location(10) params: vec4<f32>, // x,y = 층의 깊이 구간, z = 장면 조명 받음, w = 컷아웃 기준 (0 = 없음)
+    @location(13) skin: vec4<f32>,   // x = 관절 묶음 안 시작, y = 1 이면 스킨, z = 깊이 배율, w = 1 이면 화면 좌표(UI)
 };
 
 struct VsOut {
@@ -61,19 +67,35 @@ fn model_of(inst: Instance) -> mat4x4<f32> {
     return mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
 }
 
+// 모델 행렬 × 이 정점의 스킨 행렬 (가중 합). 스킨이 없으면 모델 행렬 그대로.
+fn placed(v: Vertex, inst: Instance) -> mat4x4<f32> {
+    let model = model_of(inst);
+    let total = v.weight.x + v.weight.y + v.weight.z + v.weight.w;
+    if (inst.skin.y < 0.5 || total <= 0.0) {
+        return model;
+    }
+    let base = u32(inst.skin.x);
+    let s = joints[base + v.joint.x] * v.weight.x
+          + joints[base + v.joint.y] * v.weight.y
+          + joints[base + v.joint.z] * v.weight.z
+          + joints[base + v.joint.w] * v.weight.w;
+    return model * s * (1.0 / total);
+}
+
 // 층 구간으로 깊이를 눌러 넣는다 — 쿼드와 같은 식이라 같은 층의 스프라이트와 실제 깊이로 섞인다.
-fn to_clip(world: vec3<f32>, span: vec2<f32>) -> vec4<f32> {
-    var clip = camera.view_proj * vec4<f32>(world, 1.0);
+fn to_clip(world: vec3<f32>, span: vec2<f32>, depth: f32) -> vec4<f32> {
+    // 화면 좌표 메쉬는 z 가 픽셀이라 투영의 깊이 범위(±1)에 맞게 줄인다 (월드는 1)
+    var clip = camera.view_proj * vec4<f32>(world.xy, world.z * depth, 1.0);
     clip.z = span.x + clip.z * span.y;
     return clip;
 }
 
 @vertex
 fn vs_mesh(v: Vertex, inst: Instance) -> VsOut {
-    let model = model_of(inst);
+    let model = placed(v, inst);
     let world = (model * vec4<f32>(v.pos, 1.0)).xyz;
     var out: VsOut;
-    out.clip = to_clip(world, inst.params.xy);
+    out.clip = to_clip(world, inst.params.xy, inst.skin.z);
     out.world = world;
     // 균일 배율만 쓴다 — 법선을 모델 행렬로 돌리고 다시 단위로.
     out.normal = normalize((model * vec4<f32>(v.normal, 0.0)).xyz);
@@ -81,33 +103,34 @@ fn vs_mesh(v: Vertex, inst: Instance) -> VsOut {
     out.base = inst.base;
     out.shade = inst.shade;
     out.params = inst.params;
-    out.sun = sun_dir();
+    out.sun = sun_dir(inst.skin.w);
     return out;
 }
 
 // 외곽선: 법선 방향으로 부풀린 껍질의 뒷면만 그린다 (파이프라인이 앞면을 버린다).
 @vertex
 fn vs_outline(v: Vertex, inst: Instance) -> VsOut {
-    let model = model_of(inst);
+    let model = placed(v, inst);
     let n = normalize((model * vec4<f32>(v.normal, 0.0)).xyz);
     let world = (model * vec4<f32>(v.pos, 1.0)).xyz + n * inst.outline.a;
     var out: VsOut;
-    out.clip = to_clip(world, inst.params.xy);
+    out.clip = to_clip(world, inst.params.xy, inst.skin.z);
     out.world = world;
     out.normal = n;
     out.uv = v.uv;
     out.base = vec4<f32>(inst.outline.rgb, 1.0);
     out.shade = inst.shade;
     out.params = inst.params;
-    out.sun = sun_dir();
+    out.sun = sun_dir(inst.skin.w);
     return out;
 }
 
 // 햇빛 방향 (정점 단계에서 — 카메라 유니폼은 정점 단계만 본다) — 화면 기준 왼쪽 위 앞에서. 카메라 축으로 만들어 시점이 바뀌어도 같은 쪽이 밝다.
-fn sun_dir() -> vec3<f32> {
+fn sun_dir(screen: f32) -> vec3<f32> {
     let right = camera.right.xyz;
     let up = camera.up.xyz;
-    let toward_viewer = cross(right, up);
+    // 화면 좌표는 위아래가 뒤집혀 있어 보는 쪽이 +z 다
+    let toward_viewer = cross(right, up) * select(1.0, -1.0, screen > 0.5);
     return normalize(up * 0.65 + toward_viewer * 0.55 - right * 0.45);
 }
 

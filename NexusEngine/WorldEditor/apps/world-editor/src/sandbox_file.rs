@@ -278,6 +278,9 @@ pub(crate) struct TraitLookFile {
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) description: String,
+    /// 특성창 칸 그림 — 없으면 색 네모.
+    #[serde(default)]
+    pub(crate) icon: Option<crate::game_data::IconFile>,
 }
 
 /// 도감 단계마다 드러나는 글 — `stages[k]` 는 임계값 k+1 개를 넘으면 보인다.

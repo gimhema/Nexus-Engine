@@ -131,6 +131,9 @@ pub struct MeshVertex {
     pub normal: [f32; 3],
     /// 좌상단 원점 UV (glTF 와 같다).
     pub uv: [f32; 2],
+    /// 스킨 — 영향을 주는 관절 넷(메쉬 관절 번호)과 가중치. 가중치 합이 0 이면 스킨 없음(모델 공간 그대로).
+    pub joints: [u16; 4],
+    pub weights: [f32; 4],
 }
 
 /// 재질의 알파 처리.
@@ -164,6 +167,8 @@ pub struct MeshPart {
     pub double_sided: bool,
     /// 외곽선 색 (sRGB). `None` 이면 외곽선 없음. 두께는 화면 픽셀 기준이라 렌더러가 정한다.
     pub outline: Option<[f32; 3]>,
+    /// 물들이는 재질 — [`RenderCommand::DrawMesh`] 의 `dye` 색을 더 곱한다 (피부·머리·옷 색 고르기). 장식은 `false`.
+    pub dyed: bool,
 }
 
 /// GPU 에 올릴 메쉬 하나 — `nexus-assets` 가 모델 파일에서 만든다.
@@ -333,11 +338,20 @@ pub enum RenderCommand {
     /// 지금 층([`SetLayer`](Self::SetLayer))의 깊이 구간에 눌러 넣는다 — 스프라이트와 **같은 층이면
     /// 실제 깊이로 서로 가린다.** 그래서 캐릭터 메쉬는 오브젝트 층에 낸다(지면은 메쉬를 가리지 않는다).
     /// 툰 셰이딩(고정 햇빛, 두 단계) + 장면 조명(주변광·점광원)을 받고, 외곽선은 1 화면 픽셀 남짓이다.
+    ///
+    /// **화면 좌표**([`Space::Screen`])에서도 그린다 — UI 미리보기(캐릭터 만들기). 그때 `transform` 은 모델을
+    /// 뷰포트 픽셀로 옮긴다(x 오른쪽·y 아래, **z 는 보는 쪽이 +** 이고 픽셀 단위 ±1000 안). 조명은 받지 않고,
+    /// 화면 공간 구간(HUD 보다 앞)에서 자기 깊이로 가린다.
     DrawMesh {
         mesh: MeshId,
         transform: Mat4,
         /// 재질 색에 곱하는 sRGB 색 (피격·시체 색). `[1.0; 4]` 이면 그대로.
         tint: [f32; 4],
+        /// 스킨 자세 — 이번 프레임 관절 묶음([`Renderer::set_joints`])에서 이 메쉬의 관절 0번이 놓인 자리.
+        /// 정점의 관절 번호는 여기서부터 센다. `None` 이면 묶기 자세 그대로.
+        joints: Option<u32>,
+        /// 물감 색 (sRGB) — 메쉬의 물들이는 재질(`MeshPart::dyed`)에만 곱한다. `[1.0; 4]` 이면 그대로.
+        dye: [f32; 4],
     },
 }
 
@@ -599,6 +613,18 @@ pub trait Renderer {
     /// 프레임 도중이면 [`RenderError::MeshFailed`].
     fn unload_mesh(&mut self, mesh: MeshId) -> Result<(), RenderError> {
         let _ = mesh;
+        Ok(())
+    }
+
+    /// 이번 프레임의 **관절 묶음** — 스킨 메쉬의 관절 행렬(모델 공간, 묶기 자세 → 지금 자세)을 이어 붙인 것.
+    /// `begin_frame` 과 `end_frame` 사이에 한 번 부른다. [`RenderCommand::DrawMesh`] 의 `joints` 가 이 안을 가리킨다.
+    ///
+    /// 기본 구현은 버린다 — 스킨 메쉬가 묶기 자세로 그려진다.
+    ///
+    /// # Errors
+    /// 프레임이 열려 있지 않으면.
+    fn set_joints(&mut self, joints: &[Mat4]) -> Result<(), RenderError> {
+        let _ = joints;
         Ok(())
     }
 

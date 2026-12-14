@@ -36,6 +36,9 @@ use crate::sprites::PartRef;
 /// 종이 인형 애셋 폴더 (작업 디렉터리 기준).
 pub(crate) const CATALOG_DIR: &str = "assets/worldcanvas/paperdoll";
 
+/// 3D 템플릿 카탈로그 폴더 (작업 디렉터리 기준) — 같은 형식, 파츠가 `<키>.glb` (`WorldCanvas/tools/iso_starters_3d.mjs`).
+pub(crate) const MODEL_CATALOG_DIR: &str = "assets/models/starters";
+
 /// 커스터마이징 화면에서 고르는 분류 — `(분류, 화면 이름, 비울 수 있나)`. 화면의 줄 순서다.
 pub(crate) const CATEGORIES: [(&str, &str, bool); 11] = [
     // 오브젝트헤드 템플릿의 머리 사물 (등불·새장·종·촛대 …) — 그 템플릿에는 눈·입·머리카락이 없다
@@ -87,6 +90,9 @@ struct TemplateFile {
     /// 레벨 시점(`Iso` 등) → 같은 파츠 키의 시트가 있는 폴더 (공용 카탈로그 폴더 기준).
     #[serde(default)]
     views: BTreeMap<String, String>,
+    /// 이 템플릿만의 색 묶음 — 공용 카탈로그의 같은 이름보다 먼저 (트롤·용인의 피부색).
+    #[serde(default)]
+    palettes: BTreeMap<String, PaletteFile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,11 +154,24 @@ pub(crate) struct TemplateEntry {
     pub(crate) parts: Vec<PartEntry>,
     /// 시점 → 시트 폴더 (작업 디렉터리 기준).
     views: BTreeMap<String, String>,
+    /// 이 템플릿만의 색 묶음.
+    palettes: BTreeMap<String, Vec<(String, [f32; 4])>>,
+    /// 3D 템플릿 — 몸·파츠가 `.glb` (같은 뼈대). 시점과 무관하게 같은 파일을 쓴다.
+    pub(crate) mesh: bool,
 }
 
 impl TemplateEntry {
     fn sheet(&self, file: &str) -> String {
         format!("{}/{file}", self.dir)
+    }
+
+    /// 파츠 하나의 파일 — 시트 정의 또는 3D 모델.
+    fn part_file(&self, view: ViewMode, key: &str) -> String {
+        if self.mesh {
+            self.sheet(&format!("{key}.glb"))
+        } else {
+            self.sheet_in(view, &format!("{key}.sheet.ron"))
+        }
     }
 
     /// 그 시점의 레벨에서 읽을 시트 — 시점 폴더가 있으면 그쪽.
@@ -187,7 +206,28 @@ impl Catalog {
     /// 공용 카탈로그가 없거나 형식이 틀리면 오류 — 생성기를 돌리지 않은 작업 폴더다.
     /// 템플릿 하나가 깨졌으면 그 템플릿만 빼지 않고 **전체를 거절한다** — 고친 것이 조용히 빠지지 않게.
     pub(crate) fn load(root: &Path) -> Result<Self, String> {
-        let dir = root.join(CATALOG_DIR);
+        // 종이 인형(2D)과 3D 템플릿 카탈로그를 함께 읽는다. 둘 다 없으면 오류, 있는데 틀리면 오류.
+        let sprite = Self::load_dir(root, CATALOG_DIR);
+        let model = Self::load_dir(root, MODEL_CATALOG_DIR);
+        let model_missing = !root.join(MODEL_CATALOG_DIR).join("catalog.ron").exists();
+        match (sprite, model) {
+            (Ok(mut a), Ok(b)) => {
+                a.templates.extend(b.templates);
+                for (k, v) in b.palettes {
+                    a.palettes.entry(k).or_insert(v);
+                }
+                Ok(a)
+            }
+            (Ok(a), Err(_)) if model_missing => Ok(a),
+            (Ok(_), Err(e)) => Err(e),
+            (Err(_), Ok(b)) => Ok(b),
+            (Err(e), Err(_)) => Err(e),
+        }
+    }
+
+    /// 카탈로그 폴더 하나 (`base` 는 작업 디렉터리 기준).
+    fn load_dir(root: &Path, base: &str) -> Result<Self, String> {
+        let dir = root.join(base);
         let read =
             |p: &PathBuf| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
         let path = dir.join("catalog.ron");
@@ -200,6 +240,11 @@ impl Catalog {
                 file.version
             ));
         }
+        let colours = |v: PaletteFile| -> Vec<(String, [f32; 4])> {
+            v.into_iter()
+                .map(|(name, (r, g, b))| (name, [r, g, b, 1.0]))
+                .collect()
+        };
         let mut templates = Vec::new();
         for rel in &file.templates {
             let path = dir.join(rel);
@@ -217,12 +262,18 @@ impl Catalog {
                 key: t.key,
                 name: t.name,
                 reference: t.reference,
-                dir: format!("{CATALOG_DIR}/{folder}"),
+                dir: format!("{base}/{folder}"),
+                mesh: t.body.ends_with(".glb"),
                 body: t.body,
                 views: t
                     .views
                     .into_iter()
-                    .map(|(view, folder)| (view, format!("{CATALOG_DIR}/{folder}")))
+                    .map(|(view, folder)| (view, format!("{base}/{folder}")))
+                    .collect(),
+                palettes: t
+                    .palettes
+                    .into_iter()
+                    .map(|(k, v)| (k, colours(v)))
                     .collect(),
                 parts: t
                     .parts
@@ -244,13 +295,7 @@ impl Catalog {
         let palettes = file
             .palettes
             .into_iter()
-            .map(|(k, v)| {
-                let colours = v
-                    .into_iter()
-                    .map(|(name, (r, g, b))| (name, [r, g, b, 1.0]))
-                    .collect();
-                (k, colours)
-            })
+            .map(|(k, v)| (k, colours(v)))
             .collect();
         Ok(Self {
             templates,
@@ -353,7 +398,7 @@ impl Appearance {
             .filter_map(|(key, colour)| {
                 let p = t.part(key)?;
                 Some(PartRef {
-                    sheet: t.sheet_in(view, &format!("{key}.sheet.ron")),
+                    sheet: t.part_file(view, key),
                     // 컬러 그림에 색을 곱하면 물든다 — 색 그대로인 파츠는 곱하지 않는다.
                     tint: if p.tinted {
                         rgba(*colour)
@@ -366,7 +411,11 @@ impl Appearance {
             })
             .collect();
         Some(ResolvedLook {
-            body: t.sheet_in(view, &t.body),
+            body: if t.mesh {
+                t.sheet(&t.body)
+            } else {
+                t.sheet_in(view, &t.body)
+            },
             skin: rgba(self.skin),
             parts,
             race: None,
@@ -468,6 +517,42 @@ impl Creator {
         &self.catalog.templates[self.template]
     }
 
+    /// 이 분류에서 실제로 입는 파츠 키.
+    ///
+    /// - 고른 것이 이 템플릿에 있으면 그것.
+    /// - 고른 것이 이 템플릿에 없으면(다른 템플릿에서 고른 것·처음 기본값) 그 분류의 첫 파츠 —
+    ///   템플릿마다 파츠가 다르다(사람의 튜닉, 트롤의 가죽끈). 그 분류가 없는 템플릿이면 없음.
+    /// - "없음" 을 골랐으면 비울 수 있는 분류는 없음, 비울 수 없는 분류는 첫 파츠.
+    fn picked_key(&self, cat: &str, optional: bool) -> Option<String> {
+        let t = self.template();
+        let first = || t.of(cat).next().map(|p| p.key.clone());
+        match self.pick.get(cat).cloned().flatten() {
+            Some(k) if t.part(&k).is_some() => Some(k),
+            Some(_) => first(),
+            None if !optional => first(),
+            None => None,
+        }
+    }
+
+    /// 고른 템플릿이 3D 인가 — 미리보기를 메쉬로 그린다.
+    pub(crate) fn is_mesh(&self) -> bool {
+        self.template().mesh
+    }
+
+    /// 색 묶음 — 고른 템플릿의 것이 먼저, 없으면 공용 (트롤·용인은 피부색 묶음이 따로다).
+    fn pal(&self, name: &str) -> &[(String, [f32; 4])] {
+        match self.template().palettes.get(name) {
+            Some(p) => p,
+            None => self.catalog.palette(name),
+        }
+    }
+
+    /// 고른 피부색 — 템플릿을 바꿔 묶음 길이가 달라져도 감싼다.
+    fn skin_colour(&self) -> Option<&(String, [f32; 4])> {
+        let pal = self.pal("skin");
+        pal.get(self.skin % pal.len().max(1))
+    }
+
     /// 고른 템플릿에 파츠가 하나도 없는 분류 (종족 특징 `feature` 포함) — 그 줄은 화면에서 숨긴다.
     pub(crate) fn absent_categories(&self) -> Vec<String> {
         let t = self.template();
@@ -487,7 +572,7 @@ impl Creator {
                 self.template = wrap(self.template, step, self.catalog.templates.len());
             }
             "skin" => {
-                let n = self.catalog.palette("skin").len();
+                let n = self.pal("skin").len();
                 self.skin = wrap(self.skin, step, n);
             }
             "random" => self.randomize(),
@@ -532,7 +617,7 @@ impl Creator {
             .of(cat)
             .next()
             .map_or("cloth", |p| p.palette.as_str());
-        self.catalog.palette(name)
+        self.pal(name)
     }
 
     fn colour_of(&self, cat: &str) -> Option<&(String, [f32; 4])> {
@@ -555,7 +640,7 @@ impl Creator {
 
     /// 템플릿은 그대로 두고 피부·파츠·색을 무작위로.
     fn randomize(&mut self) {
-        let skins = self.catalog.palette("skin").len();
+        let skins = self.pal("skin").len();
         self.skin = self.next_random(skins);
         for (cat, ..) in CATEGORIES {
             let n = self.template().of(cat).count() + 1;
@@ -589,28 +674,11 @@ impl Creator {
     /// 지금 고른 외형.
     pub(crate) fn appearance(&self) -> Appearance {
         let t = self.template();
-        let skin = self
-            .catalog
-            .palette("skin")
-            .get(self.skin)
-            .map_or([1.0; 4], |(_, c)| *c);
+        let skin = self.skin_colour().map_or([1.0; 4], |(_, c)| *c);
         let mut parts = Vec::new();
         for (cat, _, optional) in CATEGORIES {
-            let picked = self
-                .pick
-                .get(cat)
-                .cloned()
-                .flatten()
-                .filter(|key| t.part(key).is_some());
-            // 비울 수 없는 분류는 고른 것이 이 템플릿에 없으면 첫 파츠 — 템플릿마다 분류가 다르다
-            // (오브젝트헤드는 머리 사물만, 사람 템플릿은 눈·입). 그 분류가 아예 없는 템플릿은 건너뛴다.
-            let key = match picked {
-                Some(k) => k,
-                None if !optional => match t.of(cat).next() {
-                    Some(p) => p.key.clone(),
-                    None => continue,
-                },
-                None => continue,
+            let Some(key) = self.picked_key(cat, optional) else {
+                continue;
             };
             let colour = self.colour_of(cat).map_or([1.0; 4], |(_, c)| *c);
             parts.push((key, rgb(colour)));
@@ -651,24 +719,16 @@ impl Creator {
             (String::from("look_reference"), t.reference.clone()),
             (
                 String::from("look_skin"),
-                self.catalog
-                    .palette("skin")
-                    .get(self.skin)
+                self.skin_colour()
                     .map_or_else(String::new, |(n, _)| n.clone()),
             ),
         ];
         for (cat, _, optional) in CATEGORIES {
-            let name = match self.pick.get(cat) {
-                Some(Some(key)) if t.part(key).is_some() => {
-                    t.part(key).map_or_else(String::new, |p| short(&p.name))
-                }
-                // 비울 수 없는 분류는 고른 것이 없으면 첫 파츠를 입는다 (appearance 와 같은 규칙)
-                _ if !optional => t
-                    .of(cat)
-                    .next()
-                    .map_or_else(|| String::from("—"), |p| short(&p.name)),
-                Some(Some(_)) => String::from("—"),
-                _ => String::from("없음"),
+            // appearance 와 같은 규칙으로 고른 파츠의 이름
+            let name = match self.picked_key(cat, optional) {
+                Some(key) => t.part(&key).map_or_else(String::new, |p| short(&p.name)),
+                None if t.of(cat).next().is_none() => String::from("—"),
+                None => String::from("없음"),
             };
             out.push((format!("look_{cat}"), name));
             let colour = self
@@ -762,6 +822,8 @@ mod tests {
                     dir: String::new(),
                     body: String::new(),
                     views: BTreeMap::new(),
+                    palettes: BTreeMap::new(),
+                    mesh: false,
                     parts: cats
                         .iter()
                         .map(|c| PartEntry {
@@ -777,6 +839,52 @@ mod tests {
                 .collect(),
             palettes: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn the_3d_starter_templates_customize_with_their_own_skin_colours() {
+        // WorldCanvas 생성기 결과 (assets/models → WorldCanvas/models) — 없으면 건너뛴다
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !root.join(MODEL_CATALOG_DIR).join("catalog.ron").exists() {
+            return;
+        }
+        let mut catalog = Catalog::load(&root).expect("카탈로그");
+        assert!(catalog.keep_race(&[String::from("starter_troll")], None));
+        let mut c = Creator::new(catalog, 7);
+        assert!(c.is_mesh());
+        // 트롤 피부색은 템플릿의 묶음 — 다섯 칸을 돌면 제자리
+        let first = c.texts();
+        for _ in 0..5 {
+            c.step("skin", 1);
+        }
+        assert_eq!(c.texts(), first);
+        c.step("skin", 1);
+        assert_ne!(c.texts(), first, "다른 피부색");
+        // 머리 모양을 넘기면 다음 파츠, 비울 수도 있다
+        c.step("hair", 1);
+        let look = c.resolved().expect("외형");
+        assert!(
+            look.body.ends_with("starters/troll/body.glb"),
+            "{}",
+            look.body
+        );
+        assert!(look.parts.iter().all(|p| p.sheet.ends_with(".glb")));
+        assert!(
+            look.parts.iter().any(|p| p.sheet.ends_with("feature.glb")),
+            "엄니는 늘 붙는다"
+        );
+        assert_ne!(look.skin, [1.0; 4], "피부색이 몸에 곱해진다");
+        // 옷 색 — 상의를 고르고 색을 넘기면 그 파츠의 색이 바뀐다 (트롤 템플릿의 옷 색 묶음)
+        let top = |l: &ResolvedLook| {
+            l.parts
+                .iter()
+                .find(|p| p.sheet.contains("/top_"))
+                .map(|p| p.tint)
+        };
+        let before = top(&look).expect("상의");
+        c.step("top_color", 1);
+        let after = top(&c.resolved().unwrap()).unwrap();
+        assert_ne!(before, after, "상의 색이 바뀐다");
     }
 
     #[test]

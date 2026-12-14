@@ -64,6 +64,13 @@
         11: (range: 3.0, cooldown_ms: 4000, damage_mult: 2.2, mp_cost: 25, radius: 1.5),
         12: (range: 5.0, cooldown_ms: 2200, damage_mult: 1.0, projectile_speed: 10),  // 불꽃 탄 — 화염 임프
         13: (range: 2.0, cooldown_ms: 2600, damage_mult: 1.6, radius: 1.5),  // 내려찍기 — 바위 골렘 (MP 없이, 둘레 1.5m)
+        // 쓰는 방식 셋 (K2) — 누르면 마커가 뜬다: 직선 투사체는 방향 띠, 장판은 범위 원. 즉발은 마커 없이 바로.
+        // 바람 칼날 — 겨눈 쪽으로 곧게 날아가 처음 닿는 적 하나에게 (스킬샷).
+        14: (range: 7.0, cooldown_ms: 3000, mp_cost: 12, projectile_speed: 16, aim: Direction, area: Line(width: 0.8), effects: [Damage(to: Enemies, power: "1400 + str * 10")], classes: [1, 3]),
+        // 대지 균열 — 고른 땅 둘레 2m 의 적 모두 (장판).
+        15: (range: 6.0, cooldown_ms: 6000, mp_cost: 20, aim: Point, area: Circle(radius: 2.0), effects: [Damage(to: Enemies, power: "1600 + str * 10")], classes: [1, 2]),
+        // 수호의 외침 — 자신에게 수호(방어 +6, 30초). 마커 없이 바로 (즉발 버프).
+        16: (range: 0.0, cooldown_ms: 15000, mp_cost: 10, aim: Caster, effects: [Buff(to: Caster, id: 2)]),
     },
 
     // 버프·상태이상 (R2b) — 수치는 파생 스탯에 더해지고, 같은 버프를 다시 걸면 시간만 다시 잰다.
@@ -533,7 +540,7 @@
         1: (
             base: {"str": 10, "vit": 9, "int": 5, "agi": 5},
             growth: {"str": 2, "vit": 1, "int": 1, "agi": 2},
-            skills: [5, 6, 7, 8],
+            skills: [5, 6, 7, 8, 14, 15, 16],
         ),
         // 마법사 — MP 가 많고 지능으로 MP 가 빨리 찬다. 몸은 약하다.
         2: (

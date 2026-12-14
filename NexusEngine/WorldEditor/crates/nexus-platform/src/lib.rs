@@ -69,6 +69,8 @@ pub struct WindowConfig {
     pub height: u32,
     /// 시뮬레이션 주기(Hz). 서버 `ZoneActor` tick 과 맞추려면 20 을 유지한다.
     pub sim_hz: u32,
+    /// 창·작업표시줄 아이콘 — `(RGBA 8bit, 한 변 픽셀)`. 없으면 OS 기본.
+    pub icon: Option<(Vec<u8>, u32)>,
 }
 
 impl Default for WindowConfig {
@@ -78,6 +80,7 @@ impl Default for WindowConfig {
             width: 1280,
             height: 720,
             sim_hz: FixedTimestep::DEFAULT_HZ,
+            icon: None,
         }
     }
 }
@@ -306,8 +309,13 @@ impl<A: App> ApplicationHandler for Runner<A> {
             return; // 재개(모바일) 시 중복 생성 방지
         }
 
+        // 아이콘이 잘못됐으면 OS 기본으로 — 창을 못 띄울 일은 아니다
+        let icon = self.config.icon.as_ref().and_then(|(rgba, side)| {
+            winit::window::Icon::from_rgba(rgba.clone(), *side, *side).ok()
+        });
         let attrs = Window::default_attributes()
             .with_title(&self.config.title)
+            .with_window_icon(icon)
             .with_inner_size(winit::dpi::LogicalSize::new(
                 self.config.width,
                 self.config.height,

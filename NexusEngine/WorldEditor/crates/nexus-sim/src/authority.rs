@@ -48,6 +48,14 @@ pub enum Intent {
         target: Entity,
         skill: SkillId,
     },
+    /// 땅을 겨눠 쓰는 스킬 (K2) — 지점 조준(`Aim::Point`)이면 `at` 둘레, 방향 조준(`Aim::Direction`)이면
+    /// 시전자에서 `at` 쪽으로. 자신 조준(`Aim::Caster`)도 받는다(`at` 은 보지 않는다).
+    /// 지점이 사거리 밖이면 거절된다 — 다가가는 것은 내는 쪽의 일.
+    Cast {
+        unit: Entity,
+        skill: SkillId,
+        at: Vec2,
+    },
     /// 땅의 아이템을 줍는다. 줍기 사거리 안이어야 한다 — 다가가는 것은 내는 쪽의 일.
     PickUp { unit: Entity, item: Entity },
     /// 가방 한 칸을 통째로 발밑에 버린다.
@@ -173,6 +181,7 @@ impl Intent {
             | Self::Jump { unit }
             | Self::Climb { unit, .. }
             | Self::Attack { unit, .. }
+            | Self::Cast { unit, .. }
             | Self::PickUp { unit, .. }
             | Self::DropItem { unit, .. }
             | Self::UseItem { unit, .. }
@@ -253,6 +262,7 @@ pub enum Rejection {
     /// 이미 가진 스킬 (K1 — 스킬 레벨이 없으므로 두 번 배울 수 없다).
     SkillKnown,
     /// 지점·방향을 겨눠야 하는 스킬을 유닛 대상으로 썼다 (K1) — `Intent::Cast`(K2)로 쓴다.
+    /// 거꾸로 유닛을 골라야 하는 스킬을 `Cast` 로 써도 이것이다.
     NeedsAim,
     /// 배울 수 없는 스킬 — 직업이 맞지 않거나 습득 조건이 맞지 않는다 (R3).
     SkillRequirement,
@@ -647,6 +657,7 @@ fn apply(world: &mut SimWorld, intent: Intent, events: &mut Vec<Event>) -> Resul
             target,
             skill,
         } => world.attack(unit, target, skill, events),
+        Intent::Cast { unit, skill, at } => world.cast(unit, skill, at, events),
         Intent::PickUp { unit, item } => world.pick_up(unit, item, events),
         Intent::DropItem { unit, bag, slot } => world.drop_item(unit, bag, slot, events),
         Intent::UseItem { unit, slot } => world.use_item(unit, slot, events),

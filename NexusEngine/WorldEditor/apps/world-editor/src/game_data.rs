@@ -937,6 +937,9 @@ struct RaceLookFile {
     /// 템플릿을 체형으로 고른다 — `Some(ObjectHead)` 면 머리 사물 템플릿만.
     #[serde(default)]
     concept: Option<crate::level::CharacterConcept>,
+    /// 레벨 시점마다 3D 모델 — 이 종족을 고른 플레이어는 그 시점에서 액터 모델 대신 이것을 쓴다 (`models.rs`).
+    #[serde(default)]
+    models: BTreeMap<String, ModelLookFile>,
 }
 
 /// 아이템 아이콘 — 인벤토리·장비창·제작 창에 그린다. 그림은 작업 디렉터리 기준 PNG.
@@ -972,6 +975,8 @@ pub(crate) struct RaceInfo {
     pub(crate) factions: Vec<FactionId>,
     pub(crate) templates: Vec<String>,
     pub(crate) concept: Option<crate::level::CharacterConcept>,
+    /// 시점 → 3D 모델.
+    pub(crate) models: BTreeMap<String, ModelLookFile>,
     def: nexus_sim::RaceDef,
 }
 
@@ -992,7 +997,7 @@ struct DisplayFile {
     actors: BTreeMap<u32, ActorLookFile>,
     /// 스킬의 표시 이름 (P10). 없으면 번호로 보인다.
     #[serde(default)]
-    skills: BTreeMap<u32, SkillLookFile>,
+    skills: BTreeMap<u32, SkillDisplayFile>,
     /// 진영의 표시 이름 (P19). 번호는 `rules.ron` 의 진영 번호(서버 `EFactionId`)와 같다. 없으면 번호로 보인다.
     #[serde(default)]
     factions: BTreeMap<u32, SkillLookFile>,
@@ -1054,6 +1059,19 @@ struct SkillLookFile {
     name: String,
 }
 
+/// 스킬의 표시 — 이름과 스킬창의 설명·아이콘.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillDisplayFile {
+    name: String,
+    /// 스킬창의 설명 (선택).
+    #[serde(default)]
+    description: String,
+    /// 스킬창·단축키 칸 아이콘 (선택) — 없으면 조준 방식 색 네모.
+    #[serde(default)]
+    icon: Option<IconFile>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ActorLookFile {
@@ -1089,7 +1107,7 @@ struct ActorLookFile {
 pub(crate) struct ModelLookFile {
     /// 작업 디렉터리 기준 경로.
     pub(crate) path: String,
-    /// 서 있을 자세 — 모델 안 애니메이션 이름 (첫 장면을 굳힌다). 비우면 묶기 자세(T자).
+    /// 대기 동작 클립 이름 (모델 안 애니메이션). 없는 이름이면 쉬는 자세로 선다.
     #[serde(default = "idle_pose")]
     pub(crate) pose: String,
     /// 키 (m) — 이 키로 늘이거나 줄인다. 0 이면 모델 크기 그대로.
@@ -1235,6 +1253,8 @@ pub(crate) struct GameData {
     actor_skills: BTreeMap<ActorId, Vec<SkillId>>,
     /// 스킬의 표시 이름 (`display.ron`).
     skill_names: BTreeMap<SkillId, String>,
+    /// 스킬창 설명·아이콘.
+    skill_looks: BTreeMap<SkillId, (String, Option<IconFile>)>,
     /// 소리 (T8).
     sound: SoundFile,
     /// 버프 (R2b).
@@ -1312,6 +1332,7 @@ pub(crate) struct GameData {
     weather_looks: BTreeMap<u16, (String, [f32; 3])>,
     biome_names: BTreeMap<u16, String>,
     trait_looks: BTreeMap<u16, (String, String)>,
+    trait_icons: BTreeMap<u16, IconFile>,
     boss_texts: BTreeMap<u32, Vec<String>>,
     /// 업적 `(번호, 이름, 설명)` — 번호 순. 판정은 `triggers` 뒤쪽에 컴파일돼 들어 있다.
     achievements: Vec<(u32, String, String)>,
@@ -2049,6 +2070,11 @@ impl GameData {
                 .iter()
                 .map(|(id, l)| (SkillId(*id), l.name.clone()))
                 .collect(),
+            skill_looks: d
+                .skills
+                .iter()
+                .map(|(id, l)| (SkillId(*id), (l.description.clone(), l.icon.clone())))
+                .collect(),
             buffs: r
                 .buffs
                 .iter()
@@ -2147,6 +2173,7 @@ impl GameData {
                         factions: race.factions.iter().map(|f| FactionId(*f)).collect(),
                         templates: look.map(|l| l.templates.clone()).unwrap_or_default(),
                         concept: look.and_then(|l| l.concept),
+                        models: look.map(|l| l.models.clone()).unwrap_or_default(),
                         def: nexus_sim::RaceDef { stats },
                     }
                 })
@@ -2255,6 +2282,11 @@ impl GameData {
                 .traits
                 .iter()
                 .map(|(id, l)| (*id, (l.name.clone(), l.description.clone())))
+                .collect(),
+            trait_icons: d
+                .traits
+                .iter()
+                .filter_map(|(id, l)| Some((*id, l.icon.clone()?)))
                 .collect(),
             boss_texts: d
                 .field_bosses
@@ -2473,6 +2505,11 @@ impl GameData {
             .get(&id.0)
             .cloned()
             .unwrap_or_else(|| (format!("특성 #{}", id.0), String::new()))
+    }
+
+    /// 특성 아이콘 — 특성창 칸 그림.
+    pub(crate) fn trait_icon(&self, id: nexus_sim::TraitId) -> Option<&IconFile> {
+        self.trait_icons.get(&id.0)
     }
 
     /// 필드보스 `(보스 액터, 흔적 플래그, 임계값)`.
@@ -2840,6 +2877,21 @@ impl GameData {
         self.skills.iter().map(|(id, _)| *id)
     }
 
+    /// 날아가는 스킬의 속도 (m/s) — 없으면 바로 맞는다.
+    pub(crate) fn skill_projectile(&self, id: SkillId) -> Option<f32> {
+        self.skill_projectiles
+            .iter()
+            .find(|(s, _)| *s == id)
+            .map(|(_, v)| *v)
+    }
+
+    /// 스킬창의 설명과 아이콘 (없으면 빈 글·없음).
+    pub(crate) fn skill_look(&self, id: SkillId) -> (&str, Option<&IconFile>) {
+        self.skill_looks
+            .get(&id)
+            .map_or(("", None), |(d, i)| (d.as_str(), i.as_ref()))
+    }
+
     pub(crate) fn skill_name(&self, id: SkillId) -> String {
         self.skill_names
             .get(&id)
@@ -2893,25 +2945,59 @@ impl GameData {
                 .filter(|(_, look)| !look.parts.is_empty())
                 .map(|(id, look)| (*id, look.parts.clone()))
                 .collect(),
+            // 3D 장비(`.glb`)는 시트가 아니다 — `models.rs` 가 올린다
             item_parts: self
                 .looks
                 .iter()
-                .filter(|(_, look)| !look.parts.is_empty())
-                .map(|(id, look)| (ItemId(*id), look.parts.clone()))
+                .map(|(id, look)| {
+                    let sheets: Vec<PartRef> = look
+                        .parts
+                        .iter()
+                        .filter(|p| !is_mesh_path(&p.sheet))
+                        .cloned()
+                        .collect();
+                    (ItemId(*id), sheets)
+                })
+                .filter(|(_, parts)| !parts.is_empty())
                 .collect(),
         }
     }
 
-    /// 3D 모델을 쓰는 액터 — `(액터, 시점 이름, 모델)`. `models.rs` 가 읽어 올린다.
-    pub(crate) fn model_sources(&self) -> Vec<(ActorId, String, ModelLookFile)> {
-        self.actor_looks
-            .iter()
-            .flat_map(|(id, look)| {
-                look.models
-                    .iter()
-                    .map(move |(view, m)| (*id, view.clone(), m.clone()))
-            })
+    /// 입으면 붙는 3D 장비 메쉬 — 이 종족의 것 (`race` 를 적지 않은 것은 어느 종족에게나).
+    pub(crate) fn item_meshes(&self, item: ItemId, race: Option<u32>) -> Vec<&str> {
+        self.looks.get(&item.0).map_or_else(Vec::new, |look| {
+            look.parts
+                .iter()
+                .filter(|p| is_mesh_path(&p.sheet) && p.race.is_none_or(|r| Some(r) == race))
+                .map(|p| p.sheet.as_str())
+                .collect()
+        })
+    }
+
+    /// 데이터가 가리키는 3D 장비 파일 전부 — 미리 올린다.
+    pub(crate) fn item_mesh_paths(&self) -> Vec<String> {
+        self.looks
+            .values()
+            .flat_map(|l| l.parts.iter())
+            .filter(|p| is_mesh_path(&p.sheet))
+            .map(|p| p.sheet.clone())
             .collect()
+    }
+
+    /// 3D 모델을 쓰는 액터·종족 — `(누구, 시점 이름, 모델)`. `models.rs` 가 읽어 올린다.
+    pub(crate) fn model_sources(&self) -> Vec<(crate::models::ModelOwner, String, ModelLookFile)> {
+        use crate::models::ModelOwner;
+        let actors = self.actor_looks.iter().flat_map(|(id, look)| {
+            look.models
+                .iter()
+                .map(move |(view, m)| (ModelOwner::Actor(*id), view.clone(), m.clone()))
+        });
+        let races = self.races.iter().flat_map(|race| {
+            race.models
+                .iter()
+                .map(move |(view, m)| (ModelOwner::Race(race.id.0), view.clone(), m.clone()))
+        });
+        actors.chain(races).collect()
     }
 }
 
@@ -3650,6 +3736,9 @@ pub(crate) struct SkillForm {
     pub(crate) radius: f32,
     pub(crate) heal: u32,
     pub(crate) name: String,
+    /// 스킬창 설명·아이콘 — 표 편집기가 고치지 않아도 그대로 다시 쓴다.
+    pub(crate) description: String,
+    pub(crate) icon: Option<IconFile>,
     /// 부착 규칙·공식·새 모양 칸 (R3·K1) — 고치지 않아도 저장할 때 그대로 다시 쓴다.
     pub(crate) level: SkillRulesForm,
 }
@@ -3683,6 +3772,8 @@ impl SkillForm {
             radius: 0.0,
             heal: 0,
             name: name.to_owned(),
+            description: String::new(),
+            icon: None,
             level: SkillRulesForm::default(),
         }
     }
@@ -3740,7 +3831,18 @@ impl SkillForm {
     }
 
     pub(crate) fn display_entry(&self, id: u32) -> String {
-        format!("{id}: (name: {}),", crate::ron_patch::quote(&self.name))
+        let mut s = format!("{id}: (name: {}", crate::ron_patch::quote(&self.name));
+        if !self.description.trim().is_empty() {
+            s.push_str(&format!(
+                ", description: {}",
+                crate::ron_patch::quote(self.description.trim())
+            ));
+        }
+        if let Some(icon) = &self.icon {
+            s.push_str(&format!(", icon: Some({})", icon.to_ron()));
+        }
+        s.push_str("),");
+        s
     }
 }
 
@@ -4084,6 +4186,12 @@ pub(crate) fn table_forms(rules: &str, display: &str) -> Result<TableForms, Stri
                     radius: s.radius,
                     heal: s.heal.base(0),
                     name: d.skills.get(id).map(|l| l.name.clone()).unwrap_or_default(),
+                    description: d
+                        .skills
+                        .get(id)
+                        .map(|l| l.description.clone())
+                        .unwrap_or_default(),
+                    icon: d.skills.get(id).and_then(|l| l.icon.clone()),
                     level: SkillRulesForm {
                         classes: s.classes.clone(),
                         requires: if s.requires == ConditionFile::Always {
@@ -4713,6 +4821,11 @@ pub(crate) fn data_texts_in(root: &Path) -> Result<(String, String), String> {
     ))
 }
 
+/// 3D 모델 파일인가 (`.glb`) — 시트 자리에 적혀도 시트로 읽지 않는다.
+pub(crate) fn is_mesh_path(path: &str) -> bool {
+    path.ends_with(".glb")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4749,10 +4862,10 @@ mod tests {
 
     #[test]
     fn only_equipment_with_parts_changes_the_look() {
-        // 모자(2101)는 외형이 있는 장비, 숏소드(1101)는 파츠를 적지 않아 외형이 그대로다.
+        // 모자(2101)는 시트 외형이 있는 장비, 숏소드(1101)는 3D 장비(.glb)뿐이라 시트 외형이 없다.
         let display = crate::fixture::text("data/display.ron").replacen(
-            "2101: (name: \"모자\", color: (0.95, 0.85, 0.40)),",
-            "2101: (name: \"모자\", color: (0.95, 0.85, 0.40), parts: [(sheet: \"hat.sheet.ron\", tint: (1.0, 0.5, 0.5))]),",
+            "2101: (name: \"모자\", color: (0.95, 0.85, 0.40), parts: [",
+            "2101: (name: \"모자\", color: (0.95, 0.85, 0.40), parts: [(sheet: \"hat.sheet.ron\", tint: (1.0, 0.5, 0.5)), ",
             1,
         );
         let data = GameData::parse(crate::fixture::text("data/rules.ron"), &display).unwrap();
@@ -4760,7 +4873,7 @@ mod tests {
         // grim 장비(1201~2503)도 외형 파츠를 가진다 — 모자와 숏소드만 본다
         assert!(
             !items.iter().any(|(id, _)| *id == ItemId(1101)),
-            "숏소드는 외형이 없다"
+            "숏소드는 시트 외형이 없다 — 3D 장비는 시트로 읽지 않는다"
         );
         let hat = items
             .iter()
@@ -4774,6 +4887,32 @@ mod tests {
             .expect("판금 갑옷");
         // 상의 + 망토 — 4방향(grim)·8방향(grim_iso)판이 함께 있고 몸과 맞는 쪽이 그려진다.
         assert_eq!(plate.1.len(), 4, "판금 = (상의 + 망토) × 두 시점");
+    }
+
+    /// 3D 장비 (.glb) 는 시트가 아니고, 종족마다 자기 메쉬를 고른다.
+    #[test]
+    fn three_d_gear_is_picked_per_race() {
+        let data = GameData::parse(
+            crate::fixture::text("data/rules.ron"),
+            crate::fixture::text("data/display.ron"),
+        )
+        .unwrap();
+        assert_eq!(
+            data.item_meshes(ItemId(1201), Some(3)),
+            vec!["assets/models/starters/troll/weapon_sword.glb"]
+        );
+        assert!(
+            data.item_meshes(ItemId(1201), None).is_empty(),
+            "종족이 없으면 종족 전용 메쉬도 없다"
+        );
+        assert!(data.item_mesh_paths().iter().all(|p| is_mesh_path(p)));
+        assert!(
+            data.sprite_sources()
+                .item_parts
+                .iter()
+                .flat_map(|(_, parts)| parts)
+                .all(|p| !is_mesh_path(&p.sheet))
+        );
     }
 
     /// 새 모양 스킬 (K1) — 조준·범위·효과 목록이 읽히고, 표 편집기를 지나도 그대로 남는다.
@@ -4922,16 +5061,16 @@ mod tests {
     #[test]
     fn item_parts_are_only_for_equipment_and_carry_no_slot() {
         let potion = crate::fixture::text("data/display.ron").replacen(
-            "501: (name: \"빨간 포션\", color: (0.95, 0.30, 0.30)),",
-            "501: (name: \"빨간 포션\", color: (0.95, 0.30, 0.30), parts: [(sheet: \"a.sheet.ron\")]),",
+            "501: (name: \"빨간 포션\", color: (0.95, 0.30, 0.30), ",
+            "501: (name: \"빨간 포션\", color: (0.95, 0.30, 0.30), parts: [(sheet: \"a.sheet.ron\")], ",
             1,
         );
         let err = GameData::parse(crate::fixture::text("data/rules.ron"), &potion).unwrap_err();
         assert!(err.contains("parts 는 장비에만"), "{err}");
 
         let slotted = crate::fixture::text("data/display.ron").replacen(
-            "2101: (name: \"모자\", color: (0.95, 0.85, 0.40)),",
-            "2101: (name: \"모자\", color: (0.95, 0.85, 0.40), parts: [(sheet: \"a.sheet.ron\", slot: Some(Body))]),",
+            "2101: (name: \"모자\", color: (0.95, 0.85, 0.40), parts: [",
+            "2101: (name: \"모자\", color: (0.95, 0.85, 0.40), parts: [(sheet: \"a.sheet.ron\", slot: Some(Body)), ",
             1,
         );
         let err = GameData::parse(crate::fixture::text("data/rules.ron"), &slotted).unwrap_err();

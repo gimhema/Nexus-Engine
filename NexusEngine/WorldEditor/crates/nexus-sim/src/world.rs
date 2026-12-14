@@ -48,6 +48,11 @@ use crate::unit::{ActorType, AiKind, AiState, Unit, UnitDef};
 /// 도착 판정 거리 (m). 부동소수 오차로 경유점 바로 앞에서 멈추지 않게 한다.
 const ARRIVE_EPSILON: f32 = 1e-4;
 
+/// 스킬샷 판정 폭을 적지 않았을 때 (m) — `Area::Line` 이 아닌 방향 투사체.
+const STRAIGHT_WIDTH: f32 = 0.6;
+/// 스킬샷이 유닛에 닿는 몸 반지름 (m) — 길에서 폭의 반 + 이만큼 안이면 닿는다.
+const STRAIGHT_BODY: f32 = 0.4;
+
 /// 줍기 사거리 기본값 (m). RO 처럼 거의 발밑까지 가야 한다. [`SimWorld::set_pickup_range`] 로 바꾼다.
 pub const DEFAULT_PICKUP_RANGE: f32 = 1.5;
 
@@ -1481,6 +1486,12 @@ impl SimWorld {
         let flying = std::mem::take(&mut self.projectiles);
         let mut still = Vec::with_capacity(flying.len());
         for mut p in flying {
+            if let Some(line) = p.line {
+                if let Some(p) = self.step_straight(p, line, dt, events) {
+                    still.push(p);
+                }
+                continue;
+            }
             let Some(t) = self.unit(p.target).filter(|t| t.is_alive()) else {
                 continue;
             };
@@ -2299,6 +2310,7 @@ impl SimWorld {
                     speed,
                     pos: from,
                     prev_pos: from,
+                    line: None,
                 });
                 continue;
             }
@@ -2307,6 +2319,177 @@ impl SimWorld {
             }
         }
         Ok(())
+    }
+
+    /// `caster` 가 땅을 겨눠 `skill` 을 쓴다 (K2) — [`Intent::Cast`](crate::Intent::Cast).
+    ///
+    /// - 지점(`Aim::Point`): `at` 이 사거리 안이어야 한다. 판정 모양은 `at` 둘레.
+    /// - 방향(`Aim::Direction`): 시전자에서 `at` 쪽으로 사거리만큼. 투사체 스킬이면 **곧게 날아가
+    ///   처음 닿는 적대 유닛**에게 들어가고(스킬샷), 아니면 그 길의 판정 모양 안에 곧바로.
+    /// - 자신(`Aim::Caster`): [`attack`](Self::attack) 과 같다. 유닛 조준(`Aim::Unit`)은 `NeedsAim`.
+    ///
+    /// 고른 대상이 없으므로 효과의 `to: Target` 은 `Enemies` 로 읽는다. 판정 순서는 `attack` 과 같다.
+    pub(crate) fn cast(
+        &mut self,
+        caster: Entity,
+        skill: SkillId,
+        at: Vec2,
+        events: &mut Vec<Event>,
+    ) -> Result<(), Rejection> {
+        let def = self
+            .effective_skill(caster, skill)
+            .ok_or(Rejection::UnknownSkill)?;
+        match def.aim {
+            combat::Aim::Caster => return self.attack(caster, caster, skill, events),
+            combat::Aim::Unit => return Err(Rejection::NeedsAim),
+            combat::Aim::Point | combat::Aim::Direction => {}
+        }
+        let a = self.unit(caster).ok_or(Rejection::UnknownEntity)?;
+        if !a.is_alive() {
+            return Err(Rejection::Dead);
+        }
+        if !a.is_ready(skill, self.now) {
+            return Err(Rejection::OnCooldown);
+        }
+        if !a.has_mp(def.mp_cost) {
+            return Err(Rejection::NotEnoughMp);
+        }
+        let origin = a.pos;
+        if def.aim == combat::Aim::Point
+            && origin.distance_squared(at) > def.range * def.range + 1e-4
+        {
+            return Err(Rejection::OutOfRange);
+        }
+        if a.def.class.is_some() && a.def.basic_attack != Some(skill) && !a.knows(skill) {
+            return Err(Rejection::SkillNotLearned);
+        }
+        if a.is_stunned() {
+            return Err(Rejection::Stunned);
+        }
+        if a.is_silenced() && a.def.basic_attack != Some(skill) {
+            return Err(Rejection::Silenced);
+        }
+        let toward = (at - origin).normalize_or_zero();
+        let dir = if toward == Vec2::ZERO {
+            nexus_core::units::heading_to_dir(a.heading)
+        } else {
+            toward
+        };
+        let anchor = if def.aim == combat::Aim::Point {
+            at
+        } else {
+            origin + dir * def.range
+        };
+
+        let now = self.now;
+        let a = self.unit_mut(caster).ok_or(Rejection::UnknownEntity)?;
+        a.cooldowns.insert(skill, now + def.cooldown());
+        a.mp -= def.mp_cost;
+        a.heading = dir_to_heading(dir);
+
+        // 시전자에게 들어가는 효과는 곧바로
+        let mut on_hit = Vec::new();
+        for effect in &def.effects {
+            if effect.to == combat::Affects::Caster {
+                self.apply_skill_effect(caster, caster, skill, effect.kind, events);
+            } else {
+                on_hit.push(*effect);
+            }
+        }
+        // 스킬샷 — 곧게 날아가 처음 닿는 적에게
+        if def.aim == combat::Aim::Direction
+            && let Some(speed) = self.skill_projectiles.get(&skill).copied()
+        {
+            let width = match def.area {
+                combat::Area::Line { width } => width,
+                _ => STRAIGHT_WIDTH,
+            };
+            self.projectiles.push(combat::Projectile {
+                attacker: caster,
+                target: caster,
+                skill,
+                effects: on_hit.iter().map(|e| e.kind).collect(),
+                speed,
+                pos: origin,
+                prev_pos: origin,
+                line: Some(combat::StraightPath {
+                    dir,
+                    left: def.range,
+                    width,
+                }),
+            });
+            return Ok(());
+        }
+        // 곧바로 판정 모양 안에 — 슬롯 순서대로 (결정적)
+        let inside: Vec<Entity> = self
+            .units()
+            .filter(|(_, u)| {
+                u.is_alive() && combat::in_area(def.area, origin, anchor, dir, def.range, u.pos)
+            })
+            .map(|(e, _)| e)
+            .collect();
+        let mut hits: Vec<(Entity, combat::EffectKind)> = Vec::new();
+        for effect in &on_hit {
+            let to = if effect.to == combat::Affects::Target {
+                combat::Affects::Enemies
+            } else {
+                effect.to
+            };
+            for &e in &inside {
+                if self.affected(to, caster, caster, e) {
+                    hits.push((e, effect.kind));
+                }
+            }
+        }
+        for (e, kind) in hits {
+            self.apply_skill_effect(caster, e, skill, kind, events);
+        }
+        Ok(())
+    }
+
+    /// 곧게 날아가는 투사체 한 tick (K2) — 이번에 지나는 길에서 가장 먼저 닿는 적대 유닛에게 들어가고 사라진다.
+    /// 아무도 없으면 앞으로 가고, 사거리를 다 가면 사라진다.
+    fn step_straight(
+        &mut self,
+        mut p: combat::Projectile,
+        line: combat::StraightPath,
+        dt: f32,
+        events: &mut Vec<Event>,
+    ) -> Option<combat::Projectile> {
+        p.prev_pos = p.pos;
+        let step = (p.speed * dt).min(line.left);
+        let from = p.pos;
+        let faction = self
+            .unit(p.attacker)
+            .map_or(FactionId::NONE, |u| u.def.faction);
+        let mut first: Option<(f32, Entity)> = None;
+        for (e, u) in self.units() {
+            if e == p.attacker || !u.is_alive() || u.def.immortal || u.is_protected(self.now) {
+                continue;
+            }
+            if self.factions.get(faction, u.def.faction) != Relation::Hostile {
+                continue;
+            }
+            let d = u.pos - from;
+            let along = d.dot(line.dir).clamp(0.0, step);
+            let across = (d - line.dir * along).length();
+            if across <= line.width * 0.5 + STRAIGHT_BODY && first.is_none_or(|(b, _)| along < b) {
+                first = Some((along, e));
+            }
+        }
+        if let Some((_, e)) = first {
+            for kind in p.effects {
+                self.apply_skill_effect(p.attacker, e, p.skill, kind, events);
+            }
+            return None;
+        }
+        p.pos = from + line.dir * step;
+        let left = line.left - step;
+        if left <= 1e-4 {
+            return None;
+        }
+        p.line = Some(combat::StraightPath { left, ..line });
+        Some(p)
     }
 
     /// 효과의 대상 필터 (K1, [`combat::Affects`]) — `e` 가 판정 모양 안의 유닛일 때.

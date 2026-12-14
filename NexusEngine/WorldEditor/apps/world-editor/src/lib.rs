@@ -31,6 +31,7 @@ mod edit;
 mod fixture;
 mod game_data;
 mod grid;
+pub mod icon_art;
 mod launcher;
 mod level;
 mod level_editor;
@@ -120,6 +121,9 @@ const NPC_SCREEN: &str = "npc";
 const CRAFT_SCREEN: &str = "craft";
 /// 캐릭터 창 (T2) — 스탯·장비·가방·스킬·퀘스트.
 const CHARACTER_SCREEN: &str = "character";
+/// 스킬창 (K) · 특성창 (T).
+const SKILLS_SCREEN: &str = "skills";
+const TRAITS_SCREEN: &str = "traits";
 /// 캐릭터 만들기 화면 (C3) — `Customize` 버튼이 띄운다.
 const CUSTOMIZE_SCREEN: &str = "customize";
 
@@ -177,6 +181,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
     let dir = project::enter(&project::for_game()?)?;
     let config = WindowConfig {
         title: project::name_of(&dir),
+        icon: Some((icon_art::rgba(icon_art::IconKind::Game, 64), 64)),
         ..WindowConfig::default()
     };
     let editor = Editor {
@@ -191,7 +196,10 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
 
 /// 에디터를 실행한다.
 pub fn run_editor() -> Result<(), Box<dyn std::error::Error>> {
-    let mut config = WindowConfig::default();
+    let mut config = WindowConfig {
+        icon: Some((icon_art::rgba(icon_art::IconKind::Editor, 64), 64)),
+        ..WindowConfig::default()
+    };
     let mut editor = Editor::default();
 
     // 지정된 프로젝트(인자·환경변수·작업 디렉터리)를 열고, 없거나 못 열면 프로젝트 브라우저로.
@@ -271,6 +279,8 @@ struct Editor {
     sprites: Option<SpriteLibrary>,
     /// 3D 모델 — 시점마다 시트 대신 그리는 것 (`models.rs`). 렌더러 초기화 후에 올라간다.
     models: ModelLibrary,
+    /// 이번 프레임 관절 묶음 — 스킨 모델의 자세. `commands` 와 함께 렌더러로 간다.
+    joints: Vec<nexus_core::Mat4>,
     /// 지형 그림(타일 아트·건물). 렌더러 초기화 후에 올라간다. 실패하면 비어 있다.
     terrain: Terrain,
     /// 화면(UI) — 테마와 화면 파일들 (P5·P7). 렌더러 초기화 후에 올라간다.
@@ -380,6 +390,7 @@ impl Default for Editor {
             commands: Vec::new(),
             sprites: None,
             models: ModelLibrary::default(),
+            joints: Vec::new(),
             terrain: Terrain::default(),
             screens: Screens::default(),
             show_items: false,
@@ -1574,6 +1585,31 @@ impl Editor {
                     play.craft_selected();
                 }
             }
+            Action::PickSkill(i) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.pick_skill(i as usize);
+                }
+            }
+            Action::PickTrait(i) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.pick_trait(i as usize);
+                }
+            }
+            Action::PickHotbar(i) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.pick_hotbar(i as usize);
+                }
+            }
+            Action::ScrollGrid { source, row } => {
+                if let Some(play) = self.play.as_mut() {
+                    play.scroll_grid(source, row);
+                }
+            }
+            Action::EquipSkill => {
+                if let Some(play) = self.play.as_mut() {
+                    play.equip_picked_skill();
+                }
+            }
             Action::Customize { class, level } => {
                 self.settle_creation();
                 let race = self
@@ -1590,11 +1626,16 @@ impl Editor {
                 match loaded {
                     // 종족을 골랐는데 그 종족의 외형 템플릿이 아직 없다 — 액터 기본 그림으로 바로 시작한다.
                     Ok(None) => {
-                        let name = race.map(|r| r.name).unwrap_or_default();
-                        self.notify(
-                            format!("{name} — 외형 애셋이 아직 없어 기본 모습으로 시작합니다"),
-                            false,
-                        );
+                        // 3D 모델이 있는 종족은 꾸미기 없이 그 모델로 시작한다 (알릴 것이 없다)
+                        if let Some(r) = race.filter(|r| r.models.is_empty()) {
+                            self.notify(
+                                format!(
+                                    "{} — 외형 애셋이 아직 없어 기본 모습으로 시작합니다",
+                                    r.name
+                                ),
+                                false,
+                            );
+                        }
                         self.new_game = Some(ClassId(class));
                         self.open_level(&level);
                     }
@@ -1658,7 +1699,7 @@ impl Editor {
             .play
             .as_ref()
             .zip(self.sprites.as_ref())
-            .and_then(|(p, s)| p.player_preview(s));
+            .and_then(|(p, s)| p.player_preview(s, &self.models));
         // 새 게임 — 진영·종족 목록과 고른 것의 글.
         let factions = self.faction_choices();
         let races = self.race_choices();
@@ -1743,8 +1784,25 @@ impl Editor {
             absent: creator.absent_categories(),
             ..Default::default()
         };
-        let sprites = self.sprites.as_ref()?;
         let look = creator.resolved()?;
+        // 3D 템플릿 — 몸·파츠 메쉬를 네 방향(정면·오른쪽·등·왼쪽)으로, 제자리 걷기
+        if creator.is_mesh() {
+            let Some(body) = self.models.path(&look.body) else {
+                return Some(view);
+            };
+            view.meshes = std::iter::once((body.mesh, look.skin))
+                .chain(
+                    look.parts
+                        .iter()
+                        .filter_map(|p| Some((self.models.path(&p.sheet)?.mesh, p.tint))),
+                )
+                .collect();
+            view.pose = body.pose_at(nexus_assets::AnimState::Walk, self.ticks as f32 * 0.05);
+            view.height = body.height;
+            view.headings = vec![0.0, FRAC_PI_2, PI, -FRAC_PI_2];
+            return Some(view);
+        }
+        let sprites = self.sprites.as_ref()?;
         let Some((body, skin, parts)) = sprites.look_parts(&look, &[], None) else {
             return Some(view);
         };
@@ -1777,7 +1835,29 @@ impl Editor {
             return;
         };
         let mut warnings = Vec::new();
-        sprites.ensure_sheets(renderer, paths.iter().map(String::as_str), &mut warnings);
+        // 3D 외형(.glb)은 모델로, 나머지는 시트로. 3D 외형이면 입을 수 있는 3D 장비도 같이 올린다.
+        let (meshes, sheets): (Vec<&String>, Vec<&String>) =
+            paths.iter().partition(|p| game_data::is_mesh_path(p));
+        if !meshes.is_empty() {
+            let items = self
+                .data
+                .as_ref()
+                .map(GameData::item_mesh_paths)
+                .unwrap_or_default();
+            self.models.ensure(
+                renderer,
+                meshes
+                    .into_iter()
+                    .map(String::as_str)
+                    .chain(items.iter().map(String::as_str)),
+                &mut warnings,
+            );
+        }
+        sprites.ensure_sheets(
+            renderer,
+            sheets.into_iter().map(String::as_str),
+            &mut warnings,
+        );
         // 램프 시트는 고른 색으로 칠해 올린다 — 시트가 올라간 뒤에
         for look in [
             self.making.as_ref().and_then(|(c, ..)| c.resolved()),
@@ -1795,16 +1875,21 @@ impl Editor {
 
     /// 캐릭터 창을 열고 닫는다 (T2) — 플레이 중에만.
     fn toggle_character(&mut self) {
+        self.toggle_screen(CHARACTER_SCREEN);
+    }
+
+    /// 플레이 중에 띄우는 창(캐릭터·스킬·특성)을 열고 닫는다.
+    fn toggle_screen(&mut self, id: &str) {
         if self.play.is_none() {
             return;
         }
         let Some(shell) = self.shell.as_mut() else {
             return;
         };
-        if shell.screens.iter().skip(1).any(|s| s == CHARACTER_SCREEN) {
-            shell.screens.retain(|s| s != CHARACTER_SCREEN);
+        if shell.screens.iter().skip(1).any(|s| s == id) {
+            shell.screens.retain(|s| s != id);
         } else {
-            shell.push(CHARACTER_SCREEN);
+            shell.push(id);
         }
     }
 
@@ -1955,6 +2040,12 @@ impl Editor {
         if let Some(fusion) = actions.fuse {
             session.fuse(fusion);
         }
+        // 조준 마커가 따라갈 땅
+        session.set_cursor(
+            pointer
+                .filter(|p| p.over_viewport && !grabbed)
+                .and_then(|p| p.world),
+        );
         if let Some(at) = pointer
             .filter(|p| p.over_viewport && !grabbed)
             .and_then(|p| p.world)
@@ -1981,6 +2072,10 @@ impl Editor {
     fn toggle_pause(&mut self) {
         // 로딩 중에는 일시정지하지 않는다 — 아직 그 레벨에 들어가지 않았다.
         if self.pending_level.is_some() {
+            return;
+        }
+        // 스킬을 겨누는 중이면 Esc 는 겨누기를 그만둔다
+        if self.play.as_mut().is_some_and(PlaySession::cancel_aim) {
             return;
         }
         let pause = self
@@ -2115,6 +2210,12 @@ impl Editor {
         }
         if actions.toggle_character {
             self.toggle_character();
+        }
+        if actions.toggle_skills {
+            self.toggle_screen(SKILLS_SCREEN);
+        }
+        if actions.toggle_traits {
+            self.toggle_screen(TRAITS_SCREEN);
         }
         if actions.toggle_items {
             self.show_items = !self.show_items;
@@ -2429,6 +2530,8 @@ impl Editor {
             }
             Step::ToggleItems => self.show_items = !self.show_items,
             Step::Character => self.toggle_character(),
+            Step::SkillWindow => self.toggle_screen(SKILLS_SCREEN),
+            Step::TraitWindow => self.toggle_screen(TRAITS_SCREEN),
             Step::Skill(key) => {
                 if let Some(play) = self.play.as_mut() {
                     play.use_skill(key);
@@ -2633,6 +2736,7 @@ impl Editor {
     /// 이번 프레임에 그릴 씬 명령을 쌓는다. `alpha` 는 두 시뮬레이션 tick 사이의 보간 계수.
     fn build_commands(&mut self, viewport: Option<[u32; 4]>, alpha: f32) {
         self.commands.clear();
+        self.joints.clear();
         self.commands
             .push(RenderCommand::Clear { color: CLEAR_COLOR });
         if let Some([x, y, width, height]) = viewport {
@@ -2992,7 +3096,14 @@ impl Editor {
         }
         play.build_raised_items(px, &mut self.commands);
         if let Some(sprites) = &self.sprites {
-            play.build_objects(alpha, px, sprites, &self.models, &mut self.commands);
+            play.build_objects(
+                alpha,
+                px,
+                sprites,
+                &self.models,
+                &mut self.joints,
+                &mut self.commands,
+            );
         }
 
         self.commands
@@ -3001,6 +3112,8 @@ impl Editor {
         if let Some(b) = &backdrop {
             backdrop::fog(height_map, &self.camera, b, 0.0, &mut self.commands);
         }
+        // 스킬 조준 마커 (K2) — 직선 띠·장판 원, 땅을 따라.
+        play.build_aim_marker(px, &mut self.commands);
         // 시트가 없으면(로드 실패) 기본 칸 높이 48px 를 기준으로 막대를 띄운다.
         play.build_overlay(
             alpha,
@@ -3042,6 +3155,16 @@ impl Editor {
             return;
         }
         let mut values = self.screen_values(self.show_items || editing);
+        // 3D 미리보기의 자세를 이번 프레임 관절 묶음에 붙인다
+        for look in [values.look.as_mut(), values.player.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if !look.pose.is_empty() {
+                look.joints = u32::try_from(self.joints.len()).ok();
+                self.joints.append(&mut look.pose);
+            }
+        }
         if let Some(p) = &self.pending_level {
             values.loading = (p.elapsed.as_millis() as u32, p.min.as_millis() as u32);
         }
@@ -3370,9 +3493,10 @@ impl Editor {
         self.texture_carry.apply_to(&mut frame);
         let mut ui_frame = Some(frame);
         self.commands.clear();
+        self.joints.clear();
         self.schedule_capture();
         if let Some(renderer) = self.renderer.as_mut()
-            && let Err(e) = draw(renderer, &self.commands, &mut ui_frame)
+            && let Err(e) = draw(renderer, &self.commands, &self.joints, &mut ui_frame)
         {
             eprintln!("프레임 스킵: {e}");
         }
@@ -3487,6 +3611,7 @@ impl App for Editor {
         let mut travel = None;
         if let Some(play) = self.play.as_mut().filter(|_| !paused) {
             play.tick(dt, self.sprites.as_ref());
+            play.advance_models(dt, &self.models);
             travel = play.take_travel();
             // 스크립트 오류는 콘솔만이 아니라 상태 바에도 — 창만 보는 사람도 알 수 있게.
             let sounds = play.take_sounds();
@@ -3565,7 +3690,7 @@ impl App for Editor {
         self.schedule_capture();
 
         if let Some(renderer) = self.renderer.as_mut()
-            && let Err(e) = draw(renderer, &self.commands, &mut ui_frame)
+            && let Err(e) = draw(renderer, &self.commands, &self.joints, &mut ui_frame)
         {
             eprintln!("프레임 스킵: {e}");
         }
@@ -3714,6 +3839,19 @@ pub(crate) fn push_ring(
     color: [f32; 4],
     out: &mut Vec<RenderCommand>,
 ) {
+    push_ring_at(center, radius, thick, 0.0, depth_bias, color, out);
+}
+
+/// [`push_ring`] 을 높이 `z`(m) 의 땅에.
+pub(crate) fn push_ring_at(
+    center: Vec2,
+    radius: f32,
+    thick: f32,
+    z: f32,
+    depth_bias: f32,
+    color: [f32; 4],
+    out: &mut Vec<RenderCommand>,
+) {
     const SEGMENTS: usize = 40;
     let at = |i: usize| {
         #[allow(clippy::cast_precision_loss)]
@@ -3721,7 +3859,7 @@ pub(crate) fn push_ring(
         center + Vec2::new(a.cos(), a.sin()) * radius
     };
     for i in 0..SEGMENTS {
-        push_segment(at(i), at(i + 1), thick, depth_bias, color, out);
+        push_segment_at(at(i), at(i + 1), thick, z, depth_bias, color, out);
     }
 }
 
@@ -3767,6 +3905,19 @@ pub(crate) fn push_segment(
     color: [f32; 4],
     out: &mut Vec<RenderCommand>,
 ) {
+    push_segment_at(a, b, thick, 0.0, depth_bias, color, out);
+}
+
+/// [`push_segment`] 을 높이 `z`(m) 의 땅에 — 아이소 언덕 위.
+pub(crate) fn push_segment_at(
+    a: Vec2,
+    b: Vec2,
+    thick: f32,
+    z: f32,
+    depth_bias: f32,
+    color: [f32; 4],
+    out: &mut Vec<RenderCommand>,
+) {
     let d = b - a;
     let len = d.length();
     if len <= f32::EPSILON {
@@ -3777,7 +3928,7 @@ pub(crate) fn push_segment(
         // 양 끝을 굵기의 절반씩 늘려 꺾이는 곳(촉)에 틈이 생기지 않게 한다
         size: Vec2::new(len + thick, thick),
         rotation: units::dir_to_heading(d),
-        z: 0.0,
+        z,
         depth_bias,
         color,
         uv: UvRect::FULL,
@@ -3814,12 +3965,14 @@ fn generated_world(
 fn draw(
     renderer: &mut WgpuRenderer,
     commands: &[RenderCommand],
+    joints: &[nexus_core::Mat4],
     ui: &mut Option<UiFrame>,
 ) -> Result<(), RenderError> {
     // 최소화·가려짐 상태는 오류가 아니라 정상적인 건너뛰기다.
     if renderer.begin_frame()? == FrameStatus::Skipped {
         return Ok(());
     }
+    renderer.set_joints(joints)?;
     for &cmd in commands {
         renderer.submit(cmd)?;
     }

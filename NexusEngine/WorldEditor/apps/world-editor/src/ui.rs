@@ -180,6 +180,9 @@ pub(crate) struct UiActions {
     pub(crate) toggle_items: bool,
     /// 캐릭터 창 열고 닫기 (T2, C 키).
     pub(crate) toggle_character: bool,
+    /// 스킬창 (K) · 특성창 (T) 열고 닫기.
+    pub(crate) toggle_skills: bool,
+    pub(crate) toggle_traits: bool,
     /// 단축키 스킬 (숫자키 1~9, 플레이 중) — 1부터 센다.
     pub(crate) skill_key: Option<usize>,
     /// 횡스크롤 키보드 (플레이 중) — 걷기(←/→, A/D) · 사다리(↑/↓, W/S) 는 -1·0·1, 점프(Space·Alt)는 이번에 눌렸나.
@@ -1230,6 +1233,8 @@ fn shortcuts(ui: &mut egui::Ui, model: &UiModel<'_>, actions: &mut UiActions) {
         actions.toggle_play |= i.key_pressed(Key::F5);
         actions.toggle_items |= i.key_pressed(Key::I);
         actions.toggle_character |= i.key_pressed(Key::C) && !i.modifiers.command;
+        actions.toggle_skills |= i.key_pressed(Key::K) && !i.modifiers.command;
+        actions.toggle_traits |= i.key_pressed(Key::T) && !i.modifiers.command;
         if model.play.is_some() {
             const DIGITS: [Key; 9] = [
                 Key::Num1,

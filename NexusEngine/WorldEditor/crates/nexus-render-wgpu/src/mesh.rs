@@ -20,10 +20,12 @@ pub(crate) struct GpuVertex {
     pos: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
+    joint: [u32; 4],
+    weight: [f32; 4],
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<GpuVertex>() == 32);
+    assert!(core::mem::size_of::<GpuVertex>() == 64);
 };
 
 /// 조각 하나의 인스턴스 값 — 셰이더 `Instance`.
@@ -35,10 +37,12 @@ pub(crate) struct MeshInstance {
     shade: [f32; 4],
     outline: [f32; 4],
     params: [f32; 4],
+    /// x = 관절 묶음 안 시작, y = 1 이면 스킨.
+    skin: [f32; 4],
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<MeshInstance>() == 128);
+    assert!(core::mem::size_of::<MeshInstance>() == 144);
 };
 
 /// 올라간 메쉬.
@@ -65,6 +69,12 @@ pub(crate) struct MeshDraw {
     /// 층의 깊이 구간.
     pub(crate) span: [f32; 2],
     pub(crate) lit: f32,
+    /// 선형 물감 색 — 물들이는 조각에만.
+    pub(crate) dye: [f32; 4],
+    /// 관절 묶음 안 시작 (스킨 메쉬).
+    pub(crate) joints: Option<u32>,
+    /// 화면 좌표(UI) 메쉬인가.
+    pub(crate) screen: bool,
 }
 
 /// 메쉬를 검사하고 올린다.
@@ -94,6 +104,8 @@ pub(crate) fn upload(device: &wgpu::Device, desc: &MeshDesc<'_>) -> Result<GpuMe
             pos: v.pos,
             normal: v.normal,
             uv: v.uv,
+            joint: v.joints.map(u32::from),
+            weight: v.weights,
         })
         .collect();
     let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -120,7 +132,12 @@ pub(crate) fn instance(
     outline_m: f32,
     linear: impl Fn([f32; 4]) -> [f32; 4],
 ) -> MeshInstance {
-    let tint = draw.tint;
+    let tint = if part.dyed {
+        let (a, b) = (draw.tint, draw.dye);
+        [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]]
+    } else {
+        draw.tint
+    };
     let mul = |a: [f32; 4], b: [f32; 4]| [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]];
     let base = mul(linear(part.color), tint);
     let [sr, sg, sb, _] = mul(
@@ -140,8 +157,19 @@ pub(crate) fn instance(
         shade: [sr, sg, sb, if part.unlit { 1.0 } else { 0.0 }],
         outline: [or, og, ob, outline_m],
         params: [draw.span[0], draw.span[1], draw.lit, cutoff],
+        skin: {
+            let depth = if draw.screen { SCREEN_DEPTH_SCALE } else { 1.0 };
+            let screen = if draw.screen { 1.0 } else { 0.0 };
+            match draw.joints {
+                Some(first) => [first as f32, 1.0, depth, screen],
+                None => [0.0, 0.0, depth, screen],
+            }
+        },
     }
 }
+
+/// 화면 좌표 메쉬의 z(픽셀)를 투영 깊이 범위(±1)에 넣는 배율 — 깊이 ±1000 픽셀까지.
+const SCREEN_DEPTH_SCALE: f32 = 1.0 / 1024.0;
 
 /// 메쉬 파이프라인 넷.
 #[derive(Debug)]
@@ -159,6 +187,7 @@ impl MeshPipelines {
         depth: wgpu::TextureFormat,
         camera_layout: &wgpu::BindGroupLayout,
         texture_layout: &wgpu::BindGroupLayout,
+        joints_layout: &wgpu::BindGroupLayout,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nexus-mesh-shader"),
@@ -166,13 +195,19 @@ impl MeshPipelines {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nexus-mesh-layout"),
-            bind_group_layouts: &[Some(camera_layout), Some(texture_layout)],
+            bind_group_layouts: &[
+                Some(camera_layout),
+                Some(texture_layout),
+                Some(joints_layout),
+            ],
             immediate_size: 0,
         });
         let vertex_attrs = wgpu::vertex_attr_array![
             0 => Float32x3, // pos
             1 => Float32x3, // normal
             2 => Float32x2, // uv
+            11 => Uint32x4,  // joint
+            12 => Float32x4, // weight
         ];
         let instance_attrs = wgpu::vertex_attr_array![
             3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, // model
@@ -180,6 +215,7 @@ impl MeshPipelines {
             8 => Float32x4,  // shade
             9 => Float32x4,  // outline
             10 => Float32x4, // params
+            13 => Float32x4, // skin
         ];
         let buffers = [
             Some(wgpu::VertexBufferLayout {
@@ -342,6 +378,7 @@ mod tests {
             unlit: false,
             double_sided,
             outline: outline.then_some([0.0; 3]),
+            dyed: false,
         }
     }
 

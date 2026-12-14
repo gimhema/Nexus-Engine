@@ -147,8 +147,37 @@ const INITIAL_INSTANCE_CAPACITY: usize = 4096;
 /// 메쉬 조각 인스턴스 버퍼 초기 용량.
 const INITIAL_MESH_INSTANCES: usize = 256;
 
+/// 화면 좌표 메쉬의 깊이 구간 — 화면 공간 기준(`SCREEN_DEPTH`)보다 앞.
+const SCREEN_MESH_DEPTH: (f32, f32) = (0.01, 0.2);
+
 /// 메쉬 외곽선 두께 (화면 픽셀).
 const OUTLINE_PX: f32 = 1.0;
+
+/// 관절 묶음 초기 용량 (행렬 수).
+const INITIAL_JOINTS: usize = 256;
+
+/// 관절 묶음 저장 버퍼와 그 묶음을 만든다.
+fn joints_storage(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    capacity: usize,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nexus-joints"),
+        size: (capacity.max(1) * 64) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nexus-joints"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }],
+    });
+    (buffer, group)
+}
 
 /// GPU 로 넘어가는 쿼드 인스턴스. WGSL `Instance` 구조체와 레이아웃이 일치해야 한다.
 #[repr(C)]
@@ -407,6 +436,8 @@ struct Frame {
     batches: Vec<Batch>,
     /// 이번 프레임에 그릴 메쉬 — 제출 순서대로 배치 사이에 끼어 그려진다.
     meshes: Vec<mesh::MeshDraw>,
+    /// 이번 프레임 관절 묶음 (`set_joints`).
+    joints: Vec<Mat4>,
     /// 이번 프레임 조명 — `SetLighting` 이 없으면 꺼짐.
     lighting: Option<Lighting>,
     lights: Vec<PointLight>,
@@ -505,6 +536,11 @@ pub struct WgpuRenderer {
     /// 메쉬 조각 인스턴스 — 프레임마다 다시 채운다.
     mesh_instance_buffer: wgpu::Buffer,
     mesh_instance_capacity: usize,
+    /// 스킨 관절 묶음 (저장 버퍼, 그룹 2) — 프레임마다 다시 채운다.
+    joints_layout: wgpu::BindGroupLayout,
+    joints_buffer: wgpu::Buffer,
+    joints_bind_group: wgpu::BindGroup,
+    joints_capacity: usize,
     depth_view: wgpu::TextureView,
 
     frame: Option<Frame>,
@@ -802,12 +838,28 @@ impl WgpuRenderer {
         );
         // 컷아웃은 블렌딩을 끈다 — discard 로 이미 구멍을 뚫었으므로 섞을 것이 없다.
         let pipeline_cutout = make_pipeline("nexus-quad-cutout", "fs_cutout", None);
+        let joints_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nexus-joints-layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let (joints_buffer, joints_bind_group) =
+            joints_storage(&device, &joints_layout, INITIAL_JOINTS);
         let mesh_pipelines = mesh::MeshPipelines::new(
             &device,
             config.format,
             DEPTH_FORMAT,
             &camera_layout,
             &texture_layout,
+            &joints_layout,
         );
         let mesh_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("nexus-mesh-instances"),
@@ -877,6 +929,10 @@ impl WgpuRenderer {
             meshes: Vec::new(),
             mesh_instance_buffer,
             mesh_instance_capacity: INITIAL_MESH_INSTANCES,
+            joints_layout,
+            joints_buffer,
+            joints_bind_group,
+            joints_capacity: INITIAL_JOINTS,
             depth_view,
             frame: None,
             last_quad_count: 0,
@@ -1073,6 +1129,7 @@ impl Renderer for WgpuRenderer {
             quads: Vec::new(),
             batches: Vec::new(),
             meshes: Vec::new(),
+            joints: Vec::new(),
             lighting: None,
             lights: Vec::new(),
             #[cfg(feature = "ui")]
@@ -1104,6 +1161,16 @@ impl Renderer for WgpuRenderer {
             .map_err(|_| RenderError::MeshFailed(String::from("메쉬 수가 u32 를 넘음")))?;
         self.meshes.push(Some(gpu));
         Ok(MeshId::from_index(index))
+    }
+
+    fn set_joints(&mut self, joints: &[Mat4]) -> Result<(), RenderError> {
+        let frame = self
+            .frame
+            .as_mut()
+            .ok_or(RenderError::InvalidFrameState("프레임이 열려 있지 않음"))?;
+        frame.joints.clear();
+        frame.joints.extend_from_slice(joints);
+        Ok(())
     }
 
     fn unload_mesh(&mut self, mesh: MeshId) -> Result<(), RenderError> {
@@ -1260,18 +1327,29 @@ impl Renderer for WgpuRenderer {
                 mesh,
                 transform,
                 tint,
+                joints,
+                dye,
             } => {
                 // 푼(없는) 메쉬는 그리지 않는다 — 텍스처처럼 대신 그릴 것이 없다.
                 // 화면 좌표(HUD)에는 메쉬를 그리지 않는다.
-                if mesh_alive(mesh) && !frame.space.is_screen() {
-                    let (o, s) = frame.space.depth_span(frame.layer);
+                if mesh_alive(mesh) {
+                    // 화면 좌표(UI 미리보기) 메쉬는 HUD 보다 앞의 자기 구간에서 실제 깊이로 가린다
+                    let screen = frame.space.is_screen();
+                    let (o, s) = if screen {
+                        SCREEN_MESH_DEPTH
+                    } else {
+                        frame.space.depth_span(frame.layer)
+                    };
                     let lit = frame.lit();
                     frame.push_mesh(mesh::MeshDraw {
                         mesh: mesh.index(),
                         transform,
                         tint: linear_rgba(tint),
+                        dye: linear_rgba(dye),
                         span: [o, s],
                         lit,
+                        joints,
+                        screen,
                     });
                 }
             }
@@ -1328,6 +1406,24 @@ impl Renderer for WgpuRenderer {
             self.ensure_instance_capacity(frame.quads.len());
             self.queue
                 .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&frame.quads));
+        }
+
+        // ── 스킨 관절 묶음 ───────────────────────────────────────────────────
+        if !frame.joints.is_empty() {
+            if frame.joints.len() > self.joints_capacity {
+                let mut cap = self.joints_capacity.max(1);
+                while cap < frame.joints.len() {
+                    cap *= 2;
+                }
+                let (buffer, group) = joints_storage(&self.device, &self.joints_layout, cap);
+                self.joints_buffer = buffer;
+                self.joints_bind_group = group;
+                self.joints_capacity = cap;
+            }
+            let cols: Vec<[[f32; 4]; 4]> =
+                frame.joints.iter().map(Mat4::to_cols_array_2d).collect();
+            self.queue
+                .write_buffer(&self.joints_buffer, 0, bytemuck::cast_slice(&cols));
         }
 
         // ── 메쉬 조각 인스턴스 ───────────────────────────────────────────────
@@ -1463,6 +1559,7 @@ impl Renderer for WgpuRenderer {
                         let plan = &mesh_plans[batch.start as usize];
                         let draw = &frame.meshes[batch.start as usize];
                         if let Some(Some(gpu)) = self.meshes.get(draw.mesh as usize) {
+                            pass.set_bind_group(2, &self.joints_bind_group, &[]);
                             pass.set_vertex_buffer(0, gpu.vertex_slice());
                             pass.set_vertex_buffer(1, self.mesh_instance_buffer.slice(..));
                             pass.set_index_buffer(gpu.index_slice(), wgpu::IndexFormat::Uint32);

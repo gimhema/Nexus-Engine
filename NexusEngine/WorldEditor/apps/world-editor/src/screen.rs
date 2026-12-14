@@ -175,6 +175,11 @@ pub(crate) const PLACEHOLDERS: &[&str] = &[
     // 제작 창 — 고른 레시피.
     "recipe_name",
     "recipe_info",
+    // 스킬창·특성창 — 고른 것.
+    "skill_name",
+    "skill_info",
+    "trait_name",
+    "trait_info",
 ];
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -513,7 +518,15 @@ pub(crate) enum WidgetKind {
     /// 가방 칸 격자 — 보고 있는 가방([`Action::BagTab`])의 칸을 **칸 번호 그대로** `columns × rows` 만큼,
     /// 오른쪽 스크롤 막대로 줄을 내린다. 칸을 누르면 쓰거나 입고([`Action::BagCell`]), 올리면 이름이 뜬다.
     /// `size` 가 없으면 칸 수에 맞춘다(칸 20 UI 픽셀).
-    ItemGrid { columns: u32, rows: u32 },
+    ///
+    /// `source` 로 다른 칸을 볼 수도 있다 — 스킬창의 보유 스킬·특성창의 특성·스킬 장착 칸(단축키). 그때 칸을 누르면
+    /// 그 칸을 **고른다**(고른 칸은 밝게, [`WidgetKind::PickedIcon`]·`{skill_*}`·`{trait_*}` 이 그것을 보인다).
+    ItemGrid {
+        columns: u32,
+        rows: u32,
+        #[serde(default, skip_serializing_if = "GridSource::is_bag")]
+        source: GridSource,
+    },
     /// 장비 칸 하나 — 그 자리에 입은 아이템. 누르면 벗는다([`Action::EquipCell`]). 비었으면 자리 이름이 흐리게.
     /// 장비창 모양은 이 칸들을 어디에 두느냐다 — 데이터. `size` 가 없으면 22×22.
     EquipSlot {
@@ -526,6 +539,40 @@ pub(crate) enum WidgetKind {
     PlayerPreview,
     /// 제작 창에서 고른 레시피의 결과물 아이콘. `size` 가 없으면 40×40.
     RecipeIcon,
+    /// 스킬창·특성창에서 고른 칸의 아이콘을 크게. `size` 가 없으면 40×40.
+    PickedIcon { source: GridSource },
+}
+
+/// 칸 격자가 보는 칸 (스킬·특성 창).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum GridSource {
+    /// 보고 있는 가방 — 기본.
+    #[default]
+    Bag,
+    /// 가진 스킬 (기본 공격 빼고).
+    Skills,
+    /// 특성 (숨은 특성은 얻은 뒤에).
+    Traits,
+    /// 스킬 장착 칸 — 단축키 1~9.
+    Hotbar,
+}
+
+impl GridSource {
+    pub(crate) const ALL: [Self; 4] = [Self::Bag, Self::Skills, Self::Traits, Self::Hotbar];
+
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde 가 참조로 넘긴다
+    fn is_bag(&self) -> bool {
+        *self == Self::Bag
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Bag => "가방",
+            Self::Skills => "보유 스킬",
+            Self::Traits => "특성",
+            Self::Hotbar => "스킬 장착 칸",
+        }
+    }
 }
 
 fn is_zero_u8(v: &u8) -> bool {
@@ -720,6 +767,7 @@ impl WidgetKind {
             Self::EquipSlot { .. } => "장비 칸",
             Self::PlayerPreview => "플레이어 모습",
             Self::RecipeIcon => "레시피 아이콘",
+            Self::PickedIcon { .. } => "고른 칸 아이콘",
         }
     }
 
@@ -816,6 +864,16 @@ pub(crate) enum Action {
     EquipCell { slot: SlotName, index: u8 },
     /// 제작 창에서 고른 레시피를 한 번 만든다.
     Craft,
+    /// 스킬창 — 보유 스킬 칸을 고른다 (칸 번호).
+    PickSkill(u32),
+    /// 특성창 — 특성 칸을 고른다.
+    PickTrait(u32),
+    /// 스킬창 — 장착 칸(단축키 칸)을 고른다.
+    PickHotbar(u32),
+    /// 스킬·특성 칸 격자를 그 줄까지 내린다.
+    ScrollGrid { source: GridSource, row: u32 },
+    /// 고른 스킬을 고른 장착 칸에 (칸을 고르지 않았으면 첫 빈 칸에).
+    EquipSkill,
     /// 아무것도 하지 않는다 — 배치만 해 두는 버튼.
     None,
 }
@@ -843,6 +901,11 @@ impl Action {
             Self::BagCell(_) => "가방 칸",
             Self::EquipCell { .. } => "장비 칸",
             Self::Craft => "제작하기",
+            Self::PickSkill(_) => "스킬 고르기",
+            Self::PickTrait(_) => "특성 고르기",
+            Self::PickHotbar(_) => "장착 칸 고르기",
+            Self::ScrollGrid { .. } => "칸 스크롤",
+            Self::EquipSkill => "스킬 장착",
             Self::None => "없음",
         }
     }
@@ -913,6 +976,14 @@ pub(crate) struct Values {
     pub(crate) look: Option<LookView>,
     /// 인벤토리 칸 창 — 보고 있는 가방.
     pub(crate) bag: BagValues,
+    /// 스킬창 — 보유 스킬 칸과 고른 것.
+    pub(crate) skill_grid: BagValues,
+    /// 특성창 — 특성 칸과 고른 것.
+    pub(crate) trait_grid: BagValues,
+    /// 스킬창의 장착 칸 — 단축키 1~9.
+    pub(crate) hotbar_grid: BagValues,
+    /// 스킬창·특성창의 고른 것의 글 (`{skill_name}` `{skill_info}` `{trait_name}` `{trait_info}`).
+    pub(crate) picked: PickedTexts,
     /// 장비 칸 — 자리마다.
     pub(crate) equipped: Vec<EquipValue>,
     /// 플레이어의 지금 모습 (장비창 가운데) — 앞모습 하나. 그리는 쪽(에디터)이 채운다.
@@ -933,6 +1004,15 @@ pub(crate) struct LookView {
     pub(crate) texts: Vec<(String, String)>,
     /// 고른 템플릿에 없는 분류 — [`Show::LookRow`] 줄을 숨긴다.
     pub(crate) absent: Vec<String>,
+    /// 3D 미리보기 — 같은 관절 묶음으로 겹쳐 그릴 메쉬 `(메쉬, 물감 색)`. 비면 시트(`views`)로 그린다.
+    pub(crate) meshes: Vec<(nexus_render::MeshId, [f32; 4])>,
+    /// 그 자세의 관절 행렬 — 그리기 전에 프레임 관절 묶음에 붙이고 `joints` 에 자리를 적는다.
+    pub(crate) pose: Vec<nexus_core::Mat4>,
+    pub(crate) joints: Option<u32>,
+    /// 모델 키 (m) — 칸에 맞출 배율.
+    pub(crate) height: f32,
+    /// 그릴 방향들 (라디안, 0 = 정면).
+    pub(crate) headings: Vec<f32>,
 }
 
 /// NPC 창 값 (R4b).
@@ -998,6 +1078,17 @@ pub(crate) struct BagValues {
     pub(crate) tab: BagTab,
     pub(crate) scroll: u32,
     pub(crate) cells: Vec<Option<ItemCell>>,
+    /// 고른 칸 (스킬·특성·장착 칸) — 밝게 그린다.
+    pub(crate) selected: Option<usize>,
+}
+
+/// 스킬창·특성창에서 고른 것의 이름과 설명.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PickedTexts {
+    pub(crate) skill_name: String,
+    pub(crate) skill_info: String,
+    pub(crate) trait_name: String,
+    pub(crate) trait_info: String,
 }
 
 /// 장비 칸 하나 — 칸 이름과 입은 것.
@@ -1054,6 +1145,10 @@ impl Values {
             lists: play.list_values(),
             look: None,
             bag: play.bag_values(),
+            skill_grid: play.skill_grid(),
+            trait_grid: play.trait_grid(),
+            hotbar_grid: play.hotbar_grid(),
+            picked: play.picked_texts(),
             equipped: play.equip_values(),
             player: None,
             recipe: play.recipe_values(),
@@ -1069,6 +1164,16 @@ impl Values {
                     .collect(),
             }),
         })
+    }
+
+    /// 칸 격자가 보는 칸들.
+    pub(crate) fn grid(&self, source: GridSource) -> &BagValues {
+        match source {
+            GridSource::Bag => &self.bag,
+            GridSource::Skills => &self.skill_grid,
+            GridSource::Traits => &self.trait_grid,
+            GridSource::Hotbar => &self.hotbar_grid,
+        }
     }
 
     /// 편집기 미리보기 값 — 실제 플레이와 비슷한 자릿수로 (칸 크기를 눈으로 보려고).
@@ -1117,9 +1222,45 @@ impl Values {
             defense: 7,
             clock: String::from("21:30 밤"),
             look: None,
+            skill_grid: BagValues {
+                selected: Some(1),
+                cells: vec![
+                    Some(preview_cell("강베기", [0.92, 0.62, 0.30, 1.0], 0)),
+                    Some(preview_cell("바람 칼날", [0.40, 0.70, 0.95, 1.0], 0)),
+                    Some(preview_cell("대지 균열", [0.70, 0.50, 0.95, 1.0], 0)),
+                    Some(preview_cell("수호의 외침", [0.45, 0.85, 0.50, 1.0], 0)),
+                ],
+                ..BagValues::default()
+            },
+            trait_grid: BagValues {
+                selected: Some(0),
+                cells: vec![
+                    Some(preview_cell("사냥꾼 Lv2", [0.95, 0.78, 0.35, 1.0], 2)),
+                    Some(preview_cell("광부 Lv0", [0.42, 0.42, 0.48, 1.0], 0)),
+                ],
+                ..BagValues::default()
+            },
+            hotbar_grid: BagValues {
+                selected: Some(1),
+                cells: (0..9)
+                    .map(|i| (i < 2).then(|| preview_cell("강베기", [0.92, 0.62, 0.30, 1.0], 0)))
+                    .collect(),
+                ..BagValues::default()
+            },
+            picked: PickedTexts {
+                skill_name: String::from("바람 칼날"),
+                skill_info: String::from(
+                    "직선 투사체 · 재사용 3.0초 · MP 12 · 사거리 7.0m\n앞으로 곧게 날아가 처음 닿는 적을 벤다.",
+                ),
+                trait_name: String::from("사냥꾼"),
+                trait_info: String::from(
+                    "Lv 2/10 · 다음까지 3/5\n레벨마다: 공격 +1\n지금: 공격 +2",
+                ),
+            },
             bag: BagValues {
                 tab: BagTab::Consumable,
                 scroll: 0,
+                selected: None,
                 cells: (0..nexus_sim::BAG_SLOTS)
                     .map(|i| match i {
                         0 => Some(preview_cell("빨간 포션", [0.95, 0.30, 0.30, 1.0], 3)),
@@ -1543,7 +1684,15 @@ impl Screens {
 
     /// 화면 값에 든 글(직업 이름·NPC 창)을 [`Self::note_text`] 로 모은다.
     pub(crate) fn note_values(&mut self, values: &Values) {
-        let mut texts: Vec<&str> = vec![values.class.as_str(), values.clock.as_str()];
+        let mut texts: Vec<&str> = vec![
+            values.class.as_str(),
+            values.clock.as_str(),
+            // 스킬창·특성창의 고른 것
+            values.picked.skill_name.as_str(),
+            values.picked.skill_info.as_str(),
+            values.picked.trait_name.as_str(),
+            values.picked.trait_info.as_str(),
+        ];
         if let Some(npc) = &values.npc {
             texts.extend([npc.name.as_str(), npc.profile.as_str(), npc.page.as_str()]);
             for row in &npc.rows {
@@ -1574,6 +1723,11 @@ impl Screens {
             .flatten()
             .chain(values.equipped.iter().filter_map(|e| e.item.as_ref()))
             .chain(values.recipe.iter().map(|r| &r.output))
+            .chain(
+                [&values.skill_grid, &values.trait_grid, &values.hotbar_grid]
+                    .into_iter()
+                    .flat_map(|g| g.cells.iter().flatten()),
+            )
             .chain(
                 [&values.lists.recipes, &values.lists.materials]
                     .into_iter()
@@ -1739,7 +1893,7 @@ impl Screens {
                 (*row_height).max(1) as f32 * s * DEFAULT_LIST_ROWS,
             ),
             (None, WidgetKind::CharacterPreview) => (240.0 * s, 80.0 * s),
-            (None, WidgetKind::ItemGrid { columns, rows }) => {
+            (None, WidgetKind::ItemGrid { columns, rows, .. }) => {
                 let (c, r) = (*columns.max(&1) as f32, *rows.max(&1) as f32);
                 (
                     (c * (GRID_CELL + GRID_GAP) + GRID_BAR) * s,
@@ -1748,7 +1902,7 @@ impl Screens {
             }
             (None, WidgetKind::EquipSlot { .. }) => (22.0 * s, 22.0 * s),
             (None, WidgetKind::PlayerPreview) => (60.0 * s, 80.0 * s),
-            (None, WidgetKind::RecipeIcon) => (40.0 * s, 40.0 * s),
+            (None, WidgetKind::RecipeIcon | WidgetKind::PickedIcon { .. }) => (40.0 * s, 40.0 * s),
         };
         let pos = (w.pos.0 as f32 * s, w.pos.1 as f32 * s);
         let at = if matches!(
@@ -1834,11 +1988,21 @@ impl Screens {
                         (format!("{}#{i}", l.widget.id), action)
                     }),
                 // 가방 칸 격자 — 칸마다 버튼, 스크롤 막대는 화살표·막대 위아래.
-                WidgetKind::ItemGrid { columns, rows } if l.rect.contains(at) => {
-                    let grid = self.grid(values, *columns, *rows, l.rect);
+                WidgetKind::ItemGrid {
+                    columns,
+                    rows,
+                    source,
+                } if l.rect.contains(at) => {
+                    let grid = self.grid(values.grid(*source), *columns, *rows, l.rect);
                     if let Some((slot, _)) = grid.cells.iter().find(|(_, r)| r.contains(at)) {
                         let slot = *slot as u32;
-                        return Some((format!("{}#{slot}", l.widget.id), Action::BagCell(slot)));
+                        let action = match source {
+                            GridSource::Bag => Action::BagCell(slot),
+                            GridSource::Skills => Action::PickSkill(slot),
+                            GridSource::Traits => Action::PickTrait(slot),
+                            GridSource::Hotbar => Action::PickHotbar(slot),
+                        };
+                        return Some((format!("{}#{slot}", l.widget.id), action));
                     }
                     let page = i32::try_from(grid.visible).unwrap_or(1).max(1);
                     let (name, step) = if grid.up.contains(at) {
@@ -1853,7 +2017,14 @@ impl Screens {
                         return None;
                     };
                     let row = (grid.scroll as i32 + step).clamp(0, grid.max_scroll as i32) as u32;
-                    Some((format!("{}#{name}", l.widget.id), Action::ScrollBag(row)))
+                    let action = match source {
+                        GridSource::Bag => Action::ScrollBag(row),
+                        source => Action::ScrollGrid {
+                            source: *source,
+                            row,
+                        },
+                    };
+                    Some((format!("{}#{name}", l.widget.id), action))
                 }
                 // 장비 칸 — 입은 것이 있을 때만 누를 수 있다.
                 WidgetKind::EquipSlot { slot, index } if l.rect.contains(at) => {
@@ -1879,7 +2050,7 @@ impl Screens {
     /// 가방 칸 격자의 자리 — 보이는 칸(가방 칸 번호, 사각형)과 스크롤 막대. 그리기와 누르기가 같은 계산을 쓴다.
     ///
     /// 칸 크기는 위젯 크기에서 나온다 — `columns × rows` 칸과 오른쪽 막대가 들어가는 가장 큰 정사각형.
-    fn grid(&self, values: &Values, columns: u32, rows: u32, r: Rect) -> Grid {
+    fn grid(&self, bag: &BagValues, columns: u32, rows: u32, r: Rect) -> Grid {
         let s = self.scale();
         let (cols, rows) = (columns.max(1) as usize, rows.max(1) as usize);
         let (gap, bar_w) = (GRID_GAP * s, GRID_BAR * s);
@@ -1887,14 +2058,14 @@ impl Screens {
             .min((r.h - gap * (rows - 1) as f32) / rows as f32)
             .max(1.0)
             .floor();
-        let total_rows = values.bag.cells.len().div_ceil(cols).max(1);
+        let total_rows = bag.cells.len().div_ceil(cols).max(1);
         let max_scroll = total_rows.saturating_sub(rows);
-        let scroll = (values.bag.scroll as usize).min(max_scroll);
+        let scroll = (bag.scroll as usize).min(max_scroll);
         let mut cells = Vec::new();
         for row in 0..rows {
             for col in 0..cols {
                 let slot = (scroll + row) * cols + col;
-                if slot >= values.bag.cells.len() {
+                if slot >= bag.cells.len() {
                     continue;
                 }
                 let x = r.x + col as f32 * (cell + gap);
@@ -2092,28 +2263,35 @@ impl Screens {
                     WidgetKind::Buffs => {
                         self.buffs(values, r, &bias, out);
                     }
-                    WidgetKind::ItemGrid { columns, rows } => {
+                    WidgetKind::ItemGrid {
+                        columns,
+                        rows,
+                        source,
+                    } => {
                         let id = laid.widget.id.as_str();
-                        let grid = self.grid(values, *columns, *rows, r);
+                        let cells = values.grid(*source);
+                        let grid = self.grid(cells, *columns, *rows, r);
                         for (slot, cell) in &grid.cells {
                             let name = format!("{id}#{slot}");
-                            let lit = hover == Some(name.as_str());
-                            let item = values.bag.cells[*slot].as_ref();
+                            let lit = hover == Some(name.as_str()) || cells.selected == Some(*slot);
+                            let item = cells.cells[*slot].as_ref();
                             self.item_cell(item, *cell, lit, &bias, out);
                             if lit && let Some(item) = item {
                                 tip = Some((item.name.clone(), *cell));
                             }
                         }
-                        // 스크롤 막대 — 바탕, 손잡이, 위아래 화살표 칸.
-                        rect(grid.bar, SCROLL_TRACK, bias(BIAS_BACK), out);
-                        rect(grid.thumb, SCROLL_THUMB, bias(BIAS_FILL), out);
-                        for (part, arrow) in [(grid.up, "up"), (grid.down, "down")] {
-                            let lit = hover.is_some_and(|h| h == format!("{id}#{arrow}"));
-                            let back = if lit { BUTTON_HOVER } else { BUTTON_BACK };
-                            rect(part, back, bias(BIAS_FILL), out);
-                            // 화살표 대신 가운데 작은 네모 — 폰트에 ▲▼ 가 없어도 보이게.
-                            let dot = part.grow(-part.w * 0.3);
-                            rect(dot, SCROLL_THUMB, bias(BIAS_TEXT), out);
+                        // 스크롤 막대 — 바탕, 손잡이, 위아래 화살표 칸. 가방이 아니면 넘칠 때만.
+                        if *source == GridSource::Bag || grid.max_scroll > 0 {
+                            rect(grid.bar, SCROLL_TRACK, bias(BIAS_BACK), out);
+                            rect(grid.thumb, SCROLL_THUMB, bias(BIAS_FILL), out);
+                            for (part, arrow) in [(grid.up, "up"), (grid.down, "down")] {
+                                let lit = hover.is_some_and(|h| h == format!("{id}#{arrow}"));
+                                let back = if lit { BUTTON_HOVER } else { BUTTON_BACK };
+                                rect(part, back, bias(BIAS_FILL), out);
+                                // 화살표 대신 가운데 작은 네모 — 폰트에 ▲▼ 가 없어도 보이게.
+                                let dot = part.grow(-part.w * 0.3);
+                                rect(dot, SCROLL_THUMB, bias(BIAS_TEXT), out);
+                            }
                         }
                     }
                     WidgetKind::EquipSlot { slot, index } => {
@@ -2152,6 +2330,11 @@ impl Screens {
                     WidgetKind::RecipeIcon => {
                         let output = values.recipe.as_ref().map(|v| &v.output);
                         self.item_cell(output, r, false, &bias, out);
+                    }
+                    WidgetKind::PickedIcon { source } => {
+                        let cells = values.grid(*source);
+                        let picked = cells.selected.and_then(|i| cells.cells.get(i)?.as_ref());
+                        self.item_cell(picked, r, false, &bias, out);
                     }
                     WidgetKind::CharacterPreview => {
                         if let Some(look) = &values.look {
@@ -2325,26 +2508,10 @@ impl Screens {
         );
         let Some(item) = item else { return };
         let art = inner.grow(-(inner.w * 0.12).max(s).floor());
-        let drawn = item.icon.as_ref().is_some_and(|icon| {
-            let Some(Ok((texture, size))) = self.images.get(&icon.image) else {
-                return false;
-            };
-            let (x, y, w, h) = icon.region.unwrap_or((0, 0, size.0, size.1));
-            if x + w > size.0 || y + h > size.1 {
-                return false;
-            }
-            out.push(RenderCommand::DrawRect {
-                center: art.center(),
-                size: art.size(),
-                rotation: 0.0,
-                z: 0.0,
-                depth_bias: bias(BIAS_FILL),
-                color: [1.0; 4],
-                uv: UvRect::from_pixels(x, y, w, h, *size),
-                texture: *texture,
-            });
-            true
-        });
+        let drawn = item
+            .icon
+            .as_ref()
+            .is_some_and(|icon| self.icon(icon, art, [1.0; 4], bias(BIAS_FILL), out));
         if !drawn {
             rect(art, item.color, bias(BIAS_FILL), out);
         }
@@ -2354,6 +2521,35 @@ impl Screens {
             let at = Rect::new(r.x + r.w - tw - 2.0 * s, r.y + r.h - th - s, tw, th);
             self.text(&label, at, TEXT, bias(BIAS_TEXT), out);
         }
+    }
+
+    /// 아이콘 그림 한 장을 사각형에 — 그림이 아직 없거나 영역이 그림 밖이면 `false` (부르는 쪽이 색으로 대신한다).
+    fn icon(
+        &self,
+        icon: &crate::game_data::IconFile,
+        r: Rect,
+        tint: [f32; 4],
+        bias: f32,
+        out: &mut Vec<RenderCommand>,
+    ) -> bool {
+        let Some(Ok((texture, size))) = self.images.get(&icon.image) else {
+            return false;
+        };
+        let (x, y, w, h) = icon.region.unwrap_or((0, 0, size.0, size.1));
+        if x + w > size.0 || y + h > size.1 {
+            return false;
+        }
+        out.push(RenderCommand::DrawRect {
+            center: r.center(),
+            size: r.size(),
+            rotation: 0.0,
+            z: 0.0,
+            depth_bias: bias,
+            color: tint,
+            uv: UvRect::from_pixels(x, y, w, h, *size),
+            texture: *texture,
+        });
+        true
     }
 
     /// 한 줄 글자. 사각형의 왼쪽 위에서 시작한다.
@@ -2489,7 +2685,21 @@ impl Screens {
             } else {
                 SKILL_FILL_DIM
             };
-            rect(inner, fill, bias(BIAS_FILL), out);
+            // 스킬 아이콘 — 장착 칸 격자와 같은 칸 (없으면 색 채움). 못 쓰면 어둡게.
+            let icon = values
+                .hotbar_grid
+                .cells
+                .get(i)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.icon.as_ref());
+            let tint = if slot.usable {
+                [1.0; 4]
+            } else {
+                [0.42, 0.42, 0.48, 1.0]
+            };
+            if !icon.is_some_and(|icon| self.icon(icon, inner, tint, bias(BIAS_FILL), out)) {
+                rect(inner, fill, bias(BIAS_FILL), out);
+            }
             let shade = slot.cooldown.clamp(0.0, 1.0);
             if shade > 0.0 {
                 let covered = Rect::new(inner.x, inner.y, inner.w, inner.h * shade);
@@ -2497,8 +2707,11 @@ impl Screens {
             }
             let color = if slot.usable { TEXT } else { TEXT_DIM };
             let label = slot.key.to_string();
-            let (_, th) = self.text_size(&label);
+            let (tw, th) = self.text_size(&label);
             let at = Rect::new(inner.x + 2.0 * s, inner.y + 1.0 * s, inner.w, th);
+            // 숫자가 아이콘에 묻히지 않게 왼쪽 위에 어두운 받침
+            let tab = Rect::new(inner.x, inner.y, tw + 4.0 * s, th + 2.0 * s);
+            rect(tab, [0.0, 0.0, 0.0, 0.55], bias(BIAS_SHADE), out);
             self.text(&label, at, color, bias(BIAS_TEXT), out);
         }
     }
@@ -2751,6 +2964,7 @@ pub(crate) fn to_ron(screen: &ScreenFile) -> String {
 // 글자 문구에 쓸 수 있는 값: {hp} {max_hp} {mp} {max_mp} {level} {exp} {exp_to_next} {loading}(로딩 %) {revive}(부활까지 초) {class}(직업) {gold}(기본 재화) {attack} {defense} {clock}(월드 시각)
 // NPC 창(R4b): {npc_name} {npc_profile}(인사말) {npc_page}(지금 쪽) — Paragraph 는 폭에 맞춰 줄을 바꾸고, List 는 NPC 창의 목록 줄이다.
 // 인벤토리·제작·새 게임: {bag_tab}(보고 있는 가방) {recipe_name} {recipe_info}(제작 창의 고른 레시피) {faction_name} {race_name} {race_description}(진영·종족 고르기)
+// 스킬창·특성창: {skill_name} {skill_info} {trait_name} {trait_info} (칸 격자에서 고른 것) — ItemGrid 의 source 로 보유 스킬·특성·장착 칸을 본다.
 // Image 위젯의 path 는 작업 디렉터리 기준 PNG (소문자·'/'), region 은 그림의 픽셀 사각형이다.
 ";
     format!("{header}{body}\n")
@@ -2781,6 +2995,10 @@ pub(crate) fn patch_scale(text: &str, scale: u32) -> Result<String, String> {
 /// 캐릭터 미리보기 (C3) — 네 방향을 가로로, 칸에 맞는 가장 큰 정수 배율로 가운데에.
 /// 층은 앞뒤 순으로 오므로 뒤에 낸 것이 앞에 오도록 깊이를 조금씩 민다 (월드의 `PART_DEPTH_STEP` 과 같은 뜻).
 fn character_preview(look: &LookView, r: Rect, bias: f32, out: &mut Vec<RenderCommand>) {
+    if !look.meshes.is_empty() {
+        mesh_preview(look, r, out);
+        return;
+    }
     let (cw, ch) = (look.cell.0.max(1) as f32, look.cell.1.max(1) as f32);
     let n = look.views.len().max(1) as f32;
     let gap = 0.25;
@@ -2808,6 +3026,51 @@ fn character_preview(look: &LookView, r: Rect, bias: f32, out: &mut Vec<RenderCo
             });
         }
     }
+}
+
+/// 3D 캐릭터 미리보기 — 방향마다 칸을 나눠, 살짝 내려다보는 정면 카메라로 화면 좌표 메쉬를 그린다.
+fn mesh_preview(look: &LookView, r: Rect, out: &mut Vec<RenderCommand>) {
+    let headings: &[f32] = if look.headings.is_empty() {
+        &[0.0]
+    } else {
+        &look.headings
+    };
+    let n = headings.len() as f32;
+    let w = r.w / n;
+    let k = (r.h * 0.86 / look.height.max(0.1)).min(w * 0.9 / (look.height.max(0.1) * 0.6));
+    for (i, &heading) in headings.iter().enumerate() {
+        let feet = Vec2::new(r.x + w * (i as f32 + 0.5), r.y + r.h * 0.95);
+        let transform = preview_transform(feet, k, heading);
+        for &(mesh, dye) in &look.meshes {
+            out.push(RenderCommand::DrawMesh {
+                mesh,
+                transform,
+                tint: [1.0; 4],
+                joints: look.joints,
+                dye,
+            });
+        }
+    }
+}
+
+/// 모델(Z-up, 정면 +X) → 화면 픽셀(x 오른쪽·y 아래·z 보는 쪽 +). 모델을 `heading` 만큼 돌린 뒤
+/// 정면에서 조금 내려다본다(고도 15°). `feet` = 발밑이 놓일 픽셀, `k` = 1m 의 픽셀 수.
+fn preview_transform(feet: Vec2, k: f32, heading: f32) -> nexus_core::Mat4 {
+    use nexus_core::{Mat4, Vec3, Vec4};
+    let pitch = 15_f32.to_radians();
+    let (s, c) = pitch.sin_cos();
+    // 보는 사람 기준 축 (모델 공간): 오른쪽 = +Y, 위 = 기울인 +Z, 보는 쪽 = 기울인 +X
+    let right = Vec3::Y;
+    let up = Vec3::new(-s, 0.0, c);
+    let toward = Vec3::new(c, 0.0, s);
+    // 행 = (k·오른쪽, -k·위, k·보는 쪽) — 열 우선 행렬로 옮긴다
+    let rows = Mat4::from_cols(
+        Vec4::new(k * right.x, -k * up.x, k * toward.x, 0.0),
+        Vec4::new(k * right.y, -k * up.y, k * toward.y, 0.0),
+        Vec4::new(k * right.z, -k * up.z, k * toward.z, 0.0),
+        Vec4::new(feet.x, feet.y, 0.0, 1.0),
+    );
+    rows * Mat4::from_rotation_z(heading)
 }
 
 /// `{hp}` 같은 이름을 값으로 바꾼다. 없는 이름은 그대로 남긴다 — 읽을 때 이미 거부했다.
@@ -2853,7 +3116,11 @@ fn fill(format: &str, v: &Values) -> String {
         .replace(
             "{recipe_info}",
             v.recipe.as_ref().map_or("", |r| r.info.as_str()),
-        );
+        )
+        .replace("{skill_name}", &v.picked.skill_name)
+        .replace("{skill_info}", &v.picked.skill_info)
+        .replace("{trait_name}", &v.picked.trait_name)
+        .replace("{trait_info}", &v.picked.trait_info);
     // 캐릭터 만들기 (C3) — 창이 없으면 빈 글자.
     for name in crate::appearance::placeholder_names() {
         let key = format!("{{{name}}}");
@@ -2957,7 +3224,7 @@ fn check_widgets<'a>(
                     return Err(format!("'{}': 칸 수가 0", w.id));
                 }
             }
-            WidgetKind::ItemGrid { columns, rows } => {
+            WidgetKind::ItemGrid { columns, rows, .. } => {
                 if *columns == 0 || *rows == 0 {
                     return Err(format!("'{}': 칸 격자의 열·줄 수가 0", w.id));
                 }
@@ -2988,7 +3255,8 @@ fn check_widgets<'a>(
             | WidgetKind::CharacterPreview
             | WidgetKind::EquipSlot { .. }
             | WidgetKind::PlayerPreview
-            | WidgetKind::RecipeIcon => {}
+            | WidgetKind::RecipeIcon
+            | WidgetKind::PickedIcon { .. } => {}
         }
         check_widgets(&w.children, depth + 1, seen)?;
     }
@@ -3503,6 +3771,7 @@ mod tests {
             WidgetKind::ItemGrid {
                 columns: 6,
                 rows: 5,
+                source: GridSource::Bag,
             },
         ));
         screen.widgets.push(Widget {
@@ -3519,7 +3788,7 @@ mod tests {
         let mut values = Values::preview(); // 소모품 칸 0·1·4 에 아이템, 무기만 입음
         let viewport = (800.0, 600.0);
         let laid = ui.layout(&screen, &values, viewport);
-        let grid = ui.grid(&values, 6, 5, laid[0].rect);
+        let grid = ui.grid(&values.bag, 6, 5, laid[0].rect);
         assert_eq!(grid.cells.len(), 30, "6 × 5 칸만 보인다");
         let at = |slot: usize| {
             grid.cells
@@ -3545,7 +3814,7 @@ mod tests {
         );
         // 120 칸 = 20 줄 — 끝(15 줄)을 넘어 내리지 않는다.
         values.bag.scroll = 15;
-        let grid = ui.grid(&values, 6, 5, laid[0].rect);
+        let grid = ui.grid(&values.bag, 6, 5, laid[0].rect);
         assert_eq!(grid.cells.first().unwrap().0, 90);
         assert_eq!(
             ui.button_at("bag", &values, viewport, grid.down.center()),

@@ -1,4 +1,4 @@
-//! 3D 모델 — glTF 2.0 바이너리(`.glb`)를 렌더러가 올릴 메쉬로 편다.
+//! 3D 모델 — glTF 2.0 바이너리(`.glb`)를 렌더러가 올릴 메쉬와 뼈대·애니메이션으로 편다.
 //!
 //! 이 크레이트의 다른 애셋처럼 **바이트만 받는다** — 파일·GPU 를 모른다.
 //! 결과 [`Model`] 의 그림은 앱이 [`Image::desc`] 로 올리고, 받은 [`TextureId`] 를
@@ -10,11 +10,13 @@
 //! `(x, y, z)ₘₗₜ → (z, x, y)` — 순환 치환이라 손 방향(오른손)과 삼각형 감김이 그대로다.
 //! 그래서 모델은 방향 0 을 보고 서 있고, 그리는 쪽이 유닛 방향만큼 Z 축으로 돌리면 된다.
 //!
-//! # 자세
+//! # 스킨과 애니메이션
 //!
-//! 스킨이 있는 메쉬는 **애니메이션 한 장면을 CPU 에서 입혀** 굳힌다([`Model::from_glb`] 의 `pose`) —
-//! 묶기 자세(T자·A자) 그대로 세우면 어색하다. 실시간 스키닝은 다음 단계다.
-//! 자세를 고르지 않거나 그 애니메이션이 없으면 묶기 자세 그대로다.
+//! 스킨 메쉬의 정점은 **묶기 자세** 그대로(엔진 축) 두고, 정점마다 관절 넷·가중치를 단다.
+//! [`Model::pose`] 가 애니메이션 한 시각의 **관절 행렬**(엔진 모델 공간, 묶기 자세 → 그 시각 자세)을 계산하고,
+//! 렌더러가 GPU 에서 입힌다(`Renderer::set_joints` · `DrawMesh::joints`). 모델이 여러 스킨을 가지면
+//! 관절 목록을 이어 붙인다 — 정점의 관절 번호는 그 이어 붙인 목록 기준이다.
+//! 스킨 없는 메쉬는 노드의 쉬는 자세로 굳힌다(가중치 0).
 //!
 //! # 재질
 //!
@@ -46,11 +48,97 @@ pub struct ModelPart {
     pub double_sided: bool,
     /// sRGB 외곽선 색.
     pub outline: Option<[f32; 3]>,
+    /// 물들이는 재질 — 재질 이름이 `_dye` 로 끝난다 (`WorldCanvas/tools/iso_starters_3d.mjs`).
+    pub dyed: bool,
     /// 재질 이름 (진단용).
     pub name: String,
 }
 
-/// 읽은 모델 — 한 덩어리 메쉬와 그 그림들.
+/// 애니메이션 채널이 바꾸는 것.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Path {
+    Translate,
+    Rotate,
+    Scale,
+}
+
+/// 노드 하나의 한 성분 키들.
+#[derive(Clone, Debug)]
+struct Channel {
+    node: usize,
+    path: Path,
+    times: Vec<f32>,
+    /// 이동·크기는 xyz, 회전은 사원수 xyzw.
+    values: Vec<Vec4>,
+    step: bool,
+}
+
+/// 애니메이션 하나.
+#[derive(Clone, Debug)]
+struct Clip {
+    name: String,
+    duration: f32,
+    channels: Vec<Channel>,
+}
+
+/// 뼈대 — 노드 계층·쉬는 자세·관절·애니메이션.
+#[derive(Clone, Debug, Default)]
+struct Skeleton {
+    parents: Vec<Option<usize>>,
+    /// 노드의 쉬는 (이동, 회전, 크기).
+    rest: Vec<(Vec3, Quat, Vec3)>,
+    /// 부모가 자식보다 먼저 오는 순서.
+    order: Vec<usize>,
+    /// 관절 → 노드, 역묶기 행렬 (glTF 축). 스킨이 여럿이면 이어 붙였다.
+    joints: Vec<(usize, Mat4)>,
+    clips: Vec<Clip>,
+}
+
+impl Skeleton {
+    /// 노드 전역 행렬 (glTF 축) — `clip` 의 `time` 장면, 없으면 쉬는 자세.
+    fn globals(&self, clip: Option<&Clip>, time: f32) -> Vec<Mat4> {
+        let mut local = self.rest.clone();
+        if let Some(clip) = clip {
+            for ch in &clip.channels {
+                let Some(slot) = local.get_mut(ch.node) else {
+                    continue;
+                };
+                match ch.path {
+                    Path::Translate => {
+                        if let Some(v) = sample(&ch.times, &ch.values, time, ch.step, Vec4::lerp) {
+                            slot.0 = v.truncate();
+                        }
+                    }
+                    Path::Scale => {
+                        if let Some(v) = sample(&ch.times, &ch.values, time, ch.step, Vec4::lerp) {
+                            slot.2 = v.truncate();
+                        }
+                    }
+                    Path::Rotate => {
+                        let slerp = |a: Vec4, b: Vec4, t: f32| {
+                            Vec4::from(Quat::from_vec4(a).slerp(Quat::from_vec4(b), t))
+                        };
+                        if let Some(v) = sample(&ch.times, &ch.values, time, ch.step, slerp) {
+                            slot.1 = Quat::from_vec4(v).normalize();
+                        }
+                    }
+                }
+            }
+        }
+        let mut global = vec![Mat4::IDENTITY; local.len()];
+        for &i in &self.order {
+            let (t, r, s) = local[i];
+            let m = Mat4::from_scale_rotation_translation(s, r, t);
+            global[i] = match self.parents[i] {
+                Some(p) => global[p] * m,
+                None => m,
+            };
+        }
+        global
+    }
+}
+
+/// 읽은 모델 — 한 덩어리 메쉬와 그 그림들, 뼈대.
 #[derive(Clone, Debug)]
 pub struct Model {
     pub vertices: Vec<MeshVertex>,
@@ -58,18 +146,57 @@ pub struct Model {
     pub parts: Vec<ModelPart>,
     /// glTF 에 든 그림 — 앱이 올린다.
     pub images: Vec<Image>,
-    /// 모델 공간 경계 (엔진 축, m).
+    /// 모델 공간 경계 (엔진 축, m) — 묶기 자세 기준.
     pub min: Vec3,
     pub max: Vec3,
     /// 들어 있는 애니메이션 이름.
     pub animations: Vec<String>,
+    skeleton: Skeleton,
 }
 
+/// glTF 축 → 엔진 축 행렬 (`(x, y, z) → (z, x, y)`).
+const TO_ENGINE: Mat4 = Mat4::from_cols(
+    Vec4::new(0.0, 1.0, 0.0, 0.0),
+    Vec4::new(0.0, 0.0, 1.0, 0.0),
+    Vec4::new(1.0, 0.0, 0.0, 0.0),
+    Vec4::W,
+);
+
 impl Model {
-    /// 키 (m) — 발바닥에서 머리끝까지.
+    /// 키 (m) — 발바닥에서 머리끝까지 (묶기 자세).
     #[must_use]
     pub fn height(&self) -> f32 {
         (self.max.z - self.min.z).max(0.0)
+    }
+
+    /// 스킨 관절 수. 0 이면 스킨 없는 모델 — [`pose`](Self::pose) 가 빈 목록이다.
+    #[must_use]
+    pub fn joint_count(&self) -> usize {
+        self.skeleton.joints.len()
+    }
+
+    /// 애니메이션 길이 (초). 없는 이름이면 `None`.
+    #[must_use]
+    pub fn clip_duration(&self, name: &str) -> Option<f32> {
+        self.skeleton
+            .clips
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.duration)
+    }
+
+    /// 관절 행렬 — 엔진 모델 공간에서 묶기 자세의 점을 `clip` 의 `time`(초) 자세로 옮긴다.
+    /// 없는 이름·`None` 이면 쉬는 자세(노드 기본값). 시각은 클립 범위로 잘린다 — 반복은 부르는 쪽이 정한다.
+    #[must_use]
+    pub fn pose(&self, clip: Option<&str>, time: f32) -> Vec<Mat4> {
+        let clip = clip.and_then(|n| self.skeleton.clips.iter().find(|c| c.name == n));
+        let global = self.skeleton.globals(clip, time);
+        let back = TO_ENGINE.inverse();
+        self.skeleton
+            .joints
+            .iter()
+            .map(|&(node, inverse)| TO_ENGINE * global[node] * inverse * back)
+            .collect()
     }
 
     /// 올린 그림 핸들(`images` 순서)로 렌더러용 조각을 만든다. 모자란 번호는 단색.
@@ -90,15 +217,16 @@ impl Model {
                 unlit: p.unlit,
                 double_sided: p.double_sided,
                 outline: p.outline,
+                dyed: p.dyed,
             })
             .collect()
     }
 
-    /// `.glb` 바이트를 읽는다. `pose` 가 있으면 그 이름의 애니메이션 `time`(초) 장면으로 스킨을 굳힌다.
+    /// `.glb` 바이트를 읽는다.
     ///
     /// # Errors
     /// glTF 가 아니거나, 바이너리 버퍼가 없거나(외부 파일을 가리키는 `.gltf`), 그림이 PNG 가 아니면.
-    pub fn from_glb(bytes: &[u8], pose: Option<(&str, f32)>) -> Result<Self, AssetError> {
+    pub fn from_glb(bytes: &[u8]) -> Result<Self, AssetError> {
         let gltf = gltf::Gltf::from_slice(bytes).map_err(|e| AssetError::Decode(e.to_string()))?;
         let blob = gltf.blob.as_deref();
         let buffer = |b: gltf::Buffer<'_>| match b.source() {
@@ -132,77 +260,78 @@ impl Model {
             images.push(Image::decode_png(bytes)?);
         }
 
-        // ── 노드 자세 (애니메이션 장면 또는 기본) ──
+        // ── 뼈대: 노드 계층·쉬는 자세 ──
         let nodes: Vec<gltf::Node<'_>> = doc.nodes().collect();
-        let mut local: Vec<(Vec3, Quat, Vec3)> = nodes
-            .iter()
-            .map(|n| {
-                let (t, r, s) = n.transform().decomposed();
-                (Vec3::from(t), Quat::from_array(r), Vec3::from(s))
-            })
+        let mut sk = Skeleton {
+            parents: vec![None; nodes.len()],
+            rest: nodes
+                .iter()
+                .map(|n| {
+                    let (t, r, s) = n.transform().decomposed();
+                    (Vec3::from(t), Quat::from_array(r), Vec3::from(s))
+                })
+                .collect(),
+            ..Skeleton::default()
+        };
+        for n in &nodes {
+            for c in n.children() {
+                sk.parents[c.index()] = Some(n.index());
+            }
+        }
+        // 뿌리부터 내려가는 순서 (장면 밖 노드도 뿌리로 친다)
+        let mut stack: Vec<usize> = (0..nodes.len())
+            .filter(|&i| sk.parents[i].is_none())
+            .rev()
             .collect();
-        let animations: Vec<String> = doc
-            .animations()
-            .map(|a| a.name().unwrap_or_default().to_owned())
-            .collect();
-        if let Some((name, time)) = pose
-            && let Some(anim) = doc.animations().find(|a| a.name() == Some(name))
-        {
+        while let Some(i) = stack.pop() {
+            sk.order.push(i);
+            stack.extend(nodes[i].children().map(|c| c.index()));
+        }
+
+        // ── 애니메이션 ──
+        for anim in doc.animations() {
+            let mut clip = Clip {
+                name: anim.name().unwrap_or_default().to_owned(),
+                duration: 0.0,
+                channels: Vec::new(),
+            };
             for channel in anim.channels() {
-                let target = channel.target().node().index();
                 let reader = channel.reader(buffer);
                 let Some(inputs) = reader.read_inputs() else {
                     continue;
                 };
                 let times: Vec<f32> = inputs.collect();
-                let cubic = matches!(
-                    channel.sampler().interpolation(),
-                    gltf::animation::Interpolation::CubicSpline
-                );
-                let step = matches!(
-                    channel.sampler().interpolation(),
-                    gltf::animation::Interpolation::Step
-                );
-                let Some(slot) = local.get_mut(target) else {
-                    continue;
-                };
-                match reader.read_outputs() {
-                    Some(ReadOutputs::Translations(v)) => {
-                        let v: Vec<Vec3> = values(v.map(Vec3::from).collect(), cubic);
-                        if let Some(x) = sample(&times, &v, time, step, Vec3::lerp) {
-                            slot.0 = x;
-                        }
-                    }
+                let interp = channel.sampler().interpolation();
+                let cubic = matches!(interp, gltf::animation::Interpolation::CubicSpline);
+                let step = matches!(interp, gltf::animation::Interpolation::Step);
+                let (path, raw): (Path, Vec<Vec4>) = match reader.read_outputs() {
+                    Some(ReadOutputs::Translations(v)) => (
+                        Path::Translate,
+                        v.map(|x| Vec3::from(x).extend(0.0)).collect(),
+                    ),
                     Some(ReadOutputs::Rotations(v)) => {
-                        let v: Vec<Quat> =
-                            values(v.into_f32().map(Quat::from_array).collect(), cubic);
-                        if let Some(x) = sample(&times, &v, time, step, Quat::slerp) {
-                            slot.1 = x.normalize();
-                        }
+                        (Path::Rotate, v.into_f32().map(Vec4::from_array).collect())
                     }
                     Some(ReadOutputs::Scales(v)) => {
-                        let v: Vec<Vec3> = values(v.map(Vec3::from).collect(), cubic);
-                        if let Some(x) = sample(&times, &v, time, step, Vec3::lerp) {
-                            slot.2 = x;
-                        }
+                        (Path::Scale, v.map(|x| Vec3::from(x).extend(0.0)).collect())
                     }
-                    _ => {}
+                    _ => continue,
+                };
+                if let Some(&last) = times.last() {
+                    clip.duration = clip.duration.max(last);
                 }
+                clip.channels.push(Channel {
+                    node: channel.target().node().index(),
+                    path,
+                    times,
+                    values: values(raw, cubic),
+                    step,
+                });
             }
+            sk.clips.push(clip);
         }
-        // 전역 행렬 — 장면의 뿌리부터 내려간다
-        let mut global = vec![Mat4::IDENTITY; nodes.len()];
-        let mut stack: Vec<(usize, Mat4)> = doc
-            .default_scene()
-            .or_else(|| doc.scenes().next())
-            .map(|s| s.nodes().map(|n| (n.index(), Mat4::IDENTITY)).collect())
-            .unwrap_or_default();
-        while let Some((i, parent)) = stack.pop() {
-            let (t, r, s) = local[i];
-            let m = parent * Mat4::from_scale_rotation_translation(s, r, t);
-            global[i] = m;
-            stack.extend(nodes[i].children().map(|c| (c.index(), m)));
-        }
+        let animations = sk.clips.iter().map(|c| c.name.clone()).collect();
+        let rest_global = sk.globals(None, 0.0);
 
         // ── 메쉬 ──
         let mut vertices = Vec::new();
@@ -211,25 +340,34 @@ impl Model {
         let mut min = Vec3::splat(f32::MAX);
         let mut max = Vec3::splat(f32::MIN);
         let materials = materials(doc);
+        // 스킨 번호 → 이어 붙인 관절 목록 안의 시작
+        let mut skin_base: Vec<Option<u16>> = vec![None; doc.skins().count()];
         for node in &nodes {
             let Some(mesh) = node.mesh() else {
                 continue;
             };
-            // 스킨이 있으면 관절 행렬(전역 × 역묶기), 없으면 노드 전역 행렬
-            let joints: Option<Vec<Mat4>> = node.skin().map(|skin| {
-                let inverse: Vec<Mat4> = skin
-                    .reader(buffer)
-                    .read_inverse_bind_matrices()
-                    .map(|m| m.map(|c| Mat4::from_cols_array_2d(&c)).collect())
-                    .unwrap_or_default();
-                skin.joints()
-                    .enumerate()
-                    .map(|(k, j)| {
-                        global[j.index()] * inverse.get(k).copied().unwrap_or(Mat4::IDENTITY)
-                    })
-                    .collect()
-            });
-            let node_m = global[node.index()];
+            let skin_offset = match node.skin() {
+                Some(skin) => {
+                    let slot = &mut skin_base[skin.index()];
+                    if slot.is_none() {
+                        let inverse: Vec<Mat4> = skin
+                            .reader(buffer)
+                            .read_inverse_bind_matrices()
+                            .map(|m| m.map(|c| Mat4::from_cols_array_2d(&c)).collect())
+                            .unwrap_or_default();
+                        *slot = Some(sk.joints.len() as u16);
+                        for (k, j) in skin.joints().enumerate() {
+                            sk.joints.push((
+                                j.index(),
+                                inverse.get(k).copied().unwrap_or(Mat4::IDENTITY),
+                            ));
+                        }
+                    }
+                    *slot
+                }
+                None => None,
+            };
+            let node_m = rest_global[node.index()];
             for prim in mesh.primitives() {
                 if prim.mode() != gltf::mesh::Mode::Triangles {
                     continue;
@@ -247,32 +385,22 @@ impl Model {
                     .read_tex_coords(0)
                     .map(|t| t.into_f32().collect())
                     .unwrap_or_else(|| vec![[0.0; 2]; pos.len()]);
-                let skin_data = joints.as_ref().and_then(|j| {
+                let skin_data = skin_offset.and_then(|base| {
                     let js: Vec<[u16; 4]> = reader.read_joints(0)?.into_u16().collect();
                     let ws: Vec<[f32; 4]> = reader.read_weights(0)?.into_f32().collect();
-                    Some((j, js, ws))
+                    Some((base, js, ws))
                 });
                 let base = vertices.len() as u32;
                 for (k, p) in pos.iter().enumerate() {
                     let n = normals.get(k).copied().unwrap_or(Vec3::Y);
-                    let m = match &skin_data {
-                        Some((j, js, ws)) => {
-                            let (jj, ww) = (js[k], ws[k]);
-                            let mut acc = Mat4::ZERO;
-                            for t in 0..4 {
-                                if ww[t] > 0.0 {
-                                    let jm =
-                                        j.get(jj[t] as usize).copied().unwrap_or(Mat4::IDENTITY);
-                                    acc += jm * ww[t];
-                                }
-                            }
-                            if acc == Mat4::ZERO {
-                                Mat4::IDENTITY
-                            } else {
-                                acc
-                            }
-                        }
-                        None => node_m,
+                    // 스킨 정점은 묶기 자세 그대로, 아니면 노드의 쉬는 자세로 굳힌다
+                    let (m, joints, weights) = match &skin_data {
+                        Some((b, js, ws)) => (
+                            Mat4::IDENTITY,
+                            js.get(k).map_or([0; 4], |j| j.map(|x| x + b)),
+                            ws.get(k).copied().unwrap_or([0.0; 4]),
+                        ),
+                        None => (node_m, [0; 4], [0.0; 4]),
                     };
                     let wp = (m * p.extend(1.0)).truncate();
                     let wn = (m * Vec4::new(n.x, n.y, n.z, 0.0))
@@ -285,6 +413,8 @@ impl Model {
                         pos: ep.to_array(),
                         normal: to_engine(wn).to_array(),
                         uv: uvs.get(k).copied().unwrap_or_default(),
+                        joints,
+                        weights,
                     });
                 }
                 let first = indices.len() as u32;
@@ -318,6 +448,7 @@ impl Model {
             min,
             max,
             animations,
+            skeleton: sk,
         })
     }
 }
@@ -423,6 +554,7 @@ fn materials(doc: &gltf::Document) -> Vec<ModelPart> {
                 unlit: m.unlit(),
                 double_sided: m.double_sided(),
                 outline,
+                dyed: m.name().is_some_and(|n| n.ends_with("_dye")),
                 name: m.name().unwrap_or_default().to_owned(),
             }
         })
@@ -441,6 +573,7 @@ impl Default for ModelPart {
             unlit: false,
             double_sided: false,
             outline: None,
+            dyed: false,
             name: String::new(),
         }
     }
@@ -477,7 +610,7 @@ mod tests {
 
     #[test]
     fn not_a_gltf_is_an_error() {
-        assert!(Model::from_glb(b"not a model", None).is_err());
+        assert!(Model::from_glb(b"not a model").is_err());
     }
 
     /// WorldCanvas 의 실제 모델 — 있으면 읽어 본다 (애셋이 없는 체크아웃에서는 건너뛴다).
@@ -494,8 +627,8 @@ mod tests {
                 continue;
             }
             let bytes = std::fs::read(&path).unwrap();
-            let m = Model::from_glb(&bytes, Some(("idle", 0.0)))
-                .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+            let m =
+                Model::from_glb(&bytes).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
             assert!(!m.parts.is_empty(), "{}", path.display());
             assert!(
                 m.min.z.abs() < 0.2,
@@ -507,6 +640,69 @@ mod tests {
             if m.animations.iter().any(|a| a == "idle") {
                 let h = m.height();
                 assert!(h > 0.5 && h < 3.0, "{}: 키 {h}", path.display());
+            }
+            // 스킨 모델: 쉬는 자세는 묶기 자세 — 관절 행렬이 단위 행렬이다
+            if m.joint_count() > 0
+                && path
+                    .file_name()
+                    .is_some_and(|f| f.to_string_lossy().starts_with("starter_"))
+            {
+                for j in m.pose(None, 0.0) {
+                    assert!(
+                        j.abs_diff_eq(Mat4::IDENTITY, 1e-3),
+                        "{}: {j}",
+                        path.display()
+                    );
+                }
+                // 걷기는 시각마다 자세가 다르다
+                let d = m.clip_duration("walk").expect("walk");
+                let a = m.pose(Some("walk"), 0.0);
+                let b = m.pose(Some("walk"), d * 0.25);
+                assert!(
+                    a.iter().zip(&b).any(|(x, y)| !x.abs_diff_eq(*y, 1e-3)),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// 스타팅 종족의 파츠 glb 는 몸과 같은 뼈대 — 같은 관절 묶음으로 겹쳐 그릴 수 있다.
+    #[test]
+    fn starter_pieces_share_the_body_skeleton() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../WorldCanvas/models/starters");
+        let Ok(races) = std::fs::read_dir(&root) else {
+            return;
+        };
+        for race in races.flatten().filter(|e| e.path().is_dir()) {
+            let dir = race.path();
+            let body = Model::from_glb(&std::fs::read(dir.join("body.glb")).unwrap()).unwrap();
+            assert!(body.clip_duration("walk").is_some(), "{}", dir.display());
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) != Some("glb") {
+                    continue;
+                }
+                let m = Model::from_glb(&std::fs::read(&p).unwrap()).unwrap();
+                assert_eq!(m.joint_count(), body.joint_count(), "{}", p.display());
+                // 고르는 색을 받는 파츠(몸·머리·뿔·상의·하의)에는 물들이는 재질이 있다
+                let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+                let dyeable = name == "body"
+                    || ["hair_", "horns_", "top_", "bottom_"]
+                        .iter()
+                        .any(|k| name.starts_with(k));
+                if dyeable && name != "top_bones" {
+                    assert!(
+                        m.parts.iter().any(|q| q.dyed),
+                        "{}: 물들이는 재질",
+                        p.display()
+                    );
+                }
+                // 쉬는 자세가 같아야 몸의 관절 행렬이 이 파츠에도 맞는다
+                for (a, b) in m.pose(None, 0.0).iter().zip(body.pose(None, 0.0)) {
+                    assert!(a.abs_diff_eq(b, 1e-4), "{}", p.display());
+                }
             }
         }
     }

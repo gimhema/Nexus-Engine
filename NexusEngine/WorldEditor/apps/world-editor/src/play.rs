@@ -45,6 +45,8 @@ const BIAS_ITEM: f32 = 3.0 * DEPTH_LAYER;
 const BIAS_TARGET: f32 = 4.0 * DEPTH_LAYER;
 const BIAS_SPRITE: f32 = 3.0 * DEPTH_LAYER;
 const BIAS_BAR: f32 = 2.0 * DEPTH_LAYER;
+/// 스킬 조준 마커 (표시 층) — 체력 막대 아래.
+const BIAS_AIM: f32 = DEPTH_LAYER;
 
 /// 쌓아 둘 소리 수 (T8).
 const MAX_QUEUED_SOUNDS: usize = 8;
@@ -68,6 +70,11 @@ const ITEM_BLINK_BEFORE: Duration = Duration::from_secs(5);
 const ITEM_BLINK_MS: u128 = 250;
 /// 부활 직후 보호 중인 유닛이 깜빡이는 한 번의 길이.
 const PROTECT_BLINK_MS: u128 = 100;
+/// 겹쳐 그릴 3D 메쉬 한 장과 그 물감 색 (물들이는 재질에만 곱한다).
+type Layer = (nexus_render::MeshId, [f32; 4]);
+
+/// 시뮬레이션 한 tick (초) — 3D 동작을 tick 사이에서 보간할 때.
+const TICK_SECS: f32 = 0.05;
 /// 깜빡임 길이 (tick). 3 tick = 150ms.
 const HIT_FLASH_TICKS: u8 = 3;
 /// 클릭으로 집히는 몸통 높이 (m, 카메라 up 축 기준) — 시트마다 키가 달라도 누르기 판정에는 이 정도면 된다.
@@ -581,6 +588,10 @@ pub(crate) struct TraitLine {
     pub(crate) max_level: u32,
     pub(crate) exp: u32,
     pub(crate) needed: u32,
+    /// 레벨 하나가 더하는 파생값.
+    pub(crate) per_level: nexus_sim::TraitBonus,
+    /// 특성창 칸 그림 (`display.ron` 의 traits).
+    pub(crate) icon: Option<crate::game_data::IconFile>,
 }
 
 /// 통과 속성의 화면 이름.
@@ -605,6 +616,10 @@ pub(crate) struct PlaySession {
     labels: HashMap<Entity, Label>,
     /// 유닛마다 따로 — 걷는 유닛과 서 있는 유닛의 위상이 달라야 한다.
     animators: HashMap<Entity, SpriteAnimator>,
+    /// 3D 모델 유닛의 동작 상태 (`models.rs`) — 스프라이트 재생기와 따로 돈다.
+    model_anims: HashMap<Entity, crate::models::ModelAnim>,
+    /// 마지막 tick 의 동작 신호 — [`advance_models`](Self::advance_models) 가 쓴다.
+    last_cues: HashMap<Entity, AnimCue>,
     /// 맞은 유닛의 붉은 깜빡임 — 남은 tick.
     hit_flash: HashMap<Entity, u8>,
     /// 플레이 시점 — 그리기와 클릭 판정을 바꾼다. 횡스크롤만은 규칙(중력)도 켠다 ([`Self::set_view`]).
@@ -635,6 +650,16 @@ pub(crate) struct PlaySession {
     /// 인벤토리 칸 창 — 보고 있는 가방과 위에서 몇 줄 내렸나.
     bag_tab: BagKind,
     bag_scroll: u32,
+    /// 땅을 겨누는 스킬을 겨누는 중 (K2) — 마커를 그리고, 다음 클릭이 발동이다.
+    aiming: Option<SkillId>,
+    /// 포인터가 가리키는 땅 (뷰포트 위일 때) — 조준 마커가 따라간다.
+    cursor: Option<Vec2>,
+    /// 스킬창·특성창 — 고른 칸과 스크롤 줄.
+    skill_pick: Option<usize>,
+    trait_pick: Option<usize>,
+    hotbar_pick: Option<usize>,
+    skill_scroll: u32,
+    trait_scroll: u32,
     /// 제작 창에서 고른 레시피 (지금 제작 표 안의 번호).
     craft_pick: usize,
     /// 다른 레벨로 가는 텔레포트 요청 `(레벨, 도착 위치)` (R4-2) — 에디터가 꺼내 레벨을 연다.
@@ -909,6 +934,8 @@ impl PlaySession {
             player,
             labels,
             animators: HashMap::new(),
+            model_anims: HashMap::new(),
+            last_cues: HashMap::new(),
             hit_flash: HashMap::new(),
             view: ViewMode::default(),
             facing_west: HashMap::new(),
@@ -929,6 +956,13 @@ impl PlaySession {
             faction: player_faction,
             bag_tab: BagKind::Consumable,
             bag_scroll: 0,
+            aiming: None,
+            cursor: None,
+            skill_pick: None,
+            trait_pick: None,
+            hotbar_pick: None,
+            skill_scroll: 0,
+            trait_scroll: 0,
             craft_pick: 0,
             travel: None,
             portal_levels,
@@ -1110,6 +1144,8 @@ impl PlaySession {
                     max_level: def.max_level,
                     exp: s.exp,
                     needed: world.trait_exp_needed(id, s.level),
+                    per_level: def.per_level,
+                    icon: self.data.trait_icon(id).cloned(),
                 })
             })
             .collect()
@@ -1758,6 +1794,359 @@ impl PlaySession {
         self.npc_page = NpcPage::Menu;
     }
 
+    // ── 스킬 조준 (K2) ────────────────────────────────────────────────────────
+
+    /// 포인터가 가리키는 땅 — 뷰포트 밖이면 `None`. 조준 마커가 따라간다.
+    pub(crate) fn set_cursor(&mut self, at: Option<Vec2>) {
+        self.cursor = at;
+    }
+
+    /// 겨누는 중인 스킬 (K2).
+    #[cfg(test)]
+    pub(crate) fn aiming(&self) -> Option<SkillId> {
+        self.aiming
+    }
+
+    /// 겨누기를 그만둔다 — 그만둘 것이 있었으면 `true` (Esc 가 먼저 이것을 본다).
+    pub(crate) fn cancel_aim(&mut self) -> bool {
+        self.aiming.take().is_some()
+    }
+
+    /// 겨눈 곳 — 지점 스킬이면 사거리 안으로 당긴다 (사거리 밖을 눌러도 끝에서 발동).
+    fn aim_point(&self, skill: SkillId, at: Vec2) -> Option<(Vec2, Vec2, nexus_sim::SkillDef)> {
+        let world = self.world();
+        let me = world.unit(self.player)?.pos();
+        let def = world.effective_skill(self.player, skill)?;
+        let d = at - me;
+        let at = if def.aim == nexus_sim::Aim::Point && d.length() > def.range {
+            me + d.normalize_or_zero() * def.range
+        } else {
+            at
+        };
+        Some((me, at, def))
+    }
+
+    /// 겨눈 곳으로 발동한다 — `Intent::Cast`.
+    fn cast_at(&mut self, skill: SkillId, at: Vec2) {
+        let Some((_, at, _)) = self.aim_point(skill, at) else {
+            return;
+        };
+        self.auth.submit(Intent::Cast {
+            unit: self.player,
+            skill,
+            at,
+        });
+        self.note(format!("{} — 발동", self.data.skill_name(skill)));
+    }
+
+    /// 조준 마커 (K2) — LoL 처럼 쓰는 방식마다 다르게. 표시 층에 땅을 따라 눕힌다.
+    /// - 직선(방향): 시전자에서 포인터 쪽으로 사거리만큼, 판정 폭의 띠.
+    /// - 장판(지점): 사거리 원 + 포인터(사거리 안으로 당긴 곳)의 판정 원.
+    pub(crate) fn build_aim_marker(&self, px: f32, out: &mut Vec<RenderCommand>) {
+        use nexus_sim::{Aim, Area};
+        let (Some(skill), Some(cursor)) = (self.aiming, self.cursor) else {
+            return;
+        };
+        let Some((me, at, def)) = self.aim_point(skill, cursor) else {
+            return;
+        };
+        let z = self.ground_z(me);
+        let thin = (2.0 * px).max(0.03);
+        let range_ring = [1.0, 1.0, 1.0, 0.45];
+        crate::push_ring_at(me, def.range, thin, z, BIAS_AIM, range_ring, out);
+        match def.aim {
+            Aim::Direction => {
+                let dir = (at - me).normalize_or(Vec2::X);
+                let width = match def.area {
+                    Area::Line { width } => width,
+                    _ => 0.6,
+                };
+                let fill = [0.45, 0.75, 1.0, 0.30];
+                let edge = [0.65, 0.88, 1.0, 0.95];
+                let rotation = dir.y.atan2(dir.x);
+                out.push(RenderCommand::DrawRect {
+                    center: me + dir * (def.range * 0.5),
+                    size: Vec2::new(def.range, width),
+                    rotation,
+                    z,
+                    depth_bias: BIAS_AIM,
+                    color: fill,
+                    uv: nexus_render::UvRect::FULL,
+                    texture: nexus_render::TextureId::WHITE,
+                });
+                // 띠 테두리 + 끝의 화살촉
+                let side = Vec2::new(-dir.y, dir.x) * (width * 0.5);
+                let tip = me + dir * def.range;
+                for (a, b) in [
+                    (me + side, tip + side),
+                    (me - side, tip - side),
+                    (tip + side, tip + dir * width * 0.6),
+                    (tip - side, tip + dir * width * 0.6),
+                ] {
+                    crate::push_segment_at(
+                        a,
+                        b,
+                        thin,
+                        z,
+                        BIAS_AIM + nexus_render::DEPTH_LAYER,
+                        edge,
+                        out,
+                    );
+                }
+            }
+            Aim::Point => {
+                let radius = match def.area {
+                    Area::Circle { radius } => radius,
+                    _ => 0.5,
+                };
+                let fill = [0.72, 0.52, 1.0, 0.28];
+                let edge = [0.85, 0.70, 1.0, 0.95];
+                // 원 채우기 — 겹치지 않는 가로 띠로 (알파가 고르게)
+                let strips = 12;
+                for k in 0..strips {
+                    #[allow(clippy::cast_precision_loss)]
+                    let y0 = -radius + 2.0 * radius * k as f32 / strips as f32;
+                    #[allow(clippy::cast_precision_loss)]
+                    let h = 2.0 * radius / strips as f32;
+                    let yc = y0 + h * 0.5;
+                    let w = 2.0 * (radius * radius - yc * yc).max(0.0).sqrt();
+                    out.push(RenderCommand::DrawRect {
+                        center: at + Vec2::new(0.0, yc),
+                        size: Vec2::new(w, h),
+                        rotation: 0.0,
+                        z,
+                        depth_bias: BIAS_AIM,
+                        color: fill,
+                        uv: nexus_render::UvRect::FULL,
+                        texture: nexus_render::TextureId::WHITE,
+                    });
+                }
+                crate::push_ring_at(
+                    at,
+                    radius,
+                    thin,
+                    z,
+                    BIAS_AIM + nexus_render::DEPTH_LAYER,
+                    edge,
+                    out,
+                );
+            }
+            Aim::Unit | Aim::Caster => {}
+        }
+    }
+
+    // ── 스킬창·특성창 ─────────────────────────────────────────────────────────
+
+    /// 스킬창의 보유 스킬 — 기본 공격은 빼고, 번호 순.
+    fn owned_skills(&self) -> Vec<SkillId> {
+        let world = self.world();
+        let Some(u) = world.unit(self.player) else {
+            return Vec::new();
+        };
+        let basic = u.def().basic_attack;
+        let mut owned: Vec<SkillId> = u.learned_skills().filter(|s| Some(*s) != basic).collect();
+        if u.def().class.is_none() && owned.is_empty() {
+            owned = self.hotbar.iter().flatten().copied().collect();
+        }
+        owned
+    }
+
+    /// 스킬 칸 하나 — 아이콘이 없으면 조준 방식 색(대상 지정 주황 · 직선 하늘 · 장판 보라 · 즉발 초록).
+    fn skill_cell(&self, skill: SkillId) -> crate::screen::ItemCell {
+        use nexus_sim::Aim;
+        let def = self.world().effective_skill(self.player, skill);
+        let color = match def.as_ref().map(|d| d.aim) {
+            Some(Aim::Direction) => [0.40, 0.70, 0.95, 1.0],
+            Some(Aim::Point) => [0.70, 0.50, 0.95, 1.0],
+            Some(Aim::Caster) => [0.45, 0.85, 0.50, 1.0],
+            _ => [0.92, 0.62, 0.30, 1.0],
+        };
+        crate::screen::ItemCell {
+            name: self.data.skill_name(skill),
+            color,
+            icon: self.data.skill_look(skill).1.cloned(),
+            count: 0,
+        }
+    }
+
+    pub(crate) fn skill_grid(&self) -> crate::screen::BagValues {
+        let owned = self.owned_skills();
+        crate::screen::BagValues {
+            scroll: self.skill_scroll,
+            selected: self.skill_pick.filter(|i| *i < owned.len()),
+            cells: owned.iter().map(|s| Some(self.skill_cell(*s))).collect(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn hotbar_grid(&self) -> crate::screen::BagValues {
+        crate::screen::BagValues {
+            selected: self.hotbar_pick,
+            cells: self
+                .hotbar
+                .iter()
+                .map(|s| s.map(|s| self.skill_cell(s)))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn trait_grid(&self) -> crate::screen::BagValues {
+        let lines = self.trait_lines();
+        crate::screen::BagValues {
+            scroll: self.trait_scroll,
+            selected: self.trait_pick.filter(|i| *i < lines.len()),
+            cells: lines
+                .iter()
+                .map(|l| {
+                    Some(crate::screen::ItemCell {
+                        name: format!("{} Lv{}", l.name, l.level),
+                        // 얻은 특성은 금빛, 아직 0 레벨이면 흐리게
+                        color: if l.level > 0 {
+                            [0.95, 0.78, 0.35, 1.0]
+                        } else {
+                            [0.42, 0.42, 0.48, 1.0]
+                        },
+                        icon: l.icon.clone(),
+                        count: l.level,
+                    })
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// 스킬창·특성창의 고른 것의 이름과 설명.
+    pub(crate) fn picked_texts(&self) -> crate::screen::PickedTexts {
+        use nexus_sim::{Aim, Area};
+        let mut out = crate::screen::PickedTexts::default();
+        let owned = self.owned_skills();
+        if let Some(skill) = self.skill_pick.and_then(|i| owned.get(i).copied()) {
+            out.skill_name = self.data.skill_name(skill);
+            if let Some(def) = self.world().effective_skill(self.player, skill) {
+                let flies = self.data.skill_projectile(skill).is_some();
+                let kind = match (def.aim, def.area) {
+                    (Aim::Direction, _) if flies => "직선 투사체",
+                    (Aim::Direction, _) => "직선",
+                    (Aim::Point, _) => "장판 (지점)",
+                    (Aim::Caster, Area::Single) => "즉발",
+                    (Aim::Caster, _) => "즉발 (자신 주변)",
+                    (Aim::Unit, _) if flies => "대상 지정 (투사체)",
+                    (Aim::Unit, _) => "대상 지정",
+                };
+                let mut info = format!(
+                    "{kind} · 재사용 {:.1}초 · MP {}",
+                    def.cooldown().as_secs_f32(),
+                    def.mp_cost
+                );
+                if def.range > 0.0 {
+                    info.push_str(&format!(" · 사거리 {:.1}m", def.range));
+                }
+                if let Some(i) = self.hotbar.iter().position(|s| *s == Some(skill)) {
+                    // 한 줄이라도 아끼게 수치 줄에 붙인다 — 설명 칸이 좁다
+                    info.push_str(&format!(" · 키 {}", i + 1));
+                }
+                let (description, _) = self.data.skill_look(skill);
+                if !description.is_empty() {
+                    info.push('\n');
+                    info.push_str(description);
+                }
+                out.skill_info = info;
+            }
+        }
+        if let Some(l) = self
+            .trait_pick
+            .and_then(|i| self.trait_lines().into_iter().nth(i))
+        {
+            out.trait_name = l.name.clone();
+            let b = l.per_level;
+            let bonus: Vec<String> = [
+                ("최대 HP", b.max_hp, ""),
+                ("최대 MP", b.max_mp, ""),
+                ("공격", b.attack, ""),
+                ("방어", b.defense, ""),
+                ("이동 속도", b.move_pct, "%"),
+            ]
+            .iter()
+            .filter(|(_, v, _)| *v != 0)
+            .map(|(n, v, u)| format!("{n} {v:+}{u}"))
+            .collect();
+            let mut info = format!("Lv {}/{}", l.level, l.max_level);
+            if l.level < l.max_level {
+                info.push_str(&format!(" · 다음까지 {}/{}", l.exp, l.needed));
+            }
+            if !bonus.is_empty() {
+                info.push_str(&format!("\n레벨마다: {}", bonus.join(" · ")));
+                let total = b.times(l.level);
+                if l.level > 0 {
+                    let t: Vec<String> = [
+                        ("최대 HP", total.max_hp, ""),
+                        ("최대 MP", total.max_mp, ""),
+                        ("공격", total.attack, ""),
+                        ("방어", total.defense, ""),
+                        ("이동 속도", total.move_pct, "%"),
+                    ]
+                    .iter()
+                    .filter(|(_, v, _)| *v != 0)
+                    .map(|(n, v, u)| format!("{n} {v:+}{u}"))
+                    .collect();
+                    info.push_str(&format!("\n지금: {}", t.join(" · ")));
+                }
+            }
+            if !l.description.is_empty() {
+                info.push('\n');
+                info.push_str(&l.description);
+            }
+            out.trait_info = info;
+        }
+        out
+    }
+
+    /// 스킬창 — 보유 스킬 칸을 고른다.
+    pub(crate) fn pick_skill(&mut self, i: usize) {
+        self.skill_pick = Some(i);
+    }
+
+    /// 특성창 — 특성 칸을 고른다.
+    pub(crate) fn pick_trait(&mut self, i: usize) {
+        self.trait_pick = Some(i);
+    }
+
+    /// 스킬창 — 장착 칸을 고른다. 같은 칸을 다시 누르면 고르기를 푼다.
+    pub(crate) fn pick_hotbar(&mut self, i: usize) {
+        self.hotbar_pick = if self.hotbar_pick == Some(i) {
+            None
+        } else {
+            Some(i)
+        };
+    }
+
+    /// 스킬·특성 칸 격자 스크롤.
+    pub(crate) fn scroll_grid(&mut self, source: crate::screen::GridSource, row: u32) {
+        match source {
+            crate::screen::GridSource::Skills => self.skill_scroll = row,
+            crate::screen::GridSource::Traits => self.trait_scroll = row,
+            crate::screen::GridSource::Bag => self.bag_scroll = row,
+            crate::screen::GridSource::Hotbar => {}
+        }
+    }
+
+    /// 스킬창 「장착」 — 고른 스킬을 고른 장착 칸에, 칸을 고르지 않았으면 첫 빈 칸에.
+    pub(crate) fn equip_picked_skill(&mut self) {
+        let owned = self.owned_skills();
+        let Some(skill) = self.skill_pick.and_then(|i| owned.get(i).copied()) else {
+            self.note(String::from("장착할 스킬을 먼저 고르세요"));
+            return;
+        };
+        let slot = self
+            .hotbar_pick
+            .or_else(|| self.hotbar.iter().position(Option::is_none));
+        match slot {
+            Some(i) => self.assign_hotbar(skill, Some(i)),
+            None => self.note(String::from("빈 장착 칸이 없습니다 — 칸을 골라 바꾸세요")),
+        }
+    }
+
     /// 플레이어가 가진 스킬 — 스킬 창용 (R3). 직업이 없는 게임이면 단축키에 있는 스킬을 보인다.
     pub(crate) fn skill_lines(&self) -> Vec<SkillLine> {
         let world = self.world();
@@ -2170,6 +2559,11 @@ impl PlaySession {
     ///
     /// `px` 는 화면 1픽셀의 월드 길이 — 멀리서 봐도 작은 대상을 누를 수 있게 한다.
     pub(crate) fn click(&mut self, at: Vec2, px: f32) {
+        // 겨누는 중이면 이 클릭이 발동이다
+        if let Some(skill) = self.aiming.take() {
+            self.cast_at(skill, at);
+            return;
+        }
         let world = self.auth.world();
         let Some(me) = world.unit(self.player).filter(|u| u.is_alive()) else {
             return;
@@ -2264,6 +2658,7 @@ impl PlaySession {
                 BagKind::Equipment => BagTab::Equipment,
             },
             scroll: self.bag_scroll,
+            selected: None,
             cells: (0..nexus_sim::BAG_SLOTS)
                 .map(|i| {
                     bag.and_then(|b| b.get(i))
@@ -2331,7 +2726,25 @@ impl PlaySession {
     pub(crate) fn player_preview(
         &self,
         sprites: &SpriteLibrary,
+        models: &crate::models::ModelLibrary,
     ) -> Option<crate::screen::LookView> {
+        // 3D 외형이면 입은 장비까지 조립한 메쉬를 정면으로, 지금 동작 그대로
+        if let Some((body, meshes)) = self.player_rig(models) {
+            let anim = self
+                .model_anims
+                .get(&self.player)
+                .copied()
+                .unwrap_or_default();
+            let mut pose = Vec::new();
+            body.push_pose(&anim, 0.0, &mut pose);
+            return Some(crate::screen::LookView {
+                meshes,
+                pose,
+                height: body.height,
+                headings: vec![0.0],
+                ..Default::default()
+            });
+        }
         let u = self.world().unit(self.player)?;
         let worn: Vec<(EquipSlot, ItemId)> = u
             .inventory()
@@ -2698,6 +3111,23 @@ impl PlaySession {
     /// 쿨타임·MP 는 **누르는 순간** 확인해 이유를 기록에 남긴다 — 예약해 두고 조용히 기다리면
     /// 눌렀는데 왜 안 나가는지 알 수 없다. 이때 하던 주문은 그대로 둔다.
     pub(crate) fn use_skill(&mut self, key: usize) {
+        // 땅을 겨누는 스킬(장판·직선)은 조준부터 — 같은 키를 다시 누르면 그만둔다.
+        if let Ok((_, skill)) = self.plan_skill(key)
+            && let Some(def) = self.world().effective_skill(self.player, skill)
+            && matches!(def.aim, nexus_sim::Aim::Point | nexus_sim::Aim::Direction)
+        {
+            if self.aiming == Some(skill) {
+                self.aiming = None;
+                self.note(format!("{} — 겨누기 그만", self.data.skill_name(skill)));
+            } else {
+                self.aiming = Some(skill);
+                self.note(format!(
+                    "{} — 겨누는 중: 클릭하면 발동 (같은 키·Esc 로 그만)",
+                    self.data.skill_name(skill)
+                ));
+            }
+            return;
+        }
         match self.plan_skill(key) {
             // 회복 스킬은 자신에게 곧바로 — 하던 주문(공격·이동)은 그대로 둔다.
             Ok((target, skill)) if target == self.player => {
@@ -2753,7 +3183,8 @@ impl PlaySession {
                 def.mp_cost
             ));
         }
-        if def.is_heal() {
+        // 즉발(자신 기준)·땅을 겨누는 스킬은 대상을 고르지 않는다 — 부르는 쪽이 갈라 쓴다.
+        if def.is_heal() || def.aim != nexus_sim::Aim::Unit {
             return Ok((self.player, skill));
         }
         let current = self
@@ -2811,6 +3242,92 @@ impl PlaySession {
     // ── 진행 ─────────────────────────────────────────────────────────────────
 
     /// 한 tick. **고정 timestep 에서만** 부른다 — 애니메이션도 여기서 진행한다.
+    /// 이 유닛이 지금 시점에서 쓰는 3D 모델 — 플레이어는 고른 종족의 모델이 먼저, 없으면 액터의 모델.
+    fn model_of<'m>(
+        &self,
+        unit: Entity,
+        actor: ActorId,
+        models: &'m crate::models::ModelLibrary,
+    ) -> Option<&'m crate::models::LoadedModel> {
+        if unit == self.player
+            && let Some((body, _)) = self.player_rig(models)
+        {
+            return Some(body);
+        }
+        let race = if unit == self.player { self.race } else { None };
+        models.model_for(actor, race, self.view)
+    }
+
+    /// 플레이어의 3D 외형 (캐릭터 만들기에서 3D 템플릿을 골랐을 때) — 몸(애니메이션 뼈대)과 같은 관절 묶음으로
+    /// 겹쳐 그릴 메쉬들 `(메쉬, 곱할 색)`: 몸(피부색) · 고른 파츠 · 입은 3D 장비.
+    /// 3D 장비가 차지한 자리의 파츠(투구 → 머리, 갑옷 → 상의)는 빠진다 — 2D 종이 인형과 같은 규칙.
+    /// 아직 올라가지 않았거나 횡스크롤이면 `None`.
+    pub(crate) fn player_rig<'m>(
+        &self,
+        models: &'m crate::models::ModelLibrary,
+    ) -> Option<(&'m crate::models::LoadedModel, Vec<Layer>)> {
+        if self.view == ViewMode::Side {
+            return None;
+        }
+        let look = self.look()?;
+        if !crate::game_data::is_mesh_path(&look.body) {
+            return None;
+        }
+        let body = models.path(&look.body)?;
+        let gear: Vec<(EquipSlot, Vec<&str>)> = self
+            .world()
+            .unit(self.player)
+            .map(|u| {
+                u.inventory()
+                    .worn()
+                    .map(|(pos, item)| (pos.slot, self.data.item_meshes(item, self.race)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let covered = |slot: EquipSlot| gear.iter().any(|(s, m)| *s == slot && !m.is_empty());
+        let mut out = vec![(body.mesh, look.skin)];
+        for p in &look.parts {
+            if p.slot.is_some_and(covered) {
+                continue;
+            }
+            if let Some(m) = models.path(&p.sheet) {
+                out.push((m.mesh, p.tint));
+            }
+        }
+        for path in gear.iter().flat_map(|(_, paths)| paths) {
+            if let Some(m) = models.path(path) {
+                out.push((m.mesh, NO_TINT));
+            }
+        }
+        Some((body, out))
+    }
+
+    /// 3D 모델 유닛의 동작을 한 tick 진행한다 — [`tick`](Self::tick) 바로 뒤에 부른다 (마지막 tick 의 신호를 쓴다).
+    pub(crate) fn advance_models(&mut self, dt: Duration, models: &crate::models::ModelLibrary) {
+        use crate::models::Signals;
+        let world = self.auth.world();
+        for (unit, label) in &self.labels {
+            let Some(model) = self.model_of(*unit, label.actor, models) else {
+                continue;
+            };
+            let Some(u) = world.unit(*unit) else {
+                continue;
+            };
+            let cue = self.last_cues.get(unit).copied().unwrap_or_default();
+            self.model_anims.entry(*unit).or_default().step(
+                model,
+                Signals {
+                    alive: u.is_alive(),
+                    moving: u.is_moving(),
+                    attacked: cue.attacked,
+                    hit: cue.hit,
+                    died: cue.died,
+                },
+                dt,
+            );
+        }
+    }
+
     pub(crate) fn tick(&mut self, dt: Duration, sprites: Option<&SpriteLibrary>) {
         // 기본 부활 — 시각이 되면 저장 지점(처음 선 자리, 이어 하기면 저장한 자리)에서 일으킨다.
         // 부활도 Intent 다: 단계 3 에서는 서버가 받아들일지 정한다.
@@ -2835,6 +3352,7 @@ impl PlaySession {
         }
         let events = self.auth.tick(dt);
         let cues = AnimCue::collect(&events);
+        self.last_cues.clone_from(&cues);
         for event in events {
             // 다른 레벨로 가는 텔레포트 (R4-2) — 레벨을 여는 것은 에디터의 일.
             if let Event::Traveled { unit, travel, pos } = event
@@ -3059,6 +3577,7 @@ impl PlaySession {
                 self.labels.insert(unit, label);
             }
             self.animators.remove(&replaces);
+            self.model_anims.remove(&replaces);
             self.hit_flash.remove(&replaces);
             self.facing_west.remove(&replaces);
             if self.player == replaces {
@@ -3082,6 +3601,7 @@ impl PlaySession {
         if let Event::Despawned { unit } = event {
             self.labels.remove(&unit);
             self.animators.remove(&unit);
+            self.model_anims.remove(&unit);
             self.hit_flash.remove(&unit);
             self.facing_west.remove(&unit);
             if self.attack_target() == Some(unit) {
@@ -3723,6 +4243,7 @@ impl PlaySession {
         px: f32,
         sprites: &SpriteLibrary,
         models: &crate::models::ModelLibrary,
+        joints: &mut Vec<nexus_core::Mat4>,
         out: &mut Vec<RenderCommand>,
     ) {
         let idle_animator = SpriteAnimator::default();
@@ -3744,13 +4265,27 @@ impl PlaySession {
                 None
             };
             // 이 시점에 3D 모델이 있는 액터는 시트 대신 메쉬 — 월드 방향 그대로 돌린다 (카메라 yaw 무관).
-            if let Some(model) = models.model(self.actor_of(unit), self.view) {
+            if let Some(model) = self.model_of(unit, self.actor_of(unit), models) {
                 let at = u.render_pos(alpha);
-                out.push(RenderCommand::DrawMesh {
-                    mesh: model.mesh,
-                    transform: model.transform(at.extend(self.ground_z(at)), u.heading()),
-                    tint: effect.unwrap_or(NO_TINT),
-                });
+                // 20Hz tick 사이를 alpha 만큼 앞당겨 매끄럽게
+                let anim = self.model_anims.get(&unit).copied().unwrap_or_default();
+                let first = model.push_pose(&anim, alpha * TICK_SECS, joints);
+                let transform = model.transform(at.extend(self.ground_z(at)), u.heading());
+                // 조립한 3D 외형이면 몸·파츠·장비를 같은 관절 묶음으로 겹쳐 그린다
+                let meshes = match self.player_rig(models).filter(|_| unit == self.player) {
+                    Some((_, meshes)) => meshes,
+                    None => vec![(model.mesh, NO_TINT)],
+                };
+                // 고른 색(피부·머리·옷)은 물들이는 재질에만 — 피격·시체 색은 메쉬 전체에
+                for (mesh, dye) in meshes {
+                    out.push(RenderCommand::DrawMesh {
+                        mesh,
+                        transform,
+                        tint: effect.unwrap_or(NO_TINT),
+                        joints: first,
+                        dye,
+                    });
+                }
                 continue;
             }
             let (tint, fallback) = match (effect, self.labels.get(&unit)) {
@@ -3836,7 +4371,7 @@ impl PlaySession {
         const NO_SHEET_HEIGHT: f32 = 1.5;
 
         for (unit, u) in self.world().units().filter(|(_, u)| u.is_alive()) {
-            let height = match models.model(self.actor_of(unit), self.view) {
+            let height = match self.model_of(unit, self.actor_of(unit), models) {
                 Some(m) => m.height,
                 None => sprites.map_or(NO_SHEET_HEIGHT, |s| {
                     self.body_and_parts(unit, &[], None, s).0.height(px)
@@ -4452,22 +4987,76 @@ mod tests {
         s.log.back().cloned().unwrap_or_default()
     }
 
+    /// 쓰는 방식마다 다르게 (K2) — 직선·장판은 겨눈 뒤 클릭으로, 즉발은 바로. 같은 키는 겨누기를 그만둔다.
+    #[test]
+    fn ground_skills_aim_first_and_instant_buffs_fire_at_once() {
+        let mut s = session();
+        let me = s.player();
+        let at = s.world().unit(me).unwrap().pos();
+        // 7번 = 수호의 외침 (즉발) — 겨누지 않고 바로 자신에게 수호
+        s.use_skill(7);
+        assert_eq!(s.aiming(), None);
+        s.tick(DT, None);
+        assert!(
+            s.world().unit(me).unwrap().has_buff(nexus_sim::BuffId(2)),
+            "수호"
+        );
+        // 6번 = 대지 균열 (장판) — 겨누는 중, 같은 키면 그만
+        s.use_skill(6);
+        assert_eq!(s.aiming(), Some(SkillId(15)));
+        s.use_skill(6);
+        assert_eq!(s.aiming(), None);
+        // 5번 = 바람 칼날 (직선) — 겨눈 뒤 클릭하면 곧게 날아간다 (이동하지 않는다)
+        s.use_skill(5);
+        assert_eq!(s.aiming(), Some(SkillId(14)));
+        s.click(at + Vec2::new(5.0, 0.0), 0.05);
+        assert_eq!(s.aiming(), None, "클릭이 발동");
+        s.tick(DT, None);
+        assert!(
+            !s.world().projectiles().is_empty() || last_log(&s).contains("발동"),
+            "{:?}",
+            s.log
+        );
+        assert!(
+            s.world()
+                .unit(me)
+                .unwrap()
+                .cooldown_left(SkillId(14), s.world().now())
+                > Duration::ZERO,
+            "쓴 스킬은 쿨타임"
+        );
+        // 장판은 사거리 밖을 눌러도 끝까지 당겨 발동한다
+        s.use_skill(6);
+        s.click(at + Vec2::new(50.0, 0.0), 0.05);
+        s.tick(DT, None);
+        assert!(
+            s.world()
+                .unit(me)
+                .unwrap()
+                .cooldown_left(SkillId(15), s.world().now())
+                > Duration::ZERO
+        );
+    }
+
     #[test]
     fn the_hotbar_comes_from_the_controlled_actor() {
         let s = session();
         assert_eq!(
-            s.hotbar[..4],
+            s.hotbar[..7],
             [
                 Some(SkillId(5)),
                 Some(SkillId(6)),
                 Some(SkillId(7)),
-                Some(SkillId(8))
+                Some(SkillId(8)),
+                Some(SkillId(14)),
+                Some(SkillId(15)),
+                Some(SkillId(16))
             ],
             "rules.ron: classes.1.skills (시작 스킬이 처음 단축키에 차례로)"
         );
         assert_eq!(s.hotbar.len(), HOTBAR_SLOTS);
         let slots = s.skill_slots();
-        assert_eq!(slots.len(), 4);
+        assert_eq!(slots.len(), 7);
         assert!(slots.iter().all(|x| x.usable && x.cooldown == 0.0));
     }
 
@@ -4581,8 +5170,8 @@ mod tests {
             },
             "하던 주문은 그대로"
         );
-        s.use_skill(7);
-        assert_eq!(last_log(&s), "단축키 7 에 스킬이 없습니다");
+        s.use_skill(9);
+        assert_eq!(last_log(&s), "단축키 9 에 스킬이 없습니다");
     }
 
     // ── 전투 동작 ────────────────────────────────────────────────────────────
@@ -5424,7 +6013,7 @@ mod tests {
             s.log
         );
         let lines = s.skill_lines();
-        assert_eq!(lines.len(), 4, "전사의 시작 스킬 넷");
+        assert_eq!(lines.len(), 7, "전사의 시작 스킬 일곱 (쓰는 방식 셋 포함)");
         assert_eq!((lines[0].name.as_str(), lines[0].mp_cost), ("강베기", 15));
         assert_eq!(lines[0].slot, Some(0));
     }

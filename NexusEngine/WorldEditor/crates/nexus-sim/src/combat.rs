@@ -251,6 +251,20 @@ pub struct Projectile {
     pub(crate) speed: f32,
     pub(crate) pos: nexus_core::Vec2,
     pub(crate) prev_pos: nexus_core::Vec2,
+    /// 곧게 날아가는 스킬샷 (K2) — 있으면 `target` 을 따라가지 않고 이 길로 가다가
+    /// **처음 닿는 적대 유닛**에게 들어가고, 아무도 없으면 사거리 끝에서 사라진다.
+    pub(crate) line: Option<StraightPath>,
+}
+
+/// 곧게 날아가는 길 (K2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StraightPath {
+    /// 단위 방향.
+    pub(crate) dir: nexus_core::Vec2,
+    /// 남은 거리 (m).
+    pub(crate) left: f32,
+    /// 판정 폭 (m) — 길에서 이 반만큼 + 몸 반지름 안이면 닿는다.
+    pub(crate) width: f32,
 }
 
 impl Projectile {
@@ -1369,6 +1383,101 @@ mod shape_tests {
         };
         let (mut auth, me, [near, ..]) = arena(def);
         let events = cast(&mut auth, me, near);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Rejected {
+                reason: Rejection::NeedsAim,
+                ..
+            }
+        )));
+    }
+
+    fn ground_cast(auth: &mut LocalAuthority, me: Entity, at: Vec2) -> Vec<Event> {
+        auth.submit(Intent::Cast {
+            unit: me,
+            skill: SPELL,
+            at,
+        });
+        auth.tick(DT)
+    }
+
+    fn damage_all() -> Vec<SkillEffect> {
+        vec![SkillEffect {
+            to: Affects::Target,
+            kind: EffectKind::Damage {
+                power_per_mille: 1000,
+            },
+        }]
+    }
+
+    #[test]
+    fn a_point_cast_hits_enemies_around_the_spot_and_not_beyond_its_range() {
+        let def = SkillDef {
+            range: 5.0,
+            aim: Aim::Point,
+            area: Area::Circle { radius: 1.0 },
+            effects: damage_all(),
+            ..SkillDef::default()
+        };
+        let (mut auth, me, [near, far, west, friend]) = arena(def);
+        // 사거리 밖 지점은 거절 — 다가가는 것은 내는 쪽의 일
+        let events = ground_cast(&mut auth, me, Vec2::new(12.0, 5.0));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Rejected {
+                reason: Rejection::OutOfRange,
+                ..
+            }
+        )));
+        // 동쪽 가까운 적 자리 — 그 둘레 1m 만 (to: Target 은 적으로 읽는다)
+        let hit = damaged(&ground_cast(&mut auth, me, Vec2::new(6.5, 5.0)));
+        assert_eq!(hit, vec![near]);
+        assert!(!hit.contains(&far) && !hit.contains(&west) && !hit.contains(&friend));
+    }
+
+    #[test]
+    fn a_skillshot_flies_straight_and_stops_at_the_first_enemy() {
+        let def = SkillDef {
+            range: 8.0,
+            aim: Aim::Direction,
+            area: Area::Line { width: 0.6 },
+            effects: damage_all(),
+            ..SkillDef::default()
+        };
+        let (mut auth, me, [near, far, west, _]) = arena(def);
+        auth.world_mut().define_skill_projectile(SPELL, 20.0);
+        // 동쪽으로 — 가까운 적에게만 들어가고 먼 적은 무사하다 (관통하지 않는다)
+        let mut hit = damaged(&ground_cast(&mut auth, me, Vec2::new(9.0, 5.0)));
+        for _ in 0..10 {
+            hit.extend(damaged(&auth.tick(DT)));
+        }
+        assert_eq!(hit, vec![near]);
+        assert!(!hit.contains(&far) && !hit.contains(&west));
+        assert!(auth.world().projectiles().is_empty(), "닿으면 사라진다");
+        // 북쪽(아무도 없는 쪽)으로 쏘면 사거리 끝에서 사라진다
+        let mut w = Vec::new();
+        for _ in 0..60 {
+            w.extend(damaged(&auth.tick(DT)));
+        }
+        let shot = ground_cast(&mut auth, me, Vec2::new(5.0, 12.0));
+        assert!(damaged(&shot).is_empty());
+        for _ in 0..20 {
+            assert!(damaged(&auth.tick(DT)).is_empty());
+        }
+        assert!(
+            auth.world().projectiles().is_empty(),
+            "사거리를 다 가면 사라진다"
+        );
+    }
+
+    #[test]
+    fn a_unit_skill_cannot_be_ground_cast() {
+        let (mut auth, me, _) = arena(SkillDef {
+            range: 3.0,
+            effects: damage_all(),
+            ..SkillDef::default()
+        });
+        let events = ground_cast(&mut auth, me, Vec2::new(6.0, 5.0));
         assert!(events.iter().any(|e| matches!(
             e,
             Event::Rejected {

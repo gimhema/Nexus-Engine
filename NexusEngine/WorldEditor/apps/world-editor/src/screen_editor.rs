@@ -32,8 +32,8 @@ use nexus_render_wgpu::egui;
 
 use crate::edit::PointerInput;
 use crate::screen::{
-    Action, Anchor, BarSource, Rect, ScreenFile, Screens, Show, SlotName, Values, Widget,
-    WidgetKind,
+    Action, Anchor, BarSource, GridSource, Rect, ScreenFile, Screens, Show, SlotName, Values,
+    Widget, WidgetKind,
 };
 
 /// 되돌리기 기록 상한 — 존 편집(256)보다 짧게. 화면은 위젯 몇십 개뿐이다.
@@ -442,6 +442,7 @@ impl ScreenEditor {
                     WidgetKind::ItemGrid {
                         columns: 6,
                         rows: 5,
+                        source: GridSource::Bag,
                     },
                 ),
                 (
@@ -453,6 +454,12 @@ impl ScreenEditor {
                 ),
                 ("+ 플레이어 모습", WidgetKind::PlayerPreview),
                 ("+ 레시피 아이콘", WidgetKind::RecipeIcon),
+                (
+                    "+ 고른 칸 아이콘",
+                    WidgetKind::PickedIcon {
+                        source: GridSource::Skills,
+                    },
+                ),
                 (
                     "+ 문단",
                     WidgetKind::Paragraph {
@@ -1014,7 +1021,18 @@ fn kind_fields(
         WidgetKind::Buffs => {
             ui.weak("조작하는 액터에게 걸린 버프를 가로로 그립니다 — 표시 데이터의 색에 남은 초.");
         }
-        WidgetKind::ItemGrid { columns, rows } => {
+        WidgetKind::ItemGrid {
+            columns,
+            rows,
+            source,
+        } => {
+            egui::ComboBox::from_label("보는 칸")
+                .selected_text(source.label())
+                .show_ui(ui, |ui| {
+                    for choice in GridSource::ALL {
+                        ui.selectable_value(source, choice, choice.label());
+                    }
+                });
             ui.horizontal(|ui| {
                 ui.label("열");
                 ui.add(egui::DragValue::new(columns).range(1..=20));
@@ -1047,6 +1065,16 @@ fn kind_fields(
         }
         WidgetKind::RecipeIcon => {
             ui.weak("제작 창에서 고른 레시피의 결과물 아이콘을 크게 그립니다.");
+        }
+        WidgetKind::PickedIcon { source } => {
+            egui::ComboBox::from_label("보는 칸")
+                .selected_text(source.label())
+                .show_ui(ui, |ui| {
+                    for choice in [GridSource::Skills, GridSource::Traits] {
+                        ui.selectable_value(source, choice, choice.label());
+                    }
+                });
+            ui.weak("스킬창·특성창의 칸 격자에서 고른 것의 아이콘을 크게 그립니다.");
         }
         WidgetKind::CharacterPreview => {
             ui.weak(
