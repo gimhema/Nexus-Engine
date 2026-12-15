@@ -1695,6 +1695,12 @@ impl Editor {
     /// 화면이 읽는 값 — 플레이 값에 캐릭터 만들기 미리보기(C3)·진영/종족 고르기·장비창 그림을 얹는다.
     fn screen_values(&self, show_items: bool) -> Values {
         let mut values = Values::of(self.play.as_ref(), show_items);
+        // 지금 레벨 이름 (HUD {zone_name})
+        values.zone_name = self
+            .shell
+            .as_ref()
+            .and_then(|s| self.levels.level(&s.level))
+            .map_or_else(String::new, |l| l.name.clone());
         values.look = self.look_view();
         values.player = self
             .play

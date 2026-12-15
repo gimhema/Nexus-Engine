@@ -32,8 +32,8 @@ use nexus_render_wgpu::egui;
 
 use crate::edit::PointerInput;
 use crate::screen::{
-    Action, Anchor, BarSource, GridSource, Rect, ScreenFile, Screens, Show, SlotName, Values,
-    Widget, WidgetKind,
+    Action, Anchor, BarSource, GridSource, Rect, ScreenFile, Screens, Show, SlotName, Style,
+    Values, Widget, WidgetKind,
 };
 
 /// 되돌리기 기록 상한 — 존 편집(256)보다 짧게. 화면은 위젯 몇십 개뿐이다.
@@ -80,7 +80,10 @@ pub(crate) struct ScreenEditor {
     saved_scale: u32,
     /// 고른 위젯의 이름.
     selected: Option<String>,
-    history: Vec<(ScreenFile, u32)>,
+    history: Vec<(ScreenFile, u32, Style)>,
+    /// 테마의 위젯 색·칸 크기 (UI 1단계) — 편집 중 / 마지막 저장.
+    style: Style,
+    saved_style: Style,
     drag: Option<Drag>,
     status: Option<(bool, String)>,
     new_widget: String,
@@ -108,6 +111,8 @@ impl ScreenEditor {
         self.scripts = button_scripts();
         self.scale = screens.theme().map_or(2, |t| t.scale.max(1));
         self.saved_scale = self.scale;
+        self.style = screens.style();
+        self.saved_style = self.style;
         if self.screen.is_none() {
             let id = screens
                 .ids()
@@ -161,7 +166,9 @@ impl ScreenEditor {
 
     /// 저장하지 않은 변경이 있다.
     pub(crate) fn is_dirty(&self) -> bool {
-        self.screen != self.saved || (self.screen.is_some() && self.scale != self.saved_scale)
+        self.screen != self.saved
+            || (self.screen.is_some()
+                && (self.scale != self.saved_scale || self.style != self.saved_style))
     }
 
     /// 마지막 알림 — 상태 바가 가져간다.
@@ -226,6 +233,7 @@ impl ScreenEditor {
             screens.set_screen(&self.current, screen.clone());
         }
         screens.set_scale(self.scale);
+        screens.set_style(self.style);
     }
 
     /// 화면의 포인터. **처리했으면 `true`** — 그러면 클릭이 게임 명령·버튼으로 가지 않는다.
@@ -454,6 +462,7 @@ impl ScreenEditor {
                 ),
                 ("+ 플레이어 모습", WidgetKind::PlayerPreview),
                 ("+ 레시피 아이콘", WidgetKind::RecipeIcon),
+                ("+ 미니맵", WidgetKind::Minimap { range: 30.0 }),
                 (
                     "+ 고른 칸 아이콘",
                     WidgetKind::PickedIcon {
@@ -553,6 +562,30 @@ impl ScreenEditor {
             });
             ui.weak("앵커 기준점에서 오른쪽·아래가 + 입니다 (UI 픽셀).");
 
+            // 이 위젯만의 색 (UI 1단계) — 켠 칸만 테마 색 대신
+            let theme = self.style;
+            egui::CollapsingHeader::new("색 덮어쓰기 (이 위젯만)")
+                .id_salt(("widget_style", w.id.clone()))
+                .show(ui, |ui| {
+                    egui::Grid::new(("widget_style_grid", w.id.clone()))
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            for (key, label, slot) in w.style.slots_mut() {
+                                let mut on = slot.is_some();
+                                if ui.checkbox(&mut on, label).changed() {
+                                    *slot = on.then(|| theme_default(&theme, key));
+                                }
+                                match slot {
+                                    Some(c) => color_edit(ui, c),
+                                    None => {
+                                        ui.weak("테마");
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+
             // 크기 — 고정 / 내용에 맞춤.
             let bar = matches!(w.kind, WidgetKind::Bar { .. });
             let mut fixed = w.size.is_some();
@@ -625,7 +658,7 @@ impl ScreenEditor {
         } else if let Some(parent) = reparent {
             self.reparent(&id, parent.as_deref());
         } else if self.screen.as_ref() != Some(&before) {
-            self.history.push((before, self.scale));
+            self.history.push((before, self.scale, self.style));
             self.trim_history();
         }
 
@@ -648,6 +681,39 @@ impl ScreenEditor {
         ui.weak("삭제는 자식까지 함께 지웁니다. 순서 뒤쪽이 화면에서 위에 그려집니다.");
     }
 
+    /// 테마 색·칸 크기 (UI 1단계) — 모든 화면에 적용. 값이 바뀐 프레임마다 되돌리기 한 스텝.
+    fn theme_style(&mut self, ui: &mut egui::Ui) {
+        let before = self.style;
+        egui::CollapsingHeader::new("테마 색·칸 크기 (모든 화면)")
+            .id_salt("theme_style")
+            .show(ui, |ui| {
+                egui::Grid::new("theme_style_grid")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for (_, label, v) in self.style.colors_mut() {
+                            ui.label(label);
+                            color_edit(ui, v);
+                            ui.end_row();
+                        }
+                        for (_, label, v) in self.style.sizes_mut() {
+                            ui.label(label);
+                            ui.add(egui::DragValue::new(v).speed(0.5).range(1.0..=96.0));
+                            ui.end_row();
+                        }
+                    });
+                if ui.button("기본값으로").clicked() {
+                    self.style = Style::default();
+                }
+                ui.weak("크기는 UI 픽셀 (배율을 곱하기 전). 단축키·버프 칸은 위젯 크기를 정하면 그 높이를 따른다.");
+            });
+        if self.style != before
+            && let Some(screen) = self.screen.clone()
+        {
+            self.history.push((screen, self.scale, before));
+            self.trim_history();
+        }
+    }
+
     fn footer(&mut self, ui: &mut egui::Ui) {
         let before_scale = self.scale;
         ui.horizontal(|ui| {
@@ -662,9 +728,10 @@ impl ScreenEditor {
         if self.scale != before_scale
             && let Some(screen) = self.screen.clone()
         {
-            self.history.push((screen, before_scale));
+            self.history.push((screen, before_scale, self.style));
             self.trim_history();
         }
+        self.theme_style(ui);
 
         ui.horizontal(|ui| {
             let label = if self.is_dirty() {
@@ -678,10 +745,11 @@ impl ScreenEditor {
             if ui
                 .add_enabled(!self.history.is_empty(), egui::Button::new("되돌리기"))
                 .clicked()
-                && let Some((screen, scale)) = self.history.pop()
+                && let Some((screen, scale, style)) = self.history.pop()
             {
                 self.screen = Some(screen);
                 self.scale = scale;
+                self.style = style;
             }
             if ui
                 .add_enabled(self.is_dirty(), egui::Button::new("원래대로"))
@@ -690,6 +758,7 @@ impl ScreenEditor {
                 self.remember();
                 self.screen = self.saved.clone();
                 self.scale = self.saved_scale;
+                self.style = self.saved_style;
             }
         });
 
@@ -844,23 +913,27 @@ impl ScreenEditor {
             self.status = Some((true, e));
             return;
         }
-        let scale_note = match self.save_scale() {
+        let scale_note = match self.save_theme() {
             Ok(()) => String::new(),
-            Err(e) => format!(" (배율은 저장하지 못함 — {e})"),
+            Err(e) => format!(" (테마 배율·색은 저장하지 못함 — {e})"),
         };
         self.saved = Some(screen);
         self.saved_scale = self.scale;
+        self.saved_style = self.style;
         self.status = Some((false, format!("{} 저장{scale_note}", path.display())));
     }
 
-    /// 테마의 `scale` 줄만 갈아 끼운다 — 주석을 지키려고 (화면 파일과 규칙이 다르다).
-    fn save_scale(&self) -> Result<(), String> {
-        if self.scale == self.saved_scale {
+    /// 테마의 `scale` 줄과 `style` 블록만 갈아 끼운다 — 주석을 지키려고 (화면 파일과 규칙이 다르다).
+    fn save_theme(&self) -> Result<(), String> {
+        if self.scale == self.saved_scale && self.style == self.saved_style {
             return Ok(());
         }
         let path = Path::new(crate::screen::THEME_PATH);
         let base = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let text = crate::screen::patch_scale(&base, self.scale)?;
+        let mut text = crate::screen::patch_scale(&base, self.scale)?;
+        if self.style != self.saved_style {
+            text = crate::screen::patch_style(&text, &self.style)?;
+        }
         Screens::read_theme(&text)?;
         write(path, &text)
     }
@@ -868,7 +941,7 @@ impl ScreenEditor {
     /// 지금 상태를 되돌리기 기록에 넣는다 (바꾸기 **전에** 부른다).
     fn remember(&mut self) {
         if let Some(screen) = self.screen.clone() {
-            self.history.push((screen, self.scale));
+            self.history.push((screen, self.scale, self.style));
             self.trim_history();
         }
     }
@@ -966,14 +1039,7 @@ fn kind_fields(
                 ui.label("문구");
                 ui.add(egui::TextEdit::singleline(format).desired_width(160.0));
             });
-            ui.weak(format!(
-                "쓸 수 있는 값: {}",
-                crate::screen::PLACEHOLDERS
-                    .iter()
-                    .map(|p| format!("{{{p}}}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ));
+            value_picker(ui, format);
             ui.weak("테마에 시스템 폰트(text_font)가 없으면 한글이 보이지 않습니다.");
         }
         WidgetKind::Bar { source, color } => {
@@ -1002,7 +1068,8 @@ fn kind_fields(
                     .desired_rows(2)
                     .desired_width(220.0),
             );
-            ui.weak("NPC 인사말은 {npc_profile}. 넘치는 줄은 그리지 않는다 — 크기를 넉넉히.");
+            value_picker(ui, format);
+            ui.weak("넘치는 줄은 그리지 않는다 — 크기를 넉넉히.");
         }
         WidgetKind::List { row_height, source } => {
             ui.horizontal(|ui| {
@@ -1065,6 +1132,13 @@ fn kind_fields(
         }
         WidgetKind::RecipeIcon => {
             ui.weak("제작 창에서 고른 레시피의 결과물 아이콘을 크게 그립니다.");
+        }
+        WidgetKind::Minimap { range } => {
+            ui.horizontal(|ui| {
+                ui.label("보이는 거리 (m)");
+                ui.add(egui::DragValue::new(range).speed(0.5).range(5.0..=200.0));
+            });
+            ui.weak("플레이어 둘레를 정사각형에 담습니다. 점 색은 테마 색의 미니맵 칸.");
         }
         WidgetKind::PickedIcon { source } => {
             egui::ComboBox::from_label("보는 칸")
@@ -1422,6 +1496,71 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
+/// 값 넣기 (UI 2단계) — 값 이름을 외우지 않고 묶음별 목록에서 골라 문구 끝에 `{이름}` 을 붙인다.
+/// 문구에 모르는 값 이름이 있으면 그 자리에서 빨갛게 알린다 (저장할 때도 거부된다).
+fn value_picker(ui: &mut egui::Ui, format: &mut String) {
+    let mut groups: Vec<(&'static str, Vec<(&'static str, String)>)> = Vec::new();
+    for name in crate::screen::PLACEHOLDERS {
+        let (group, label) = crate::screen::placeholder_label(name);
+        match groups.iter_mut().find(|(g, _)| *g == group) {
+            Some((_, list)) => list.push((name, label)),
+            None => groups.push((group, vec![(name, label)])),
+        }
+    }
+    egui::ComboBox::from_id_salt("value_picker")
+        .selected_text("값 넣기…")
+        .height(360.0)
+        .show_ui(ui, |ui| {
+            for (group, list) in &groups {
+                ui.label(egui::RichText::new(*group).strong());
+                for (name, label) in list {
+                    if ui
+                        .selectable_label(false, format!("  {label}   {{{name}}}"))
+                        .clicked()
+                    {
+                        format.push_str(&format!("{{{name}}}"));
+                    }
+                }
+            }
+        });
+    // 모르는 값 이름 — 저장 검사와 같은 규칙
+    let unknown: Vec<String> = format
+        .split('{')
+        .skip(1)
+        .filter_map(|s| s.split_once('}').map(|(n, _)| n.to_owned()))
+        .filter(|n| !crate::screen::PLACEHOLDERS.contains(&n.as_str()))
+        .collect();
+    if !unknown.is_empty() {
+        ui.colored_label(
+            egui::Color32::from_rgb(240, 110, 100),
+            format!("모르는 값: {}", unknown.join(", ")),
+        );
+    }
+}
+
+/// 색 하나 고르기 — 파일 값이 sRGB 0~1 이라 egui 의 sRGB 바이트 단추로 정확히 오간다.
+fn color_edit(ui: &mut egui::Ui, v: &mut [f32; 4]) {
+    let to = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut bytes = [to(v[0]), to(v[1]), to(v[2]), to(v[3])];
+    if ui
+        .color_edit_button_srgba_unmultiplied(&mut bytes)
+        .changed()
+    {
+        *v = bytes.map(|b| f32::from(b) / 255.0);
+    }
+}
+
+/// 위젯 덮어쓰기를 켤 때의 처음 색 — 지금 테마 색.
+fn theme_default(theme: &Style, key: &str) -> [f32; 4] {
+    match key {
+        "text" => theme.text,
+        "back" => theme.button_back,
+        "edge" => theme.button_edge,
+        "hover" => theme.button_hover,
+        _ => theme.button_press,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1480,7 +1619,7 @@ mod tests {
         assert_eq!(w.pos, (4, -8));
         assert!(ed.is_dirty(), "저장 안 됨 표시");
 
-        let (screen, scale) = ed.history.pop().unwrap();
+        let (screen, scale, _) = ed.history.pop().unwrap();
         ed.screen = Some(screen);
         ed.scale = scale;
         assert!(!ed.is_dirty(), "되돌리면 저장 상태와 같아진다");

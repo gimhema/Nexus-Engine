@@ -6,6 +6,7 @@
 // NPC 창(R4b): {npc_name} {npc_profile}(인사말) {npc_page}(지금 쪽) — Paragraph 는 폭에 맞춰 줄을 바꾸고, List 는 NPC 창의 목록 줄이다.
 // 인벤토리·제작·새 게임: {bag_tab}(보고 있는 가방) {recipe_name} {recipe_info}(제작 창의 고른 레시피) {faction_name} {race_name} {race_description}(진영·종족 고르기)
 // 스킬창·특성창: {skill_name} {skill_info} {trait_name} {trait_info} (칸 격자에서 고른 것) — ItemGrid 의 source 로 보유 스킬·특성·장착 칸을 본다.
+// HUD: {player_name} {zone_name}(레벨 이름) {target_name} {target_level} {target_hp} {target_max_hp}(고른 대상) — show: Target 은 대상이 있을 때만, Minimap·List(source: Log) 도 있다. 색은 위젯 style 로 덮어쓴다.
 // Image 위젯의 path 는 작업 디렉터리 기준 PNG (소문자·'/'), region 은 그림의 픽셀 사각형이다.
 (
     version: 1,

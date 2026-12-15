@@ -48,6 +48,12 @@ const BIAS_BAR: f32 = 2.0 * DEPTH_LAYER;
 /// 스킬 조준 마커 (표시 층) — 체력 막대 아래.
 const BIAS_AIM: f32 = DEPTH_LAYER;
 
+/// HUD 기록 창에 넘길 최근 줄 수.
+const LOG_ROWS: usize = 8;
+
+/// 미니맵에 넘길 거리 (m) — 위젯 범위가 이보다 크면 가장자리가 빈다.
+const MINIMAP_REACH: f32 = 80.0;
+
 /// 쌓아 둘 소리 수 (T8).
 const MAX_QUEUED_SOUNDS: usize = 8;
 
@@ -622,6 +628,8 @@ pub(crate) struct PlaySession {
     last_cues: HashMap<Entity, AnimCue>,
     /// 맞은 유닛의 붉은 깜빡임 — 남은 tick.
     hit_flash: HashMap<Entity, u8>,
+    /// 고른 대상 — 클릭으로 치거나 말을 건 유닛 (HUD 대상 창). 사라지면 `target_values` 가 무시한다.
+    target: Option<Entity>,
     /// 떠 있는 이벤트 이펙트 (FX) — 화면만의 것, 시뮬레이션은 모른다 (`fx.rs`).
     effects: crate::fx::Effects,
     /// 플레이 시점 — 그리기와 클릭 판정을 바꾼다. 횡스크롤만은 규칙(중력)도 켠다 ([`Self::set_view`]).
@@ -940,6 +948,7 @@ impl PlaySession {
             last_cues: HashMap::new(),
             hit_flash: HashMap::new(),
             effects: crate::fx::Effects::default(),
+            target: None,
             view: ViewMode::default(),
             facing_west: HashMap::new(),
             side_climb: 0,
@@ -1356,6 +1365,72 @@ impl PlaySession {
 
     pub(crate) fn ticks(&self) -> u64 {
         self.auth.ticks()
+    }
+
+    /// 플레이어 캐릭터 이름 (HUD `{player_name}`).
+    pub(crate) fn player_name(&self) -> String {
+        self.labels
+            .get(&self.player)
+            .map_or_else(String::new, |l| l.name.clone())
+    }
+
+    /// 고른 대상 (HUD 대상 창) — 없거나 사라졌으면 `None`. 쓰러진 대상은 체력 0 으로 남는다.
+    pub(crate) fn target_values(&self) -> Option<crate::screen::TargetValues> {
+        let t = self.target?;
+        let u = self.world().unit(t)?;
+        Some(crate::screen::TargetValues {
+            name: self
+                .labels
+                .get(&t)
+                .map_or_else(String::new, |l| l.name.clone()),
+            level: u.progress().level(),
+            hp: u.hp(),
+            max_hp: u.max_hp(),
+        })
+    }
+
+    /// 미니맵 점 — 플레이어 둘레 유닛·땅 아이템을 **화면 방향**(오른쪽·위) m 로.
+    pub(crate) fn minimap_dots(&self) -> Vec<crate::screen::MapDot> {
+        use crate::screen::{DotKind, MapDot};
+        let world = self.world();
+        let Some(me) = world.unit(self.player) else {
+            return Vec::new();
+        };
+        let mut view = Camera2d::default();
+        self.view.apply(&mut view);
+        let (right, up) = view.ground_axes();
+        let at = |p: Vec2, kind| {
+            let d = p - me.pos();
+            (d.length() <= MINIMAP_REACH).then(|| MapDot {
+                x: d.dot(right),
+                y: d.dot(up),
+                kind,
+            })
+        };
+        let my_faction = me.def().faction;
+        let mut dots: Vec<MapDot> = world
+            .units()
+            .filter(|(e, u)| *e != self.player && u.is_alive())
+            .filter_map(|(_, u)| {
+                let kind = if world.relation(my_faction, u.def().faction) == Relation::Hostile {
+                    DotKind::Enemy
+                } else {
+                    DotKind::Friend
+                };
+                at(u.pos(), kind)
+            })
+            .collect();
+        dots.extend(
+            world
+                .ground_items()
+                .filter_map(|(_, g)| at(g.pos, DotKind::Item)),
+        );
+        dots.push(MapDot {
+            x: 0.0,
+            y: 0.0,
+            kind: DotKind::Player,
+        });
+        dots
     }
 
     /// 플레이어 직업 이름 (R2). 직업이 없으면 빈 문자열.
@@ -2603,11 +2678,13 @@ impl PlaySession {
         {
             // 기능이 있는 NPC 는 치지 않고 말을 건다 (R4).
             self.order = Order::Talk(target);
+            self.target = Some(target);
         } else if let Some((target, _)) = nearest_unit
             && world
                 .unit(target)
                 .is_some_and(|t| world.relation(my_faction, t.def().faction) != Relation::Friendly)
         {
+            self.target = Some(target);
             self.order = Order::Attack {
                 target,
                 skill: None,
@@ -2948,7 +3025,17 @@ impl PlaySession {
                 tracker.push(row(format!("{mark} {text}"), String::new(), false));
             }
         }
+        // 이벤트 기록 — 최근 줄, 오래된 것부터 (HUD 기록 창)
+        let log: Vec<_> = {
+            let lines: Vec<&String> = self.log.iter().collect();
+            let from = lines.len().saturating_sub(LOG_ROWS);
+            lines[from..]
+                .iter()
+                .map(|l| row((*l).clone(), String::new(), false))
+                .collect()
+        };
         ListValues {
+            log,
             tracker,
             equipment: self
                 .equipped_lines()
@@ -3009,7 +3096,8 @@ impl PlaySession {
             | ListSource::Tracker
             | ListSource::Factions
             | ListSource::Races
-            | ListSource::Materials => {}
+            | ListSource::Materials
+            | ListSource::Log => {}
             ListSource::Recipes => self.craft_select(index),
             ListSource::Equipment => {
                 if let Some((slot, _, Some(_))) = self.equipped_lines().into_iter().nth(index) {
@@ -3143,6 +3231,9 @@ impl PlaySession {
             }
             Ok((target, skill)) => {
                 let line = format!("{} → {}", self.data.skill_name(skill), self.name(target));
+                if target != self.player {
+                    self.target = Some(target);
+                }
                 self.order = Order::Attack {
                     target,
                     skill: Some(skill),

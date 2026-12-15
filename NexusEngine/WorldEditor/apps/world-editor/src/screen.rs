@@ -63,43 +63,251 @@ const FORMAT_VERSION: u32 = 1;
 /// 트리 깊이 상한 — 데이터 실수로 끝없이 깊어지는 것을 막는다.
 const MAX_DEPTH: usize = 8;
 
-// 색 (sRGB).
-const BAR_BACK: [f32; 4] = [0.05, 0.05, 0.07, 0.85];
-const BAR_EDGE: [f32; 4] = [0.85, 0.87, 0.92, 0.9];
-const TEXT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
-const TEXT_DIM: [f32; 4] = [0.62, 0.64, 0.70, 1.0];
-/// 누를 수 없는 목록 줄 (R4b) — 돈이 모자라거나 받을 수 없을 때.
-const TEXT_OFF: [f32; 4] = [0.40, 0.41, 0.45, 1.0];
 /// 크기를 정하지 않은 문단·목록의 폭(UI 픽셀)과 목록 줄 수 (R4b).
 const DEFAULT_LIST_WIDTH: f32 = 200.0;
 const DEFAULT_LIST_ROWS: f32 = 6.0;
-const PANEL_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
-const SLOT_BACK: [f32; 4] = [0.12, 0.12, 0.16, 0.9];
-/// 스킬 칸 채움 — 쓸 수 있을 때 / MP 가 모자랄 때.
-const SKILL_FILL: [f32; 4] = [0.30, 0.42, 0.78, 1.0];
-const SKILL_FILL_DIM: [f32; 4] = [0.22, 0.22, 0.28, 1.0];
-/// 쿨타임이 남은 만큼 위에서부터 덮는 그늘.
-const COOLDOWN_SHADE: [f32; 4] = [0.0, 0.0, 0.0, 0.62];
-/// 스킬 칸 한 변 (UI 픽셀).
-const SKILL_CELL: f32 = 22.0;
-/// 가방 칸 격자 — 칸 한 변·칸 사이·스크롤 막대 폭 (UI 픽셀, 크기를 정하지 않았을 때).
-const GRID_CELL: f32 = 20.0;
-const GRID_GAP: f32 = 2.0;
-const GRID_BAR: f32 = 8.0;
-/// 칸 테두리·스크롤 막대·고른 줄.
-const CELL_EDGE: [f32; 4] = [0.36, 0.38, 0.46, 1.0];
-const SCROLL_TRACK: [f32; 4] = [0.08, 0.08, 0.11, 0.95];
-const SCROLL_THUMB: [f32; 4] = [0.55, 0.58, 0.68, 1.0];
-const ROW_SELECTED: [f32; 4] = [0.18, 0.30, 0.48, 0.95];
-const TOOLTIP_BACK: [f32; 4] = [0.04, 0.04, 0.06, 0.96];
-/// 버프 칸 한 변 (UI 픽셀, R2b).
-const BUFF_CELL: f32 = 16.0;
-const BUTTON_BACK: [f32; 4] = [0.10, 0.11, 0.15, 0.92];
-const BUTTON_HOVER: [f32; 4] = [0.20, 0.24, 0.34, 0.95];
-const BUTTON_PRESS: [f32; 4] = [0.30, 0.36, 0.50, 0.97];
-const BUTTON_EDGE: [f32; 4] = [0.80, 0.83, 0.90, 0.9];
-/// 겹쳐 뜬 창 아래를 덮는 색 (알파는 선형 블렌딩이라 낮아도 진하게 보인다).
-const BACKDROP: [f32; 4] = [0.0, 0.0, 0.02, 0.45];
+
+/// 위젯 색·칸 크기 (UI 1단계) — 테마(`data/ui.ron`)의 `style` 블록. **적지 않은 칸은 아래 기본값**이라
+/// 예전 테마도 그대로 읽힌다. 색은 sRGB `(r, g, b, a)` 0~1, 크기는 UI 픽셀(배율을 곱하기 전).
+/// 위젯마다 일부를 덮어쓸 수 있다 — [`WidgetStyle`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Style {
+    /// 글자 — 보통 / 흐림(빈 칸 이름·보조 글) / 꺼짐(누를 수 없는 줄).
+    pub(crate) text: [f32; 4],
+    pub(crate) text_dim: [f32; 4],
+    pub(crate) text_off: [f32; 4],
+    /// 막대(HP·MP·경험치)의 바탕과 테두리.
+    pub(crate) bar_back: [f32; 4],
+    pub(crate) bar_edge: [f32; 4],
+    /// 창 그림(9-slice)에 곱하는 색.
+    pub(crate) panel_tint: [f32; 4],
+    /// 칸 바탕(가방·단축키·버프)·칸 테두리.
+    pub(crate) slot_back: [f32; 4],
+    pub(crate) cell_edge: [f32; 4],
+    /// 단축키 칸 채움 — 아이콘이 없는 스킬: 쓸 수 있을 때 / MP 가 모자랄 때.
+    pub(crate) skill_fill: [f32; 4],
+    pub(crate) skill_fill_dim: [f32; 4],
+    /// 쿨타임이 남은 만큼 위에서부터 덮는 그늘.
+    pub(crate) cooldown_shade: [f32; 4],
+    /// 스크롤 막대 바탕·손잡이, 고른 목록 줄, 풍선 도움말 바탕.
+    pub(crate) scroll_track: [f32; 4],
+    pub(crate) scroll_thumb: [f32; 4],
+    pub(crate) row_selected: [f32; 4],
+    pub(crate) tooltip_back: [f32; 4],
+    /// 버튼 — 바탕 / 마우스 올림 / 눌림 / 테두리.
+    pub(crate) button_back: [f32; 4],
+    pub(crate) button_hover: [f32; 4],
+    pub(crate) button_press: [f32; 4],
+    pub(crate) button_edge: [f32; 4],
+    /// 겹쳐 뜬 창 아래를 덮는 색 (알파는 선형 블렌딩이라 낮아도 진하게 보인다).
+    pub(crate) backdrop: [f32; 4],
+    /// 미니맵 — 바탕 / 플레이어 / 적 / 우호(NPC) / 땅의 아이템 점.
+    pub(crate) map_back: [f32; 4],
+    pub(crate) map_player: [f32; 4],
+    pub(crate) map_enemy: [f32; 4],
+    pub(crate) map_friend: [f32; 4],
+    pub(crate) map_item: [f32; 4],
+    /// 단축키 칸·버프 칸 한 변 — 크기를 정하지 않은 위젯만 (정하면 위젯 높이가 칸 한 변).
+    pub(crate) skill_cell: f32,
+    pub(crate) buff_cell: f32,
+    /// 가방 칸 격자 — 칸 한 변·칸 사이·스크롤 막대 폭 (크기를 정하지 않았을 때).
+    pub(crate) grid_cell: f32,
+    pub(crate) grid_gap: f32,
+    pub(crate) grid_bar: f32,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            text: [1.0, 1.0, 1.0, 1.0],
+            text_dim: [0.62, 0.64, 0.70, 1.0],
+            text_off: [0.40, 0.41, 0.45, 1.0],
+            bar_back: [0.05, 0.05, 0.07, 0.85],
+            bar_edge: [0.85, 0.87, 0.92, 0.9],
+            panel_tint: [1.0, 1.0, 1.0, 1.0],
+            slot_back: [0.12, 0.12, 0.16, 0.9],
+            cell_edge: [0.36, 0.38, 0.46, 1.0],
+            skill_fill: [0.30, 0.42, 0.78, 1.0],
+            skill_fill_dim: [0.22, 0.22, 0.28, 1.0],
+            cooldown_shade: [0.0, 0.0, 0.0, 0.62],
+            scroll_track: [0.08, 0.08, 0.11, 0.95],
+            scroll_thumb: [0.55, 0.58, 0.68, 1.0],
+            row_selected: [0.18, 0.30, 0.48, 0.95],
+            tooltip_back: [0.04, 0.04, 0.06, 0.96],
+            button_back: [0.10, 0.11, 0.15, 0.92],
+            button_hover: [0.20, 0.24, 0.34, 0.95],
+            button_press: [0.30, 0.36, 0.50, 0.97],
+            button_edge: [0.80, 0.83, 0.90, 0.9],
+            backdrop: [0.0, 0.0, 0.02, 0.45],
+            map_back: [0.06, 0.08, 0.07, 0.85],
+            map_player: [1.0, 1.0, 1.0, 1.0],
+            map_enemy: [0.95, 0.30, 0.25, 1.0],
+            map_friend: [1.0, 0.85, 0.25, 1.0],
+            map_item: [0.45, 0.85, 1.0, 1.0],
+            skill_cell: 22.0,
+            buff_cell: 16.0,
+            grid_cell: 20.0,
+            grid_gap: 2.0,
+            grid_bar: 8.0,
+        }
+    }
+}
+
+impl Style {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// 편집기가 보여 줄 색 칸 — (파일 이름, 화면 이름, 값).
+    pub(crate) fn colors_mut(&mut self) -> [(&'static str, &'static str, &mut [f32; 4]); 25] {
+        [
+            ("text", "글자", &mut self.text),
+            ("text_dim", "흐린 글자", &mut self.text_dim),
+            ("text_off", "꺼진 글자", &mut self.text_off),
+            ("bar_back", "막대 바탕", &mut self.bar_back),
+            ("bar_edge", "막대 테두리", &mut self.bar_edge),
+            ("panel_tint", "창 그림 색", &mut self.panel_tint),
+            ("slot_back", "칸 바탕", &mut self.slot_back),
+            ("cell_edge", "칸 테두리", &mut self.cell_edge),
+            ("skill_fill", "스킬 칸 채움", &mut self.skill_fill),
+            (
+                "skill_fill_dim",
+                "스킬 칸 (MP 부족)",
+                &mut self.skill_fill_dim,
+            ),
+            ("cooldown_shade", "쿨타임 그늘", &mut self.cooldown_shade),
+            ("scroll_track", "스크롤 바탕", &mut self.scroll_track),
+            ("scroll_thumb", "스크롤 손잡이", &mut self.scroll_thumb),
+            ("row_selected", "고른 줄", &mut self.row_selected),
+            ("tooltip_back", "도움말 바탕", &mut self.tooltip_back),
+            ("button_back", "버튼 바탕", &mut self.button_back),
+            ("button_hover", "버튼 (마우스 올림)", &mut self.button_hover),
+            ("button_press", "버튼 (눌림)", &mut self.button_press),
+            ("button_edge", "버튼 테두리", &mut self.button_edge),
+            ("backdrop", "겹친 창 아래 덮개", &mut self.backdrop),
+            ("map_back", "미니맵 바탕", &mut self.map_back),
+            ("map_player", "미니맵 플레이어", &mut self.map_player),
+            ("map_enemy", "미니맵 적", &mut self.map_enemy),
+            ("map_friend", "미니맵 우호", &mut self.map_friend),
+            ("map_item", "미니맵 아이템", &mut self.map_item),
+        ]
+    }
+
+    /// 편집기가 보여 줄 크기 칸 — (파일 이름, 화면 이름, 값).
+    pub(crate) fn sizes_mut(&mut self) -> [(&'static str, &'static str, &mut f32); 5] {
+        [
+            ("skill_cell", "단축키 칸", &mut self.skill_cell),
+            ("buff_cell", "버프 칸", &mut self.buff_cell),
+            ("grid_cell", "가방 칸", &mut self.grid_cell),
+            ("grid_gap", "가방 칸 사이", &mut self.grid_gap),
+            ("grid_bar", "스크롤 막대 폭", &mut self.grid_bar),
+        ]
+    }
+
+    /// 테마 파일 `style` 블록의 줄들 — 기본값과 다른 칸만 (편집기가 블록을 갈아 끼운다).
+    pub(crate) fn entries(&self) -> Vec<String> {
+        let base = Self::default();
+        let (mut me, mut d) = (*self, base);
+        let mut lines: Vec<String> = me
+            .colors_mut()
+            .into_iter()
+            .zip(d.colors_mut())
+            .filter(|((_, _, v), (_, _, d))| **v != **d)
+            .map(|((key, _, v), _)| {
+                format!(
+                    "{key}: ({}, {}, {}, {}),",
+                    fmt_unit(v[0]),
+                    fmt_unit(v[1]),
+                    fmt_unit(v[2]),
+                    fmt_unit(v[3])
+                )
+            })
+            .collect();
+        let (mut me, mut d) = (*self, base);
+        lines.extend(
+            me.sizes_mut()
+                .into_iter()
+                .zip(d.sizes_mut())
+                .filter(|((_, _, v), (_, _, d))| **v != **d)
+                .map(|((key, _, v), _)| format!("{key}: {},", fmt_unit(*v))),
+        );
+        lines
+    }
+}
+
+/// 소수 둘째 자리까지, 늘 소수점이 있게 (RON 이 실수로 읽게).
+fn fmt_unit(v: f32) -> String {
+    format!("{v:.2}")
+}
+
+/// 테마 파일의 `style` 블록만 갈아 끼운다 (없으면 맨 끝에 넣는다) — 다른 줄의 주석은 그대로.
+pub(crate) fn patch_style(text: &str, style: &Style) -> Result<String, String> {
+    crate::ron_patch::replace_block(text, "style", '(', &style.entries())
+}
+
+/// 위젯 하나의 색 덮어쓰기 (UI 1단계) — 적은 칸만 테마 `style` 대신 쓴다.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WidgetStyle {
+    /// 글자 색 (글자·문단·버튼 글·칸 수).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) text: Option<[f32; 4]>,
+    /// 바탕 — 버튼 바탕·칸 바탕·막대 바탕.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) back: Option<[f32; 4]>,
+    /// 테두리 — 버튼·칸·막대 테두리.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edge: Option<[f32; 4]>,
+    /// 버튼·칸 마우스 올림.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hover: Option<[f32; 4]>,
+    /// 버튼 눌림.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) press: Option<[f32; 4]>,
+}
+
+impl WidgetStyle {
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// 테마 스타일에 이 위젯의 덮어쓰기를 얹는다.
+    pub(crate) fn apply(&self, mut s: Style) -> Style {
+        if let Some(c) = self.text {
+            s.text = c;
+        }
+        if let Some(c) = self.back {
+            s.button_back = c;
+            s.slot_back = c;
+            s.bar_back = c;
+        }
+        if let Some(c) = self.edge {
+            s.button_edge = c;
+            s.cell_edge = c;
+            s.bar_edge = c;
+        }
+        if let Some(c) = self.hover {
+            s.button_hover = c;
+        }
+        if let Some(c) = self.press {
+            s.button_press = c;
+        }
+        s
+    }
+
+    /// 편집기가 보여 줄 칸 — (파일 이름, 화면 이름, 값).
+    pub(crate) fn slots_mut(&mut self) -> [(&'static str, &'static str, &mut Option<[f32; 4]>); 5] {
+        [
+            ("text", "글자", &mut self.text),
+            ("back", "바탕", &mut self.back),
+            ("edge", "테두리", &mut self.edge),
+            ("hover", "마우스 올림", &mut self.hover),
+            ("press", "눌림", &mut self.press),
+        ]
+    }
+}
+
 /// 편집 중 고른 위젯의 테두리.
 const SELECT: [f32; 4] = [1.0, 0.82, 0.25, 1.0];
 /// 편집 중 컨테이너(그림 없는 패널)의 테두리 — 안 보이면 잡을 수 없다.
@@ -120,9 +328,85 @@ const BIAS_SELECT: f32 = 5.0;
 const MAX_DRAWN: usize = 400;
 
 /// 글자 문구에 쓸 수 있는 값 이름 — 여기 없는 이름은 파일을 읽을 때 거부한다.
+/// 값 이름의 화면 설명 (UI 2단계) — 위젯 편집기의 "값 넣기" 목록이 보여 준다. 묶음 이름이 앞에 온다.
+pub(crate) fn placeholder_label(name: &str) -> (&'static str, String) {
+    let simple = |group: &'static str, label: &str| (group, label.to_owned());
+    match name {
+        "hp" => simple("플레이어", "체력"),
+        "max_hp" => simple("플레이어", "최대 체력"),
+        "mp" => simple("플레이어", "마나"),
+        "max_mp" => simple("플레이어", "최대 마나"),
+        "level" => simple("플레이어", "레벨"),
+        "exp" => simple("플레이어", "경험치"),
+        "exp_to_next" => simple("플레이어", "다음 레벨까지 필요한 경험치"),
+        "class" => simple("플레이어", "직업 이름"),
+        "player_name" => simple("플레이어", "캐릭터 이름"),
+        "gold" => simple("플레이어", "소지금 (기본 재화)"),
+        "attack" => simple("플레이어", "공격력"),
+        "defense" => simple("플레이어", "방어력"),
+        "revive" => simple("플레이어", "부활까지 남은 초 (쓰러졌을 때)"),
+        "target_name" => simple("대상", "고른 대상 이름 (없으면 빈 글)"),
+        "target_level" => simple("대상", "고른 대상 레벨"),
+        "target_hp" => simple("대상", "고른 대상 체력"),
+        "target_max_hp" => simple("대상", "고른 대상 최대 체력"),
+        "clock" => simple("월드", "월드 시각 (\"21:30 밤\")"),
+        "zone_name" => simple("월드", "지금 레벨 이름"),
+        "loading" => simple("월드", "로딩 진행 %"),
+        "npc_name" | "npc_profile" | "npc_page" => simple(
+            "NPC 창",
+            match name {
+                "npc_name" => "말 건 NPC 이름",
+                "npc_profile" => "NPC 인사말",
+                _ => "지금 쪽 이름",
+            },
+        ),
+        "bag_tab" => simple("인벤토리", "보고 있는 가방 이름"),
+        "faction_name" | "race_name" | "race_description" => simple(
+            "새 게임",
+            match name {
+                "faction_name" => "고른 진영",
+                "race_name" => "고른 종족",
+                _ => "종족 설명",
+            },
+        ),
+        "recipe_name" | "recipe_info" => simple(
+            "제작 창",
+            if name == "recipe_name" {
+                "고른 레시피 이름"
+            } else {
+                "고른 레시피 재료·수수료"
+            },
+        ),
+        "skill_name" | "skill_info" => simple(
+            "스킬창",
+            if name == "skill_name" {
+                "고른 스킬 이름"
+            } else {
+                "고른 스킬 설명·수치"
+            },
+        ),
+        "trait_name" | "trait_info" => simple(
+            "특성창",
+            if name == "trait_name" {
+                "고른 특성 이름"
+            } else {
+                "고른 특성 효과"
+            },
+        ),
+        n if n.starts_with("look_") => ("캐릭터 만들기", format!("고른 외형 — {}", &n[5..])),
+        _ => ("기타", name.to_owned()),
+    }
+}
+
 pub(crate) const PLACEHOLDERS: &[&str] = &[
     "hp",
     "max_hp",
+    "player_name",
+    "target_name",
+    "target_level",
+    "target_hp",
+    "target_max_hp",
+    "zone_name",
     "mp",
     "max_mp",
     "level",
@@ -198,6 +482,9 @@ pub(crate) struct ThemeFile {
     /// 없으면 비트맵 폰트(`font`)로 그린다 (영문·숫자만).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) text_font: Option<TextFontFile>,
+    /// 위젯 색·칸 크기 (UI 1단계) — 적지 않으면 엔진 기본값.
+    #[serde(default, skip_serializing_if = "Style::is_default")]
+    pub(crate) style: Style,
 }
 
 /// 시스템 폰트 설정 — 파일을 찾아 글자를 그때그때 구워 쓴다.
@@ -314,6 +601,9 @@ pub(crate) struct Widget {
     #[serde(default, skip_serializing_if = "Show::is_default")]
     pub(crate) show: Show,
     pub(crate) kind: WidgetKind,
+    /// 이 위젯만의 색 (UI 1단계) — 적은 칸만 테마 `style` 을 덮어쓴다.
+    #[serde(default, skip_serializing_if = "WidgetStyle::is_empty")]
+    pub(crate) style: WidgetStyle,
     /// 자식 — 이 위젯의 사각형이 자식들의 부모 사각형이 된다.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) children: Vec<Widget>,
@@ -328,6 +618,7 @@ impl Widget {
             size: kind.default_size(),
             show: Show::Always,
             kind,
+            style: WidgetStyle::default(),
             children: Vec::new(),
         }
     }
@@ -427,10 +718,18 @@ pub(crate) enum Show {
     /// 캐릭터 만들기(C3)의 한 줄 — **위젯 이름 앞부분이 분류**(`eyes_prev`·`hair_back_label`)이고, 고른 템플릿에
     /// 그 분류의 파츠가 없으면 숨는다 (오브젝트헤드 템플릿에는 눈·입·머리카락 줄이 없다). 분류가 아닌 이름은 늘 보인다.
     LookRow,
+    /// 고른 대상이 있을 때만 — 대상 창.
+    Target,
 }
 
 impl Show {
-    pub(crate) const ALL: [Self; 4] = [Self::Always, Self::ItemsOpen, Self::Down, Self::LookRow];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Always,
+        Self::ItemsOpen,
+        Self::Down,
+        Self::LookRow,
+        Self::Target,
+    ];
 
     fn is_default(&self) -> bool {
         matches!(self, Self::Always)
@@ -442,6 +741,7 @@ impl Show {
             Self::ItemsOpen => "인벤토리 열었을 때",
             Self::Down => "쓰러져 있을 때",
             Self::LookRow => "템플릿에 그 분류가 있을 때",
+            Self::Target => "대상이 있을 때",
         }
     }
 
@@ -450,6 +750,7 @@ impl Show {
             Self::Always => true,
             Self::ItemsOpen => values.show_items,
             Self::Down => values.down,
+            Self::Target => values.target.is_some(),
             Self::LookRow => values.look.as_ref().is_none_or(|look| {
                 crate::appearance::row_category(id)
                     .is_none_or(|cat| !look.absent.iter().any(|a| a == cat))
@@ -541,6 +842,35 @@ pub(crate) enum WidgetKind {
     RecipeIcon,
     /// 스킬창·특성창에서 고른 칸의 아이콘을 크게. `size` 가 없으면 40×40.
     PickedIcon { source: GridSource },
+    /// 미니맵 — 플레이어 둘레 `range` m 를 정사각형에 담아 유닛·아이템을 점으로 (화면 방향 그대로, 플레이어가 가운데).
+    /// 색은 테마 `style` 의 `map_*`. `size` 가 없으면 64×64.
+    Minimap { range: f32 },
+}
+
+/// 미니맵 점 하나 — 플레이어에서 화면 오른쪽(`x`)·위(`y`)로 몇 m.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MapDot {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) kind: DotKind,
+}
+
+/// 미니맵 점의 종류.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DotKind {
+    Player,
+    Enemy,
+    Friend,
+    Item,
+}
+
+/// 고른 대상 (대상 창).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TargetValues {
+    pub(crate) name: String,
+    pub(crate) level: u32,
+    pub(crate) hp: u32,
+    pub(crate) max_hp: u32,
 }
 
 /// 칸 격자가 보는 칸 (스킬·특성 창).
@@ -670,10 +1000,12 @@ pub(crate) enum ListSource {
     Recipes,
     /// 제작 창 — 고른 레시피의 재료와 수수료 (가진 수/필요한 수). 읽기만.
     Materials,
+    /// 이벤트 기록 (전투·획득·알림) — 최근 것이 아래. 읽기만, 보통 글자 색.
+    Log,
 }
 
 impl ListSource {
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Npc,
         Self::Tracker,
         Self::Equipment,
@@ -684,6 +1016,7 @@ impl ListSource {
         Self::Races,
         Self::Recipes,
         Self::Materials,
+        Self::Log,
     ];
 
     fn is_npc(&self) -> bool {
@@ -702,6 +1035,7 @@ impl ListSource {
             Self::Races => "종족 (새 게임)",
             Self::Recipes => "제작 레시피",
             Self::Materials => "제작 재료",
+            Self::Log => "이벤트 기록",
         }
     }
 
@@ -718,6 +1052,7 @@ impl ListSource {
             Self::Races => &v.lists.races,
             Self::Recipes => &v.lists.recipes,
             Self::Materials => &v.lists.materials,
+            Self::Log => &v.lists.log,
         }
     }
 }
@@ -734,6 +1069,8 @@ pub(crate) struct ListValues {
     pub(crate) races: Vec<ListRow>,
     pub(crate) recipes: Vec<ListRow>,
     pub(crate) materials: Vec<ListRow>,
+    /// 이벤트 기록 — 최근 몇 줄, 오래된 것부터.
+    pub(crate) log: Vec<ListRow>,
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -768,6 +1105,7 @@ impl WidgetKind {
             Self::PlayerPreview => "플레이어 모습",
             Self::RecipeIcon => "레시피 아이콘",
             Self::PickedIcon { .. } => "고른 칸 아이콘",
+            Self::Minimap { .. } => "미니맵",
         }
     }
 
@@ -791,10 +1129,13 @@ pub(crate) enum BarSource {
     Exp,
     /// 로딩 화면의 진행 (레벨을 여는 중).
     Loading,
+    /// 고른 대상의 체력 — 대상이 없으면 빈 막대.
+    TargetHp,
 }
 
 impl BarSource {
-    pub(crate) const ALL: [Self; 4] = [Self::Hp, Self::Mp, Self::Exp, Self::Loading];
+    pub(crate) const ALL: [Self; 5] =
+        [Self::Hp, Self::Mp, Self::Exp, Self::Loading, Self::TargetHp];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -802,6 +1143,7 @@ impl BarSource {
             Self::Mp => "MP",
             Self::Exp => "경험치",
             Self::Loading => "로딩 진행",
+            Self::TargetHp => "대상 HP",
         }
     }
 
@@ -811,6 +1153,7 @@ impl BarSource {
             Self::Mp => (v.mp, v.max_mp),
             Self::Exp => (v.exp, v.exp_to_next),
             Self::Loading => v.loading,
+            Self::TargetHp => v.target.as_ref().map_or((0, 0), |t| (t.hp, t.max_hp)),
         }
     }
 }
@@ -940,6 +1283,13 @@ pub(crate) struct SkillSlot {
 /// 아닐 때 떠 있어야 하고, 위젯 편집기도 플레이 없이 미리보기를 해야 한다.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Values {
+    /// 캐릭터 이름·지금 레벨 이름 (HUD).
+    pub(crate) player_name: String,
+    pub(crate) zone_name: String,
+    /// 고른 대상 — 없으면 대상 창이 숨는다 ([`Show::Target`]).
+    pub(crate) target: Option<TargetValues>,
+    /// 미니맵 점 (플레이어 둘레).
+    pub(crate) minimap: Vec<MapDot>,
     pub(crate) hp: u32,
     pub(crate) max_hp: u32,
     pub(crate) mp: u32,
@@ -1123,6 +1473,10 @@ impl Values {
         let u = play.world().unit(play.player())?;
         let p = u.progress();
         Some(Self {
+            player_name: play.player_name(),
+            zone_name: String::new(),
+            target: play.target_values(),
+            minimap: play.minimap_dots(),
             hp: u.hp(),
             max_hp: u.max_hp(),
             mp: u.mp(),
@@ -1179,6 +1533,36 @@ impl Values {
     /// 편집기 미리보기 값 — 실제 플레이와 비슷한 자릿수로 (칸 크기를 눈으로 보려고).
     pub(crate) fn preview() -> Self {
         Self {
+            player_name: String::from("모험가"),
+            zone_name: String::from("시작 마을"),
+            target: Some(TargetValues {
+                name: String::from("숲 슬라임"),
+                level: 3,
+                hp: 70,
+                max_hp: 120,
+            }),
+            minimap: vec![
+                MapDot {
+                    x: 0.0,
+                    y: 0.0,
+                    kind: DotKind::Player,
+                },
+                MapDot {
+                    x: 8.0,
+                    y: 5.0,
+                    kind: DotKind::Enemy,
+                },
+                MapDot {
+                    x: -10.0,
+                    y: -4.0,
+                    kind: DotKind::Friend,
+                },
+                MapDot {
+                    x: 3.0,
+                    y: -9.0,
+                    kind: DotKind::Item,
+                },
+            ],
             hp: 161,
             max_hp: 200,
             mp: 42,
@@ -1292,6 +1676,11 @@ impl Values {
             },
             lists: ListValues {
                 tracker: vec![preview_row("퀘스트 이름", ""), preview_row("· 목표", "1/3")],
+                log: vec![
+                    preview_row("슬라임에게 18 피해", ""),
+                    preview_row("젤리 ×1 획득", ""),
+                    preview_row("경험치 +12", ""),
+                ],
                 equipment: vec![preview_row("무기", "숏소드"), preview_row("머리", "—")],
                 bag: vec![
                     preview_row("빨간 포션", "×3"),
@@ -1687,6 +2076,11 @@ impl Screens {
         let mut texts: Vec<&str> = vec![
             values.class.as_str(),
             values.clock.as_str(),
+            values.player_name.as_str(),
+            values.zone_name.as_str(),
+            // 목록 줄을 자를 때 붙이는 글자
+            "…",
+            values.target.as_ref().map_or("", |t| t.name.as_str()),
             // 스킬창·특성창의 고른 것
             values.picked.skill_name.as_str(),
             values.picked.skill_info.as_str(),
@@ -1709,6 +2103,7 @@ impl Screens {
             &values.lists.races,
             &values.lists.recipes,
             &values.lists.materials,
+            &values.lists.log,
         ] {
             for row in rows {
                 texts.extend([row.text.as_str(), row.right.as_str()]);
@@ -1791,6 +2186,18 @@ impl Screens {
             .into_values()
             .filter_map(|i| i.ok().map(|(t, _)| t))
             .collect()
+    }
+
+    /// 테마의 위젯 색·칸 크기 (UI 1단계) — 테마가 없으면 기본값.
+    pub(crate) fn style(&self) -> Style {
+        self.theme.as_ref().map(|t| t.style).unwrap_or_default()
+    }
+
+    /// 테마 스타일을 바꾼다 (편집기 — 저장은 따로).
+    pub(crate) fn set_style(&mut self, style: Style) {
+        if let Some(theme) = self.theme.as_mut() {
+            theme.style = style;
+        }
     }
 
     pub(crate) fn theme(&self) -> Option<&ThemeFile> {
@@ -1896,13 +2303,16 @@ impl Screens {
             (None, WidgetKind::ItemGrid { columns, rows, .. }) => {
                 let (c, r) = (*columns.max(&1) as f32, *rows.max(&1) as f32);
                 (
-                    (c * (GRID_CELL + GRID_GAP) + GRID_BAR) * s,
-                    (r * (GRID_CELL + GRID_GAP) - GRID_GAP) * s,
+                    (c * (self.style().grid_cell + self.style().grid_gap) + self.style().grid_bar)
+                        * s,
+                    (r * (self.style().grid_cell + self.style().grid_gap) - self.style().grid_gap)
+                        * s,
                 )
             }
             (None, WidgetKind::EquipSlot { .. }) => (22.0 * s, 22.0 * s),
             (None, WidgetKind::PlayerPreview) => (60.0 * s, 80.0 * s),
             (None, WidgetKind::RecipeIcon | WidgetKind::PickedIcon { .. }) => (40.0 * s, 40.0 * s),
+            (None, WidgetKind::Minimap { .. }) => (64.0 * s, 64.0 * s),
         };
         let pos = (w.pos.0 as f32 * s, w.pos.1 as f32 * s);
         let at = if matches!(
@@ -2053,7 +2463,7 @@ impl Screens {
     fn grid(&self, bag: &BagValues, columns: u32, rows: u32, r: Rect) -> Grid {
         let s = self.scale();
         let (cols, rows) = (columns.max(1) as usize, rows.max(1) as usize);
-        let (gap, bar_w) = (GRID_GAP * s, GRID_BAR * s);
+        let (gap, bar_w) = (self.style().grid_gap * s, self.style().grid_bar * s);
         let cell = ((r.w - bar_w - gap * cols as f32) / cols as f32)
             .min((r.h - gap * (rows - 1) as f32) / rows as f32)
             .max(1.0)
@@ -2109,12 +2519,21 @@ impl Screens {
     ) -> impl Iterator<Item = (usize, Rect, bool)> + 'v {
         let h = row_height.max(1) as f32 * self.scale();
         let fits = (r.h / h).floor().max(0.0) as usize;
-        source
-            .rows(values)
-            .iter()
-            .take(fits)
+        let rows = source.rows(values);
+        // 기록은 최근 줄이 아래 — 넘치면 오래된 줄부터 빠진다
+        let skip = if source == ListSource::Log {
+            rows.len().saturating_sub(fits)
+        } else {
+            0
+        };
+        rows.iter()
             .enumerate()
-            .map(move |(i, row)| (i, Rect::new(r.x, r.y + i as f32 * h, r.w, h), row.enabled))
+            .skip(skip)
+            .take(fits)
+            .map(move |(i, row)| {
+                let y = r.y + (i - skip) as f32 * h;
+                (i, Rect::new(r.x, y, r.w, h), row.enabled)
+            })
     }
 
     /// 글을 `width` 픽셀 폭에 맞춰 줄로 나눈다 (R4b) — 빈칸에서 끊고, 빈칸이 없으면(긴 낱말·한글 이어 쓰기)
@@ -2148,7 +2567,7 @@ impl Screens {
         r: Rect,
     ) -> impl Iterator<Item = (u32, Rect)> + 'v {
         let s = self.scale();
-        let (cell, gap) = (SKILL_CELL * s, 3.0 * s);
+        let (cell, gap) = (r.h, 3.0 * s);
         values.skills.iter().enumerate().map(move |(i, slot)| {
             (
                 u32::from(slot.key),
@@ -2194,6 +2613,7 @@ impl Screens {
         let Some(panel) = self.panel else {
             return;
         };
+        let base_style = self.style();
         out.push(RenderCommand::SetSpace(Space::Screen));
         out.push(RenderCommand::SetLayer(DrawLayer::Overlay));
 
@@ -2209,7 +2629,7 @@ impl Screens {
             if depth > 0 {
                 rect(
                     Rect::new(0.0, 0.0, viewport.0, viewport.1),
-                    BACKDROP,
+                    base_style.backdrop,
                     (base + BIAS_BACK) * DEPTH_LAYER,
                     out,
                 );
@@ -2218,6 +2638,8 @@ impl Screens {
             for laid in self.layout(screen, values, viewport) {
                 let bias = |slot: f32| (base + slot) * DEPTH_LAYER;
                 let r = laid.rect;
+                // 테마 색에 이 위젯의 덮어쓰기를 얹는다 (UI 1단계)
+                let st = &laid.widget.style.apply(base_style);
                 match &laid.widget.kind {
                     WidgetKind::Fill { color } => {
                         rect(
@@ -2232,7 +2654,7 @@ impl Screens {
                             self.nine_slice(
                                 panel,
                                 self.texture,
-                                PANEL_TINT,
+                                st.panel_tint,
                                 r,
                                 bias(BIAS_BACK),
                                 out,
@@ -2242,26 +2664,26 @@ impl Screens {
                         }
                     }
                     WidgetKind::Text { format } => {
-                        self.text(&fill(format, values), r, TEXT, bias(BIAS_TEXT), out);
+                        self.text(&fill(format, values), r, st.text, bias(BIAS_TEXT), out);
                     }
                     WidgetKind::Bar { source, color } => {
                         let (value, max) = source.values(values);
                         let fill_color = [color.0, color.1, color.2, 1.0];
-                        rect(r.grow(self.scale()), BAR_EDGE, bias(BIAS_EDGE), out);
-                        rect(r, BAR_BACK, bias(BIAS_BACK), out);
+                        rect(r.grow(self.scale()), st.bar_edge, bias(BIAS_EDGE), out);
+                        rect(r, st.bar_back, bias(BIAS_BACK), out);
                         let t = ratio(value, max);
                         if t > 0.0 {
                             rect(r.fraction(t), fill_color, bias(BIAS_FILL), out);
                         }
                     }
                     WidgetKind::Items { columns } => {
-                        self.items(values, *columns, r, &bias, out);
+                        self.items(st, values, *columns, r, &bias, out);
                     }
                     WidgetKind::Skills => {
-                        self.skills(values, r, &bias, out);
+                        self.skills(st, values, r, &bias, out);
                     }
                     WidgetKind::Buffs => {
-                        self.buffs(values, r, &bias, out);
+                        self.buffs(st, values, r, &bias, out);
                     }
                     WidgetKind::ItemGrid {
                         columns,
@@ -2275,22 +2697,22 @@ impl Screens {
                             let name = format!("{id}#{slot}");
                             let lit = hover == Some(name.as_str()) || cells.selected == Some(*slot);
                             let item = cells.cells[*slot].as_ref();
-                            self.item_cell(item, *cell, lit, &bias, out);
+                            self.item_cell(st, item, *cell, lit, &bias, out);
                             if lit && let Some(item) = item {
                                 tip = Some((item.name.clone(), *cell));
                             }
                         }
                         // 스크롤 막대 — 바탕, 손잡이, 위아래 화살표 칸. 가방이 아니면 넘칠 때만.
                         if *source == GridSource::Bag || grid.max_scroll > 0 {
-                            rect(grid.bar, SCROLL_TRACK, bias(BIAS_BACK), out);
-                            rect(grid.thumb, SCROLL_THUMB, bias(BIAS_FILL), out);
+                            rect(grid.bar, st.scroll_track, bias(BIAS_BACK), out);
+                            rect(grid.thumb, st.scroll_thumb, bias(BIAS_FILL), out);
                             for (part, arrow) in [(grid.up, "up"), (grid.down, "down")] {
                                 let lit = hover.is_some_and(|h| h == format!("{id}#{arrow}"));
-                                let back = if lit { BUTTON_HOVER } else { BUTTON_BACK };
+                                let back = if lit { st.button_hover } else { st.button_back };
                                 rect(part, back, bias(BIAS_FILL), out);
                                 // 화살표 대신 가운데 작은 네모 — 폰트에 ▲▼ 가 없어도 보이게.
                                 let dot = part.grow(-part.w * 0.3);
-                                rect(dot, SCROLL_THUMB, bias(BIAS_TEXT), out);
+                                rect(dot, st.scroll_thumb, bias(BIAS_TEXT), out);
                             }
                         }
                     }
@@ -2299,7 +2721,7 @@ impl Screens {
                         let entry = values.equipped.iter().find(|e| e.pos == pos);
                         let item = entry.and_then(|e| e.item.as_ref());
                         let lit = hover == Some(laid.widget.id.as_str());
-                        self.item_cell(item, r, lit, &bias, out);
+                        self.item_cell(st, item, r, lit, &bias, out);
                         if let Some(item) = item {
                             if lit {
                                 tip = Some((item.name.clone(), r));
@@ -2317,7 +2739,7 @@ impl Screens {
                             let (tw, th) = self.text_size(&label);
                             let at =
                                 Rect::new(r.x + (r.w - tw) * 0.5, r.y + (r.h - th) * 0.5, tw, th);
-                            self.text(&label, at, TEXT_OFF, bias(BIAS_TEXT), out);
+                            self.text(&label, at, st.text_off, bias(BIAS_TEXT), out);
                         }
                     }
                     WidgetKind::PlayerPreview => {
@@ -2329,12 +2751,15 @@ impl Screens {
                     }
                     WidgetKind::RecipeIcon => {
                         let output = values.recipe.as_ref().map(|v| &v.output);
-                        self.item_cell(output, r, false, &bias, out);
+                        self.item_cell(st, output, r, false, &bias, out);
                     }
                     WidgetKind::PickedIcon { source } => {
                         let cells = values.grid(*source);
                         let picked = cells.selected.and_then(|i| cells.cells.get(i)?.as_ref());
-                        self.item_cell(picked, r, false, &bias, out);
+                        self.item_cell(st, picked, r, false, &bias, out);
+                    }
+                    WidgetKind::Minimap { range } => {
+                        self.minimap(st, values, *range, r, &bias, out);
                     }
                     WidgetKind::CharacterPreview => {
                         if let Some(look) = &values.look {
@@ -2346,15 +2771,19 @@ impl Screens {
                     WidgetKind::Button { label, .. } => {
                         let id = laid.widget.id.as_str();
                         let back = if pressed == Some(id) {
-                            BUTTON_PRESS
+                            st.button_press
                         } else if hover == Some(id) {
-                            BUTTON_HOVER
+                            st.button_hover
                         } else {
-                            BUTTON_BACK
+                            st.button_back
                         };
-                        rect(r.grow(self.scale()), BUTTON_EDGE, bias(BIAS_EDGE), out);
+                        rect(r.grow(self.scale()), st.button_edge, bias(BIAS_EDGE), out);
                         rect(r, back, bias(BIAS_BACK), out);
-                        let color = if hover == Some(id) { TEXT } else { TEXT_DIM };
+                        let color = if hover == Some(id) {
+                            st.text
+                        } else {
+                            st.text_dim
+                        };
                         let (tw, th) = self.text_size(label);
                         let at = Rect::new(r.x + (r.w - tw) * 0.5, r.y + (r.h - th) * 0.5, tw, th);
                         self.text(label, at, color, bias(BIAS_TEXT), out);
@@ -2376,7 +2805,7 @@ impl Screens {
                                 break; // 넘치는 줄은 그리지 않는다
                             }
                             let at = Rect::new(r.x, y, r.w, line_h);
-                            self.text(line, at, TEXT, bias(BIAS_TEXT), out);
+                            self.text(line, at, st.text, bias(BIAS_TEXT), out);
                         }
                     }
                     WidgetKind::List { row_height, source } => {
@@ -2388,18 +2817,19 @@ impl Screens {
                             let row = &rows[i];
                             if lit {
                                 let back = if pressed == Some(name.as_str()) {
-                                    BUTTON_PRESS
+                                    st.button_press
                                 } else {
-                                    BUTTON_HOVER
+                                    st.button_hover
                                 };
                                 rect(cell, back, bias(BIAS_BACK), out);
                             } else if row.selected {
-                                rect(cell, ROW_SELECTED, bias(BIAS_BACK), out);
+                                rect(cell, st.row_selected, bias(BIAS_BACK), out);
                             }
                             let color = match (enabled, lit || row.selected) {
-                                (false, _) => TEXT_OFF,
-                                (true, true) => TEXT,
-                                (true, false) => TEXT_DIM,
+                                (false, _) if *source == ListSource::Log => st.text,
+                                (false, _) => st.text_off,
+                                (true, true) => st.text,
+                                (true, false) => st.text_dim,
                             };
                             let (_, th) = self.text_size(&row.text);
                             let mut pad = 4.0 * self.scale();
@@ -2412,12 +2842,16 @@ impl Screens {
                                     side,
                                     side,
                                 );
-                                self.item_cell(Some(icon), at, false, &bias, out);
+                                self.item_cell(st, Some(icon), at, false, &bias, out);
                                 pad += side + 4.0 * self.scale();
                             }
                             let y = cell.y + (cell.h - th) * 0.5;
+                            // 줄 폭을 넘는 글은 뒤를 줄인다 (기록·긴 이름이 창 밖으로 나가지 않게)
+                            let (rw, _) = self.text_size(&row.right);
+                            let room = (cell.w - pad - rw - 8.0 * self.scale()).max(0.0);
+                            let shown = self.ellipsis(&row.text, room);
                             self.text(
-                                &row.text,
+                                &shown,
                                 Rect::new(cell.x + pad, y, cell.w, th),
                                 color,
                                 bias(BIAS_TEXT),
@@ -2461,12 +2895,12 @@ impl Screens {
             }
             let r = Rect::new(x, y, w, h);
             let bias = |slot: f32| (base + slot) * DEPTH_LAYER;
-            rect(r.grow(s), BUTTON_EDGE, bias(BIAS_EDGE), out);
-            rect(r, TOOLTIP_BACK, bias(BIAS_BACK), out);
+            rect(r.grow(s), base_style.button_edge, bias(BIAS_EDGE), out);
+            rect(r, base_style.tooltip_back, bias(BIAS_BACK), out);
             self.text(
                 &name,
                 Rect::new(x + pad, y + pad, tw, th),
-                TEXT,
+                base_style.text,
                 bias(BIAS_TEXT),
                 out,
             );
@@ -2476,6 +2910,18 @@ impl Screens {
     }
 
     /// 폭에 들어가게 글을 뒤에서부터 줄인다 — 빈칸을 먼저 버리고(`반지 2` → `반지2`), 그래도 길면 글자를.
+    /// 폭을 넘는 문장은 뒤를 자르고 `…` 를 붙인다 — 빈칸은 지우지 않는다 (목록 줄·기록).
+    fn ellipsis(&self, text: &str, width: f32) -> String {
+        if self.text_size(text).0 <= width {
+            return text.to_owned();
+        }
+        let mut s: String = text.to_owned();
+        while s.chars().count() > 1 && self.text_size(&format!("{s}…")).0 > width {
+            s.pop();
+        }
+        format!("{}…", s.trim_end())
+    }
+
     fn fit(&self, text: &str, width: f32) -> String {
         let mut s = text.to_owned();
         if self.text_size(&s).0 > width {
@@ -2490,6 +2936,7 @@ impl Screens {
     /// 아이템 칸 하나 — 바탕·테두리, 아이콘(없으면 색 네모), 겹친 개수. 빈 칸이면 바탕만.
     fn item_cell(
         &self,
+        st: &Style,
         item: Option<&ItemCell>,
         r: Rect,
         lit: bool,
@@ -2497,12 +2944,12 @@ impl Screens {
         out: &mut Vec<RenderCommand>,
     ) {
         let s = self.scale();
-        let edge = if lit { BUTTON_EDGE } else { CELL_EDGE };
+        let edge = if lit { st.button_edge } else { st.cell_edge };
         rect(r, edge, bias(BIAS_EDGE), out);
         let inner = r.grow(-s);
         rect(
             inner,
-            if lit { BUTTON_HOVER } else { SLOT_BACK },
+            if lit { st.button_hover } else { st.slot_back },
             bias(BIAS_BACK),
             out,
         );
@@ -2519,7 +2966,7 @@ impl Screens {
             let label = item.count.to_string();
             let (tw, th) = self.text_size(&label);
             let at = Rect::new(r.x + r.w - tw - 2.0 * s, r.y + r.h - th - s, tw, th);
-            self.text(&label, at, TEXT, bias(BIAS_TEXT), out);
+            self.text(&label, at, st.text, bias(BIAS_TEXT), out);
         }
     }
 
@@ -2602,6 +3049,7 @@ impl Screens {
     /// 인벤토리 칸 격자 — 색 네모 + 개수.
     fn items(
         &self,
+        st: &Style,
         values: &Values,
         columns: u32,
         r: Rect,
@@ -2615,27 +3063,68 @@ impl Screens {
             let cx = r.x + (i % cols) as f32 * (cell + gap);
             let cy = r.y + (i / cols) as f32 * (cell + gap);
             let slot = Rect::new(cx, cy, cell, cell);
-            rect(slot, SLOT_BACK, bias(BIAS_BACK), out);
+            rect(slot, st.slot_back, bias(BIAS_BACK), out);
             rect(slot.grow(-2.0 * s), *color, bias(BIAS_FILL), out);
             if *count > 1 {
                 let at = Rect::new(cx, cy + cell - 8.0 * s, cell, 8.0 * s);
-                self.text(&format!("x{count}"), at, TEXT, bias(BIAS_TEXT), out);
+                self.text(&format!("x{count}"), at, st.text, bias(BIAS_TEXT), out);
             }
         }
     }
 
     /// 스킬 칸 한 줄의 크기 — 칸 수에 맞춘다. 스킬이 없어도 칸 하나 자리는 잡는다
     /// (편집기에서 고를 수 있게).
+    /// 미니맵 — 바탕·테두리, 범위 안의 점 (플레이어는 가운데, 화면 방향 그대로).
+    fn minimap(
+        &self,
+        st: &Style,
+        values: &Values,
+        range: f32,
+        r: Rect,
+        bias: &dyn Fn(f32) -> f32,
+        out: &mut Vec<RenderCommand>,
+    ) {
+        let s = self.scale();
+        rect(r.grow(s), st.cell_edge, bias(BIAS_EDGE), out);
+        rect(r, st.map_back, bias(BIAS_BACK), out);
+        let half = r.w.min(r.h) * 0.5;
+        let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let dot = (2.0 * s).max(2.0);
+        // 플레이어를 맨 나중에 — 다른 점 위에
+        let mut dots: Vec<&MapDot> = values.minimap.iter().collect();
+        dots.sort_by_key(|d| d.kind == DotKind::Player);
+        for d in dots {
+            let (nx, ny) = (d.x / range, d.y / range);
+            if nx.abs() > 1.0 || ny.abs() > 1.0 {
+                continue;
+            }
+            let (color, size) = match d.kind {
+                DotKind::Player => (st.map_player, dot * 1.6),
+                DotKind::Enemy => (st.map_enemy, dot),
+                DotKind::Friend => (st.map_friend, dot),
+                DotKind::Item => (st.map_item, dot * 0.8),
+            };
+            let x = cx + nx * (half - size);
+            let y = cy - ny * (half - size);
+            rect(
+                Rect::new(x - size * 0.5, y - size * 0.5, size, size),
+                color,
+                bias(BIAS_FILL),
+                out,
+            );
+        }
+    }
+
     fn skills_size(&self, values: &Values) -> (f32, f32) {
         let s = self.scale();
-        let (cell, gap) = (SKILL_CELL * s, 3.0 * s);
+        let (cell, gap) = (self.style().skill_cell * s, 3.0 * s);
         let n = values.skills.len().max(1);
         (n as f32 * (cell + gap) - gap, cell)
     }
 
     fn buffs_size(&self, values: &Values) -> (f32, f32) {
         let s = self.scale();
-        let (cell, gap) = (BUFF_CELL * s, 2.0 * s);
+        let (cell, gap) = (self.style().buff_cell * s, 2.0 * s);
         let n = values.buffs.len().max(1);
         (n as f32 * (cell + gap) - gap, cell)
     }
@@ -2643,16 +3132,17 @@ impl Screens {
     /// 버프 칸 (R2b) — 데이터의 색에 남은 초.
     fn buffs(
         &self,
+        st: &Style,
         values: &Values,
         r: Rect,
         bias: &dyn Fn(f32) -> f32,
         out: &mut Vec<RenderCommand>,
     ) {
         let s = self.scale();
-        let (cell, gap) = (BUFF_CELL * s, 2.0 * s);
+        let (cell, gap) = (r.h, 2.0 * s);
         for (i, buff) in values.buffs.iter().enumerate() {
             let cell_rect = Rect::new(r.x + i as f32 * (cell + gap), r.y, cell, cell);
-            rect(cell_rect, SLOT_BACK, bias(BIAS_BACK), out);
+            rect(cell_rect, st.slot_back, bias(BIAS_BACK), out);
             rect(cell_rect.grow(-s), buff.color, bias(BIAS_FILL), out);
             let label = buff.seconds.to_string();
             let (tw, th) = self.text_size(&label);
@@ -2662,28 +3152,29 @@ impl Screens {
                 tw,
                 th,
             );
-            self.text(&label, at, TEXT, bias(BIAS_TEXT), out);
+            self.text(&label, at, st.text, bias(BIAS_TEXT), out);
         }
     }
 
     /// 단축키 스킬 칸 — 숫자키 번호, MP 가 모자라면 흐리게, 쿨타임이 남은 만큼 위에서부터 그늘.
     fn skills(
         &self,
+        st: &Style,
         values: &Values,
         r: Rect,
         bias: &dyn Fn(f32) -> f32,
         out: &mut Vec<RenderCommand>,
     ) {
         let s = self.scale();
-        let (cell, gap) = (SKILL_CELL * s, 3.0 * s);
+        let (cell, gap) = (r.h, 3.0 * s);
         for (i, slot) in values.skills.iter().enumerate() {
             let cell_rect = Rect::new(r.x + i as f32 * (cell + gap), r.y, cell, cell);
-            rect(cell_rect, SLOT_BACK, bias(BIAS_BACK), out);
+            rect(cell_rect, st.slot_back, bias(BIAS_BACK), out);
             let inner = cell_rect.grow(-2.0 * s);
             let fill = if slot.usable {
-                SKILL_FILL
+                st.skill_fill
             } else {
-                SKILL_FILL_DIM
+                st.skill_fill_dim
             };
             // 스킬 아이콘 — 장착 칸 격자와 같은 칸 (없으면 색 채움). 못 쓰면 어둡게.
             let icon = values
@@ -2703,9 +3194,9 @@ impl Screens {
             let shade = slot.cooldown.clamp(0.0, 1.0);
             if shade > 0.0 {
                 let covered = Rect::new(inner.x, inner.y, inner.w, inner.h * shade);
-                rect(covered, COOLDOWN_SHADE, bias(BIAS_SHADE), out);
+                rect(covered, st.cooldown_shade, bias(BIAS_SHADE), out);
             }
-            let color = if slot.usable { TEXT } else { TEXT_DIM };
+            let color = if slot.usable { st.text } else { st.text_dim };
             let label = slot.key.to_string();
             let (tw, th) = self.text_size(&label);
             let at = Rect::new(inner.x + 2.0 * s, inner.y + 1.0 * s, inner.w, th);
@@ -2965,6 +3456,7 @@ pub(crate) fn to_ron(screen: &ScreenFile) -> String {
 // NPC 창(R4b): {npc_name} {npc_profile}(인사말) {npc_page}(지금 쪽) — Paragraph 는 폭에 맞춰 줄을 바꾸고, List 는 NPC 창의 목록 줄이다.
 // 인벤토리·제작·새 게임: {bag_tab}(보고 있는 가방) {recipe_name} {recipe_info}(제작 창의 고른 레시피) {faction_name} {race_name} {race_description}(진영·종족 고르기)
 // 스킬창·특성창: {skill_name} {skill_info} {trait_name} {trait_info} (칸 격자에서 고른 것) — ItemGrid 의 source 로 보유 스킬·특성·장착 칸을 본다.
+// HUD: {player_name} {zone_name}(레벨 이름) {target_name} {target_level} {target_hp} {target_max_hp}(고른 대상) — show: Target 은 대상이 있을 때만, Minimap·List(source: Log) 도 있다. 색은 위젯 style 로 덮어쓴다.
 // Image 위젯의 path 는 작업 디렉터리 기준 PNG (소문자·'/'), region 은 그림의 픽셀 사각형이다.
 ";
     format!("{header}{body}\n")
@@ -3095,6 +3587,30 @@ fn fill(format: &str, v: &Values) -> String {
     out = out
         .replace("{revive}", &revive)
         .replace("{class}", &v.class)
+        .replace("{player_name}", &v.player_name)
+        .replace("{zone_name}", &v.zone_name)
+        .replace(
+            "{target_name}",
+            v.target.as_ref().map_or("", |t| t.name.as_str()),
+        )
+        .replace(
+            "{target_level}",
+            &v.target
+                .as_ref()
+                .map_or(String::new(), |t| t.level.to_string()),
+        )
+        .replace(
+            "{target_hp}",
+            &v.target
+                .as_ref()
+                .map_or(String::new(), |t| t.hp.to_string()),
+        )
+        .replace(
+            "{target_max_hp}",
+            &v.target
+                .as_ref()
+                .map_or(String::new(), |t| t.max_hp.to_string()),
+        )
         .replace("{gold}", &v.gold.to_string())
         .replace("{attack}", &v.attack.to_string())
         .replace("{defense}", &v.defense.to_string())
@@ -3257,6 +3773,11 @@ fn check_widgets<'a>(
             | WidgetKind::PlayerPreview
             | WidgetKind::RecipeIcon
             | WidgetKind::PickedIcon { .. } => {}
+            WidgetKind::Minimap { range } => {
+                if range.is_nan() || *range <= 0.0 {
+                    return Err(format!("'{}': 미니맵 range 는 0 보다 커야 함", w.id));
+                }
+            }
         }
         check_widgets(&w.children, depth + 1, seen)?;
     }
@@ -3647,6 +4168,38 @@ mod tests {
         assert_eq!(Screens::read_screen(&text).unwrap(), screen);
         // 두 번 써도 같은 바이트 — 저장을 반복해도 파일이 흔들리지 않는다.
         assert_eq!(to_ron(&Screens::read_screen(&text).unwrap()), text);
+    }
+
+    /// 테마 `style` (UI 1단계) — 기본값과 다른 칸만 적히고, 다시 읽으면 같다. 없으면 끝에 넣고, 있으면 갈아 끼운다.
+    #[test]
+    fn the_theme_style_block_round_trips_and_writes_only_changes() {
+        let text = "// 주석\n(\n    version: 1,\n    // 배율\n    scale: 2,\n)\n";
+        let mut style = Style {
+            button_back: [0.2, 0.1, 0.05, 0.9],
+            skill_cell: 32.0,
+            ..Style::default()
+        };
+        let once = patch_style(text, &style).unwrap();
+        assert!(once.contains("// 배율") && once.contains("style: ("));
+        assert!(once.contains("button_back: (0.20, 0.10, 0.05, 0.90),"));
+        assert!(once.contains("skill_cell: 32.00,"));
+        assert!(!once.contains("text_dim"), "기본값인 칸은 적지 않는다");
+        // 다시 읽기 — 적지 않은 칸은 기본값
+        let read: Style = ron::from_str(&format!("({})", style.entries().join(" "))).unwrap();
+        assert_eq!(read, style);
+        // 한 번 더 바꾸면 블록이 하나로 갈아 끼워진다
+        style.skill_cell = 40.0;
+        let twice = patch_style(&once, &style).unwrap();
+        assert_eq!(twice.matches("style:").count(), 1);
+        assert!(twice.contains("skill_cell: 40.00,"));
+        // 위젯 덮어쓰기는 켠 칸만
+        let w = WidgetStyle {
+            text: Some([1.0, 0.8, 0.2, 1.0]),
+            ..WidgetStyle::default()
+        };
+        let applied = w.apply(style);
+        assert_eq!(applied.text, [1.0, 0.8, 0.2, 1.0]);
+        assert_eq!(applied.button_back, style.button_back);
     }
 
     #[test]

@@ -40,4 +40,13 @@
     // candidates 를 비우면 OS 별 기본 후보(맑은 고딕·나눔고딕·Noto CJK …)를 찾는다.
     // 폰트를 못 찾으면 비트맵 폰트로 그린다 — 그때는 한글이 보이지 않는다.
     text_font: Some((size: 14)),
+
+    // 위젯 색·칸 크기 (UI 1단계) — 적지 않은 칸은 엔진 기본값. 위젯 편집기의 "테마 색·칸 크기" 가 이 블록을 갈아 끼운다.
+    // 색 (r, g, b, a) 0~1 sRGB: text·text_dim·text_off·bar_back·bar_edge·panel_tint·slot_back·cell_edge·skill_fill·skill_fill_dim·
+    // cooldown_shade·scroll_track·scroll_thumb·row_selected·tooltip_back·button_back·button_hover·button_press·button_edge·backdrop·map_*
+    // 크기 (UI 픽셀): skill_cell·buff_cell·grid_cell·grid_gap·grid_bar
+    style: (
+        skill_cell: 24.00,
+        buff_cell: 18.00,
+    ),
 )
