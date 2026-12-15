@@ -622,6 +622,8 @@ pub(crate) struct PlaySession {
     last_cues: HashMap<Entity, AnimCue>,
     /// 맞은 유닛의 붉은 깜빡임 — 남은 tick.
     hit_flash: HashMap<Entity, u8>,
+    /// 떠 있는 이벤트 이펙트 (FX) — 화면만의 것, 시뮬레이션은 모른다 (`fx.rs`).
+    effects: crate::fx::Effects,
     /// 플레이 시점 — 그리기와 클릭 판정을 바꾼다. 횡스크롤만은 규칙(중력)도 켠다 ([`Self::set_view`]).
     view: ViewMode,
     /// 횡스크롤 — 지난번에 넘긴 사다리 키 방향 ([`Self::side_input`]).
@@ -937,6 +939,7 @@ impl PlaySession {
             model_anims: HashMap::new(),
             last_cues: HashMap::new(),
             hit_flash: HashMap::new(),
+            effects: crate::fx::Effects::default(),
             view: ViewMode::default(),
             facing_west: HashMap::new(),
             side_climb: 0,
@@ -3388,8 +3391,17 @@ impl PlaySession {
                 }
             }
             self.queue_sound(&event);
+            self.spawn_fx(&event);
             self.on_event(event);
         }
+        // 다 재생한 이펙트를 치운다 — 한 바퀴 길이는 시트가 안다 (FX)
+        let now = self.world().now();
+        let data = &self.data;
+        self.effects.retain(now, |id| {
+            let sheet = sprites?.sheet_at(&data.effect(id)?.sheet)?;
+            let (frames, frame_time, _) = sheet.fx_clip();
+            Some(frame_time * frames)
+        });
         // 거래 창은 멀어지거나 상대·내가 쓰러지면 닫는다 (R4).
         if let Some(npc) = self.trading {
             let world = self.world();
@@ -4331,8 +4343,12 @@ impl PlaySession {
                 out,
             );
         }
-        // 날아가는 것 (T8) — 아트가 생기기 전까지 허리 높이의 빛나는 네모. 두 tick 사이를 보간한다.
+        // 날아가는 것 (T8) — 스킬에 `projectile_fx` 가 있으면 그 그림(아래 build_effects),
+        // 없으면 허리 높이의 빛나는 네모. 두 tick 사이를 보간한다.
         for p in self.world().projectiles() {
+            if self.data.skill_fx(p.skill()).projectile.is_some() {
+                continue;
+            }
             let at = p.prev_pos().lerp(p.pos(), alpha);
             let side = (8.0 * px).max(0.25);
             out.push(RenderCommand::DrawSprite {
@@ -4345,6 +4361,174 @@ impl PlaySession {
                 tint: PROJECTILE_TINT,
             });
         }
+        // 이펙트 (FX) — 다른 월드 그림을 다 낸 뒤에 (깊이를 쓰지 않는다)
+        self.build_effects(alpha, sprites, out);
+    }
+
+    // ── 이펙트 (FX) ───────────────────────────────────────────────────────────
+
+    /// 이벤트에 맞춰 이펙트를 띄운다 — 스킬 `cast_fx`·`area_fx`·`hit_fx` (`fx.rs` 머리말).
+    fn spawn_fx(&mut self, event: &Event) {
+        let now = self.world().now();
+        match *event {
+            Event::SkillUsed { unit, skill, at } => {
+                let fx = self.data.skill_fx(skill);
+                let world = self.world();
+                let Some(u) = world.unit(unit) else { return };
+                let from = u.pos();
+                let toward = at - from;
+                let heading = if toward.length_squared() > 1e-6 {
+                    toward.y.atan2(toward.x)
+                } else {
+                    u.heading()
+                };
+                // 장판 크기 — 판정 원의 지름 (원이 아닌 스킬은 데이터의 size)
+                let diameter = world
+                    .effective_skill(unit, skill)
+                    .and_then(|d| match d.area {
+                        nexus_sim::Area::Circle { radius } => Some(radius * 2.0),
+                        _ => None,
+                    });
+                if let Some(effect) = fx.cast {
+                    self.effects.spawn(crate::fx::Active {
+                        effect,
+                        at: from,
+                        unit: Some(unit),
+                        heading,
+                        diameter: None,
+                        born: now,
+                        turn: 0.0,
+                    });
+                }
+                if let Some(effect) = fx.area {
+                    let fit = self.data.effect(effect).is_some_and(|e| e.fit_area);
+                    self.effects.spawn(crate::fx::Active {
+                        effect,
+                        at,
+                        unit: None,
+                        heading,
+                        diameter: diameter.filter(|_| fit),
+                        born: now,
+                        turn: 0.0,
+                    });
+                }
+            }
+            Event::Damaged {
+                attacker,
+                target,
+                skill,
+                ..
+            } => {
+                let Some(effect) = self.data.skill_fx(skill).hit else {
+                    return;
+                };
+                let world = self.world();
+                let Some(t) = world.unit(target) else { return };
+                let from = world.unit(attacker).map_or(t.pos(), nexus_sim::Unit::pos);
+                let d = t.pos() - from;
+                let heading = if d.length_squared() > 1e-6 {
+                    d.y.atan2(d.x)
+                } else {
+                    t.heading()
+                };
+                let at = t.pos();
+                self.effects.spawn(crate::fx::Active {
+                    effect,
+                    at,
+                    unit: Some(target),
+                    heading,
+                    diameter: None,
+                    born: now,
+                    turn: 0.0,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// 이펙트를 그린다 (FX) — 이벤트 이펙트 · 투사체 그림 · 버프 오라.
+    fn build_effects(&self, alpha: f32, sprites: &SpriteLibrary, out: &mut Vec<RenderCommand>) {
+        let world = self.world();
+        let now = world.now() + Duration::from_secs_f32(alpha * TICK_SECS);
+        let yaw = self.view.yaw();
+        let mut items = Vec::new();
+        // 칸과 자리를 정해 한 장 넣는다 — 시트가 없거나 다 재생했으면 건너뛴다.
+        let mut add = |id: u32,
+                       age: Duration,
+                       looping: bool,
+                       at: Vec2,
+                       heading: f32,
+                       diameter: Option<f32>,
+                       turn: f32| {
+            let Some(def) = self.data.effect(id) else {
+                return;
+            };
+            let Some(sheet) = sprites.sheet_at(&def.sheet) else {
+                return;
+            };
+            // 이벤트 이펙트는 한 바퀴, 투사체·오라는 되풀이 (시트의 looping 과 무관)
+            let (frames, frame_time, _) = sheet.fx_clip();
+            let Some(frame) = crate::fx::frame_at(age, frames, frame_time, looping) else {
+                return;
+            };
+            let (texture, uv) = sheet.fx_frame(heading - yaw, frame);
+            let ground = self.ground_z(at);
+            let (z, rotation) = match def.place {
+                crate::game_data::FxPlace::Ground => {
+                    (ground, if def.spin { turn } else { heading })
+                }
+                _ => (ground + def.mount.height() + def.lift, 0.0),
+            };
+            items.push(crate::fx::Draw {
+                def,
+                texture,
+                uv,
+                aspect: sheet.aspect(),
+                pos: at.extend(z),
+                rotation,
+                diameter,
+            });
+        };
+        // 이벤트 이펙트 — 한 바퀴. 따라가는 것은 유닛의 보간 자리로.
+        for a in self.effects.iter() {
+            let follow = self.data.effect(a.effect).is_some_and(|d| d.follow);
+            let at = match a.unit.and_then(|u| world.unit(u)).filter(|_| follow) {
+                Some(u) => u.render_pos(alpha),
+                None => a.at,
+            };
+            add(
+                a.effect,
+                now.saturating_sub(a.born),
+                false,
+                at,
+                a.heading,
+                a.diameter,
+                a.turn,
+            );
+        }
+        // 투사체 그림 — 날아가는 쪽을 본다, 되풀이
+        for p in world.projectiles() {
+            let Some(id) = self.data.skill_fx(p.skill()).projectile else {
+                continue;
+            };
+            let at = p.prev_pos().lerp(p.pos(), alpha);
+            let d = p.pos() - p.prev_pos();
+            let heading = if d.length_squared() > 1e-8 {
+                d.y.atan2(d.x)
+            } else {
+                0.0
+            };
+            add(id, now, true, at, heading, None, 0.0);
+        }
+        // 버프 오라 — 걸려 있는 동안 되풀이
+        for (_, u) in world.units().filter(|(_, u)| u.is_alive()) {
+            for b in u.buffs() {
+                if let Some(id) = self.data.buff_aura(b.id()) {
+                    add(id, now, true, u.render_pos(alpha), u.heading(), None, 0.0);
+                }
+            }
+        }
+        crate::fx::draw(&items, out);
     }
 
     /// 이 유닛의 액터 타입. 모르면 기본값 — 내장 시트로 그려진다.
@@ -5036,6 +5220,40 @@ mod tests {
                 .cooldown_left(SkillId(15), s.world().now())
                 > Duration::ZERO
         );
+    }
+
+    /// 스킬이 발동하면 데이터의 이펙트가 뜬다 (FX) — 시전(cast)은 시전자에게, 장판(area)은 겨눈 곳에
+    /// 판정 원 크기로. 시뮬레이션은 이펙트를 모르고 화면이 이벤트로 띄운다.
+    #[test]
+    fn a_fired_skill_spawns_its_effects_from_the_data() {
+        let mut s = session();
+        let me = s.player();
+        let at = s.world().unit(me).unwrap().pos();
+        // 7번 = 수호의 외침 — cast_fx 6, 시전자에게 붙는다
+        s.use_skill(7);
+        s.tick(DT, None);
+        let cast: Vec<_> = s.effects.iter().copied().collect();
+        assert_eq!(cast.len(), 1, "{cast:?}");
+        assert_eq!((cast[0].effect, cast[0].unit), (6, Some(me)));
+        // 6번 = 대지 균열 — area_fx 4 가 겨눈 땅에, fit_area 라 지름 = 판정 원(반지름 2m)
+        s.use_skill(6);
+        let spot = at + Vec2::new(3.0, 0.0);
+        s.click(spot, 0.05);
+        s.tick(DT, None);
+        let area = s
+            .effects
+            .iter()
+            .find(|a| a.effect == 4)
+            .copied()
+            .expect("장판");
+        assert_eq!(area.unit, None);
+        assert!(area.at.distance(spot) < 1e-3);
+        assert_eq!(area.diameter, Some(4.0));
+        // 시트를 모르는 채로 2초가 지나면 치운다
+        for _ in 0..50 {
+            s.tick(DT, None);
+        }
+        assert_eq!(s.effects.iter().count(), 0);
     }
 
     #[test]

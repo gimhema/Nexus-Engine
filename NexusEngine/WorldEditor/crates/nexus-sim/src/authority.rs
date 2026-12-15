@@ -329,6 +329,14 @@ pub enum Event {
         amount: u32,
         remaining_hp: u32,
     },
+    /// 스킬이 발동했다 — 쿨타임·MP 를 치르고 효과가 나가기 직전 (서버의 "주문 발동" 알림 자리).
+    /// `at` 은 그 스킬이 겨눈 곳: 대상 스킬이면 대상 위치, 지점 스킬이면 그 땅, 방향 스킬이면 사거리 끝.
+    /// 판정 결과(맞음·빗나감)는 따로 `Damaged`·`Healed` 로 온다. 화면은 이것으로 시전 이펙트를 띄운다.
+    SkillUsed {
+        unit: Entity,
+        skill: SkillId,
+        at: Vec2,
+    },
     /// 유닛이 죽었다. 월드에는 시체로 남는다 — 치울지는 스폰한 쪽이 정한다.
     Died { unit: Entity, killer: Entity },
     /// 죽은 유닛이 리스폰했다 (`UnitDef::respawn_ms`). 시체(`replaces`)는 치워져 핸들이 무효이고,

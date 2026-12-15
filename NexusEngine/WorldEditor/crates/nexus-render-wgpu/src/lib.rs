@@ -16,6 +16,7 @@
 //! |---|---|---|
 //! | `pipeline_blend` | 그리드·에디터 표시 | 알파 블렌딩 |
 //! | `pipeline_cutout` | 스프라이트 | `discard` 컷아웃, 블렌딩 없음 |
+//! | `pipeline_fx_alpha` · `pipeline_fx_add` | 이펙트 (`SetBlend`) | 알파 블렌딩 · 더하기, 깊이 읽기만 |
 //!
 //! 스프라이트에 블렌딩을 쓰지 않는 이유는 **블렌딩이 뒤→앞 정렬을 요구하기 때문**이다.
 //! 이 렌더러는 깊이 버퍼로 정렬하므로 그 순서를 보장할 수 없다. 컷아웃은 깊이 쓰기를
@@ -43,7 +44,7 @@ pub use ui::{TextureCarry, UiFrame, egui};
 use bytemuck::{Pod, Zeroable};
 use nexus_core::{Mat4, Vec2, Vec3};
 use nexus_render::{
-    Capture, DrawLayer, FrameStatus, Lighting, MAX_LIGHTS, MeshDesc, MeshId, PointLight,
+    Capture, DrawLayer, FrameStatus, Lighting, MAX_LIGHTS, MeshDesc, MeshId, PointLight, QuadBlend,
     RenderBackend, RenderCommand, RenderDeviceInfo, RenderError, Renderer, Space, TextureDesc,
     TextureId, UvRect,
 };
@@ -238,6 +239,10 @@ enum PipelineKind {
     Cutout,
     /// 3D 메쉬 하나 — 배치의 `start` 가 `Frame::meshes` 번호다.
     Mesh,
+    /// 이펙트 — 알파 블렌딩, 깊이 안 씀 ([`QuadBlend::Alpha`]).
+    FxAlpha,
+    /// 이펙트 — 더하기, 깊이 안 씀 ([`QuadBlend::Additive`]).
+    FxAdd,
 }
 
 /// 파이프라인과 텍스처가 같아 한 번에 그릴 수 있는 인스턴스 구간.
@@ -429,6 +434,8 @@ struct Frame {
     up: Vec3,
     /// 현재 층. `SetLayer` 로 갱신된다.
     layer: DrawLayer,
+    /// 이후 쿼드를 섞는 방식 — 이펙트면 이펙트 파이프라인 (`SetBlend`).
+    blend: QuadBlend,
     /// 현재 좌표 공간. `SetSpace` 로 갱신된다 (P5).
     space: Space,
     viewport: Option<ViewportRect>,
@@ -451,6 +458,15 @@ impl Frame {
         let lit =
             !self.space.is_screen() && matches!(self.layer, DrawLayer::Ground | DrawLayer::Object);
         if lit { 1.0 } else { 0.0 }
+    }
+
+    /// 쿼드가 쓸 파이프라인과 조명 여부 — 이펙트 방식이면 이펙트 파이프라인·조명 없음.
+    fn quad_kind(&self, normal: PipelineKind) -> (PipelineKind, f32) {
+        match self.blend {
+            QuadBlend::Normal => (normal, self.lit()),
+            QuadBlend::Alpha => (PipelineKind::FxAlpha, 0.0),
+            QuadBlend::Additive => (PipelineKind::FxAdd, 0.0),
+        }
     }
 
     /// 인스턴스를 쌓으면서 배치를 잇는다.
@@ -511,6 +527,9 @@ pub struct WgpuRenderer {
     pipeline_blend: wgpu::RenderPipeline,
     /// 알파 컷아웃 — 스프라이트용. 블렌딩과 깊이 정렬은 같이 갈 수 없어 나눴다.
     pipeline_cutout: wgpu::RenderPipeline,
+    /// 이펙트 쿼드 — 알파 블렌딩 / 더하기, 둘 다 깊이를 쓰지 않는다 (`QuadBlend`).
+    pipeline_fx_alpha: wgpu::RenderPipeline,
+    pipeline_fx_add: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
     /// 장면 조명 유니폼 — 카메라 그룹의 binding 1 (월드·화면 그룹이 같은 버퍼를 본다).
@@ -772,65 +791,94 @@ impl WgpuRenderer {
         });
 
         // 두 파이프라인은 프래그먼트 진입점과 블렌드 상태만 다르다.
-        let make_pipeline = |label: &str, entry: &str, blend: Option<wgpu::BlendState>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: core::mem::size_of::<QuadInstance>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x2,  // center
-                            1 => Float32x2,  // size
-                            2 => Float32,    // z
-                            3 => Float32,    // rotation
-                            4 => Float32x4,  // color  — 오프셋 24 (위 const 단언으로 검증)
-                            5 => Float32x2,  // uv_min — 오프셋 40
-                            6 => Float32x2,  // uv_max — 오프셋 48
-                            7 => Float32,    // depth_bias — 오프셋 56
-                            8 => Float32,    // billboard  — 오프셋 60
-                            9 => Float32,    // anchor     — 오프셋 64
-                            10 => Float32x2, // depth_span — 오프셋 68
-                            11 => Float32,   // lit        — 오프셋 76
-                        ],
-                    })],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(entry),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: config.format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    // 2D 쿼드는 양면이 다 보여야 한다. 빌보드가 들어오는 S3 에서 다시 본다.
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    // 일반 Z 투영: 카메라에서 멀수록 깊이 값이 크다. 월드 Z 가 큰(= 카메라에 가까운)
-                    // 쪽이 작은 깊이를 가지므로 LessEqual 로 위에 그려진다.
-                    // (GreaterEqual 은 reverse-Z 투영용이다 — 섞어 쓰면 먼 것이 이긴다. 실제로 겪은 버그)
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+        let make_pipeline_depth =
+            |label: &str, entry: &str, blend: Option<wgpu::BlendState>, depth_write: bool| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: core::mem::size_of::<QuadInstance>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &wgpu::vertex_attr_array![
+                                0 => Float32x2,  // center
+                                1 => Float32x2,  // size
+                                2 => Float32,    // z
+                                3 => Float32,    // rotation
+                                4 => Float32x4,  // color  — 오프셋 24 (위 const 단언으로 검증)
+                                5 => Float32x2,  // uv_min — 오프셋 40
+                                6 => Float32x2,  // uv_max — 오프셋 48
+                                7 => Float32,    // depth_bias — 오프셋 56
+                                8 => Float32,    // billboard  — 오프셋 60
+                                9 => Float32,    // anchor     — 오프셋 64
+                                10 => Float32x2, // depth_span — 오프셋 68
+                                11 => Float32,   // lit        — 오프셋 76
+                            ],
+                        })],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(entry),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: config.format,
+                            blend,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        // 2D 쿼드는 양면이 다 보여야 한다. 빌보드가 들어오는 S3 에서 다시 본다.
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(depth_write),
+                        // 일반 Z 투영: 카메라에서 멀수록 깊이 값이 크다. 월드 Z 가 큰(= 카메라에 가까운)
+                        // 쪽이 작은 깊이를 가지므로 LessEqual 로 위에 그려진다.
+                        // (GreaterEqual 은 reverse-Z 투영용이다 — 섞어 쓰면 먼 것이 이긴다. 실제로 겪은 버그)
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
 
+        let make_pipeline = |label: &str, entry: &str, blend: Option<wgpu::BlendState>| {
+            make_pipeline_depth(label, entry, blend, true)
+        };
+        // 이펙트 — 깊이를 읽어 앞의 것에 가리되 쓰지 않는다(이펙트끼리·뒤를 가리지 않게).
+        let pipeline_fx_alpha = make_pipeline_depth(
+            "nexus-quad-fx-alpha",
+            "fs_blend",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
+        );
+        let additive = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::SrcAlpha,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let pipeline_fx_add = make_pipeline_depth(
+            "nexus-quad-fx-add",
+            "fs_blend",
+            Some(wgpu::BlendState {
+                color: additive,
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }),
+            false,
+        );
         let pipeline_blend = make_pipeline(
             "nexus-quad-blend",
             "fs_blend",
@@ -914,6 +962,8 @@ impl WgpuRenderer {
             info,
             pipeline_blend,
             pipeline_cutout,
+            pipeline_fx_alpha,
+            pipeline_fx_add,
             camera_buffer,
             camera_bind_group,
             lighting_buffer,
@@ -1124,6 +1174,7 @@ impl Renderer for WgpuRenderer {
             right: Vec3::X,
             up: Vec3::Y,
             layer: DrawLayer::default(),
+            blend: QuadBlend::Normal,
             space: Space::default(),
             viewport: None,
             quads: Vec::new(),
@@ -1226,6 +1277,9 @@ impl Renderer for WgpuRenderer {
             RenderCommand::SetLayer(layer) => {
                 frame.layer = layer;
             }
+            RenderCommand::SetBlend(blend) => {
+                frame.blend = blend;
+            }
             RenderCommand::SetLighting(lighting) => {
                 frame.lighting = Some(lighting);
             }
@@ -1265,8 +1319,9 @@ impl Renderer for WgpuRenderer {
                 let (o, s) = frame.space.depth_span(frame.layer);
                 let span = [o, s];
                 let uv = flip_v_for(frame.space, uv);
+                let (kind, lit) = frame.quad_kind(PipelineKind::Blend);
                 frame.push(
-                    PipelineKind::Blend,
+                    kind,
                     texture,
                     QuadInstance {
                         center: center.to_array(),
@@ -1280,7 +1335,7 @@ impl Renderer for WgpuRenderer {
                         billboard: 0.0,
                         anchor: 0.0,
                         depth_span: span,
-                        lit: frame.lit(),
+                        lit,
                     },
                 );
             }
@@ -1303,8 +1358,9 @@ impl Renderer for WgpuRenderer {
                 let (o, s) = frame.space.depth_span(frame.layer);
                 let span = [o, s];
                 let uv = flip_v_for(frame.space, uv);
+                let (kind, lit) = frame.quad_kind(PipelineKind::Cutout);
                 frame.push(
-                    PipelineKind::Cutout,
+                    kind,
                     texture,
                     QuadInstance {
                         center: [pos.x, pos.y],
@@ -1319,7 +1375,7 @@ impl Renderer for WgpuRenderer {
                         billboard: 1.0,
                         anchor: anchor.offset(),
                         depth_span: span,
-                        lit: frame.lit(),
+                        lit,
                     },
                 );
             }
@@ -1602,6 +1658,8 @@ impl Renderer for WgpuRenderer {
                         pass.set_pipeline(match batch.kind {
                             PipelineKind::Blend => &self.pipeline_blend,
                             PipelineKind::Cutout => &self.pipeline_cutout,
+                            PipelineKind::FxAlpha => &self.pipeline_fx_alpha,
+                            PipelineKind::FxAdd => &self.pipeline_fx_add,
                             PipelineKind::Mesh => unreachable!("메쉬 배치는 위에서 그렸다"),
                         });
                         // submit 이 살아 있는 텍스처만 배치에 넣고, 프레임 도중에는 풀 수 없다.

@@ -242,6 +242,10 @@ pub enum RenderCommand {
     /// 바뀌는 지점에서만 끊기기 때문이다.
     SetLayer(DrawLayer),
 
+    /// 이후 쿼드([`DrawRect`](Self::DrawRect)·[`DrawSprite`](Self::DrawSprite))를 섞는 방식 — 이펙트용.
+    /// 프레임 시작값은 [`QuadBlend::Normal`] 이다. 메쉬에는 영향이 없다.
+    SetBlend(QuadBlend),
+
     /// 이번 프레임의 장면 조명을 켠다. 지면·오브젝트 층의 월드 그림만 받는다 —
     /// 표시 층(편집 표시·머리 위 막대)과 화면 좌표(HUD)는 늘 그림 색 그대로다.
     SetLighting(Lighting),
@@ -353,6 +357,22 @@ pub enum RenderCommand {
         /// 물감 색 (sRGB) — 메쉬의 물들이는 재질(`MeshPart::dyed`)에만 곱한다. `[1.0; 4]` 이면 그대로.
         dye: [f32; 4],
     },
+}
+
+/// 쿼드를 섞는 방식 — [`RenderCommand::SetBlend`].
+///
+/// 이펙트(빛·불꽃·연기)는 반투명이라 컷아웃으로는 그릴 수 없다. 이펙트 방식은 **깊이를 읽기만 하고
+/// 쓰지 않는다** — 앞의 벽·캐릭터에는 가리지만 이펙트끼리·뒤의 것을 가리지 않는다. 그래서 그 층의
+/// 다른 그림(유닛·지형)을 **다 낸 뒤에** 이펙트를 낼 것. 장면 조명도 받지 않는다(스스로 빛나는 것).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum QuadBlend {
+    /// 지금까지와 같다 — 지면 쿼드는 알파 블렌딩, 스프라이트는 컷아웃(깊이 씀).
+    #[default]
+    Normal,
+    /// 알파 블렌딩, 깊이 안 씀 — 연기·먼지·어두운 이펙트.
+    Alpha,
+    /// 더하기(색 × 알파 를 더함), 깊이 안 씀 — 빛·불꽃·섬광. 어두운 바탕일수록 밝게 빛난다.
+    Additive,
 }
 
 /// 한 프레임에 쓸 수 있는 점광원 수.

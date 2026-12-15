@@ -255,6 +255,9 @@ struct BuffLookFile {
     name: String,
     #[serde(default = "default_buff_color")]
     color: (f32, f32, f32),
+    /// 걸려 있는 동안 유닛에게 되풀이해 띄울 이펙트 (FX) — `effects` 의 번호.
+    #[serde(default)]
+    aura_fx: Option<u32>,
 }
 
 fn default_buff_color() -> (f32, f32, f32) {
@@ -998,6 +1001,9 @@ struct DisplayFile {
     /// 스킬의 표시 이름 (P10). 없으면 번호로 보인다.
     #[serde(default)]
     skills: BTreeMap<u32, SkillDisplayFile>,
+    /// 이펙트 (FX) — 캔버스가 구운 플립북을 띄우는 법. 번호는 스킬 `*_fx`·버프 `aura_fx` 가 가리킨다.
+    #[serde(default)]
+    effects: BTreeMap<u32, FxFile>,
     /// 진영의 표시 이름 (P19). 번호는 `rules.ron` 의 진영 번호(서버 `EFactionId`)와 같다. 없으면 번호로 보인다.
     #[serde(default)]
     factions: BTreeMap<u32, SkillLookFile>,
@@ -1070,6 +1076,162 @@ struct SkillDisplayFile {
     /// 스킬창·단축키 칸 아이콘 (선택) — 없으면 조준 방식 색 네모.
     #[serde(default)]
     icon: Option<IconFile>,
+    /// 시전할 때 시전자에게 (FX) — `effects` 의 번호.
+    #[serde(default)]
+    cast_fx: Option<u32>,
+    /// 맞은 유닛에게 (FX).
+    #[serde(default)]
+    hit_fx: Option<u32>,
+    /// 겨눈 곳(대상 위치·땅·직선 끝)에 — 장판 그림 (FX).
+    #[serde(default)]
+    area_fx: Option<u32>,
+    /// 날아가는 동안 투사체 그림 (FX) — 없으면 빛나는 네모.
+    #[serde(default)]
+    projectile_fx: Option<u32>,
+}
+
+/// 스킬 하나가 쓰는 이펙트 번호 (FX) — `display.ron` 스킬 항목의 `*_fx`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SkillFx {
+    pub(crate) cast: Option<u32>,
+    pub(crate) hit: Option<u32>,
+    pub(crate) area: Option<u32>,
+    pub(crate) projectile: Option<u32>,
+}
+
+impl SkillFx {
+    fn of(l: &SkillDisplayFile) -> Self {
+        Self {
+            cast: l.cast_fx,
+            hit: l.hit_fx,
+            area: l.area_fx,
+            projectile: l.projectile_fx,
+        }
+    }
+
+    fn ids(self) -> impl Iterator<Item = u32> {
+        [self.cast, self.hit, self.area, self.projectile]
+            .into_iter()
+            .flatten()
+    }
+
+    /// 표 편집기가 다시 쓰는 모양 — `, cast_fx: Some(1)` …
+    fn to_ron(self) -> String {
+        let mut s = String::new();
+        for (name, v) in [
+            ("cast_fx", self.cast),
+            ("hit_fx", self.hit),
+            ("area_fx", self.area),
+            ("projectile_fx", self.projectile),
+        ] {
+            if let Some(v) = v {
+                s.push_str(&format!(", {name}: Some({v})"));
+            }
+        }
+        s
+    }
+}
+
+/// 이펙트가 놓이는 자리 (FX).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub(crate) enum FxPlace {
+    /// 바닥에 눕는다 — 장판·마법진·충격 고리. 캐릭터 밑에 깔리고 땅 높이를 따른다.
+    Ground,
+    /// 세상 속에 선다 — 앞의 벽·캐릭터에 가린다 (불기둥·연기).
+    Stand,
+    /// 늘 위에 선다 — 타격 섬광·시전 빛. 가리지 않는다.
+    #[default]
+    Top,
+}
+
+/// 이펙트를 섞는 방식 (FX) — 렌더러 `QuadBlend`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub(crate) enum FxBlend {
+    /// 더하기 — 빛·불꽃·섬광 (기본).
+    #[default]
+    Additive,
+    /// 알파 — 연기·먼지·어두운 것.
+    Alpha,
+}
+
+/// 유닛에 붙는 이펙트의 높이 기준 (FX). 서는 그림의 **가운데**가 이 높이에 온다.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub(crate) enum FxMount {
+    /// 발밑 (0 m).
+    Feet,
+    /// 몸통 (0.8 m).
+    #[default]
+    Body,
+    /// 머리 위 (1.8 m).
+    Head,
+}
+
+impl FxMount {
+    /// 땅에서 이 기준점까지의 높이 (m).
+    pub(crate) fn height(self) -> f32 {
+        match self {
+            Self::Feet => 0.0,
+            Self::Body => 0.8,
+            Self::Head => 1.8,
+        }
+    }
+}
+
+/// 이펙트 하나 (FX) — `display.ron` 의 `effects`. **그림은 캔버스가 구운 플립북 시트**이고,
+/// 이 항목은 그것을 언제·어디에·얼마나 크게 띄울지만 정한다 (`fx.rs` 머리말이 원본).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FxFile {
+    /// 캔버스가 만든 `.sheet.ron` — 첫 클립을 재생한다. 방향이 여럿이면 이펙트 방향으로 행을 고른다.
+    pub(crate) sheet: String,
+    /// 크기 (m) — 서는 그림은 화면 높이, 바닥 그림은 지름. 너비는 칸 비율을 따른다.
+    #[serde(default = "default_fx_size")]
+    pub(crate) size: f32,
+    #[serde(default)]
+    pub(crate) place: FxPlace,
+    #[serde(default)]
+    pub(crate) blend: FxBlend,
+    /// 유닛에 붙을 때의 높이 기준 (서는 그림만).
+    #[serde(default)]
+    pub(crate) mount: FxMount,
+    /// 기준 높이에서 더 올리는 양 (m, 음수면 내림).
+    #[serde(default)]
+    pub(crate) lift: f32,
+    /// 붙은 유닛을 따라가는가 — 시전 오라처럼. 아니면 생긴 자리에 남는다.
+    #[serde(default)]
+    pub(crate) follow: bool,
+    /// 바닥 그림을 스킬 판정 크기(원 지름)에 맞추는가 — `size` 대신.
+    #[serde(default)]
+    pub(crate) fit_area: bool,
+    /// 바닥 그림을 생길 때마다 무작위로 돌리는가 — 같은 그림의 반복감을 줄인다.
+    #[serde(default)]
+    pub(crate) spin: bool,
+    /// 곱하는 색 (sRGB, 0~1) — 한 그림을 여러 색으로 쓴다.
+    #[serde(default = "default_fx_color")]
+    pub(crate) color: (f32, f32, f32),
+    /// 불투명도 (0~1).
+    #[serde(default = "default_fx_opacity")]
+    pub(crate) opacity: f32,
+}
+
+fn default_fx_size() -> f32 {
+    1.0
+}
+
+fn default_fx_color() -> (f32, f32, f32) {
+    (1.0, 1.0, 1.0)
+}
+
+fn default_fx_opacity() -> f32 {
+    1.0
+}
+
+impl FxFile {
+    /// 곱하는 색 (sRGB + 알파).
+    pub(crate) fn tint(&self) -> [f32; 4] {
+        let (r, g, b) = self.color;
+        [r, g, b, self.opacity]
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1255,6 +1417,10 @@ pub(crate) struct GameData {
     skill_names: BTreeMap<SkillId, String>,
     /// 스킬창 설명·아이콘.
     skill_looks: BTreeMap<SkillId, (String, Option<IconFile>)>,
+    /// 이펙트 표와 스킬·버프가 쓰는 번호 (FX).
+    effects: BTreeMap<u32, FxFile>,
+    skill_fx: BTreeMap<SkillId, SkillFx>,
+    buff_auras: BTreeMap<BuffId, u32>,
     /// 소리 (T8).
     sound: SoundFile,
     /// 버프 (R2b).
@@ -1594,6 +1760,40 @@ impl GameData {
                 r.accessory_slots.contains_key(kind),
                 format!("표시 장신구 {kind}: rules.ron 의 accessory_slots 에 없는 종류"),
             );
+        }
+        // 이펙트 (FX) — 가리키는 번호가 있어야 하고, 크기·색이 말이 되어야 한다.
+        for (id, fx) in &d.effects {
+            check(
+                !fx.sheet.trim().is_empty(),
+                format!("이펙트 {id}: sheet 가 비었음"),
+            );
+            check(
+                fx.size > 0.0,
+                format!("이펙트 {id}: size 는 0 보다 커야 함"),
+            );
+            let (r_, g, b) = fx.color;
+            check(
+                [r_, g, b, fx.opacity]
+                    .iter()
+                    .all(|c| (0.0..=1.0).contains(c)),
+                format!("이펙트 {id}: color·opacity 는 0~1"),
+            );
+        }
+        for (id, look) in &d.skills {
+            for fx in SkillFx::of(look).ids() {
+                check(
+                    d.effects.contains_key(&fx),
+                    format!("표시 스킬 {id}: 이펙트 {fx} 가 effects 에 없음"),
+                );
+            }
+        }
+        for (id, look) in &d.buffs {
+            if let Some(fx) = look.aura_fx {
+                check(
+                    d.effects.contains_key(&fx),
+                    format!("표시 버프 {id}: 이펙트 {fx} 가 effects 에 없음"),
+                );
+            }
         }
         for (id, look) in &d.items {
             let (r_, g, b) = look.color;
@@ -2074,6 +2274,18 @@ impl GameData {
                 .skills
                 .iter()
                 .map(|(id, l)| (SkillId(*id), (l.description.clone(), l.icon.clone())))
+                .collect(),
+            effects: d.effects.clone(),
+            skill_fx: d
+                .skills
+                .iter()
+                .map(|(id, l)| (SkillId(*id), SkillFx::of(l)))
+                .filter(|(_, fx)| *fx != SkillFx::default())
+                .collect(),
+            buff_auras: d
+                .buffs
+                .iter()
+                .filter_map(|(id, l)| Some((BuffId(*id), l.aura_fx?)))
                 .collect(),
             buffs: r
                 .buffs
@@ -2883,6 +3095,26 @@ impl GameData {
             .iter()
             .find(|(s, _)| *s == id)
             .map(|(_, v)| *v)
+    }
+
+    /// 이펙트 하나 (FX).
+    pub(crate) fn effect(&self, id: u32) -> Option<&FxFile> {
+        self.effects.get(&id)
+    }
+
+    /// 스킬이 쓰는 이펙트 번호 (FX) — 없으면 모두 `None`.
+    pub(crate) fn skill_fx(&self, skill: SkillId) -> SkillFx {
+        self.skill_fx.get(&skill).copied().unwrap_or_default()
+    }
+
+    /// 버프가 걸려 있는 동안 띄울 이펙트 (FX).
+    pub(crate) fn buff_aura(&self, buff: BuffId) -> Option<u32> {
+        self.buff_auras.get(&buff).copied()
+    }
+
+    /// 이펙트 시트 경로 전부 (FX) — 플레이를 시작할 때 한 번에 올린다.
+    pub(crate) fn effect_sheet_paths(&self) -> impl Iterator<Item = &str> {
+        self.effects.values().map(|e| e.sheet.as_str())
     }
 
     /// 스킬창의 설명과 아이콘 (없으면 빈 글·없음).
@@ -3739,6 +3971,8 @@ pub(crate) struct SkillForm {
     /// 스킬창 설명·아이콘 — 표 편집기가 고치지 않아도 그대로 다시 쓴다.
     pub(crate) description: String,
     pub(crate) icon: Option<IconFile>,
+    /// 쓰는 이펙트 번호 (FX) — 표 편집기는 고치지 않고 그대로 보존한다.
+    pub(crate) fx: SkillFx,
     /// 부착 규칙·공식·새 모양 칸 (R3·K1) — 고치지 않아도 저장할 때 그대로 다시 쓴다.
     pub(crate) level: SkillRulesForm,
 }
@@ -3774,6 +4008,7 @@ impl SkillForm {
             name: name.to_owned(),
             description: String::new(),
             icon: None,
+            fx: SkillFx::default(),
             level: SkillRulesForm::default(),
         }
     }
@@ -3841,6 +4076,7 @@ impl SkillForm {
         if let Some(icon) = &self.icon {
             s.push_str(&format!(", icon: Some({})", icon.to_ron()));
         }
+        s.push_str(&self.fx.to_ron());
         s.push_str("),");
         s
     }
@@ -4192,6 +4428,7 @@ pub(crate) fn table_forms(rules: &str, display: &str) -> Result<TableForms, Stri
                         .map(|l| l.description.clone())
                         .unwrap_or_default(),
                     icon: d.skills.get(id).and_then(|l| l.icon.clone()),
+                    fx: d.skills.get(id).map(SkillFx::of).unwrap_or_default(),
                     level: SkillRulesForm {
                         classes: s.classes.clone(),
                         requires: if s.requires == ConditionFile::Always {

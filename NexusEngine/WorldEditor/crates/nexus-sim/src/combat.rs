@@ -465,16 +465,24 @@ mod flow_tests {
     fn hit_applies_server_formula() {
         let (mut auth, a, t) = arena();
         let events = attack(&mut auth, a, t, MELEE);
-        // 30 × 1.0 − 10 = 20
+        // 30 × 1.0 − 10 = 20 (앞에 발동 알림이 온다)
+        let target_pos = auth.world().unit(t).unwrap().pos();
         assert_eq!(
             events,
-            vec![Event::Damaged {
-                attacker: a,
-                target: t,
-                skill: MELEE,
-                amount: 20,
-                remaining_hp: 80,
-            }]
+            vec![
+                Event::SkillUsed {
+                    unit: a,
+                    skill: MELEE,
+                    at: target_pos,
+                },
+                Event::Damaged {
+                    attacker: a,
+                    target: t,
+                    skill: MELEE,
+                    amount: 20,
+                    remaining_hp: 80,
+                }
+            ]
         );
         assert_eq!(hp(&auth, t), 80);
     }
@@ -1433,6 +1441,37 @@ mod shape_tests {
         let hit = damaged(&ground_cast(&mut auth, me, Vec2::new(6.5, 5.0)));
         assert_eq!(hit, vec![near]);
         assert!(!hit.contains(&far) && !hit.contains(&west) && !hit.contains(&friend));
+    }
+
+    /// 발동하면 `SkillUsed` 가 겨눈 곳과 함께 온다 — 화면이 시전 이펙트를 띄우는 자리. 거절되면 오지 않는다.
+    #[test]
+    fn a_fired_skill_announces_where_it_was_aimed() {
+        let def = SkillDef {
+            range: 5.0,
+            aim: Aim::Point,
+            area: Area::Circle { radius: 1.0 },
+            effects: damage_all(),
+            ..SkillDef::default()
+        };
+        let (mut auth, me, _) = arena(def);
+        let used = |events: &[Event]| {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::SkillUsed { unit, skill, at } => Some((*unit, *skill, *at)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            used(&ground_cast(&mut auth, me, Vec2::new(12.0, 5.0))).is_empty(),
+            "거절"
+        );
+        let spot = Vec2::new(6.5, 5.0);
+        assert_eq!(
+            used(&ground_cast(&mut auth, me, spot)),
+            vec![(me, SPELL, spot)]
+        );
     }
 
     #[test]

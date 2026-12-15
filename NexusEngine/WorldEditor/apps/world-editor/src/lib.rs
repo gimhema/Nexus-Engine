@@ -29,6 +29,7 @@ mod economy;
 mod edit;
 #[cfg(test)]
 mod fixture;
+mod fx;
 mod game_data;
 mod grid;
 pub mod icon_art;
@@ -1826,6 +1827,12 @@ impl Editor {
         }
         if let Some(look) = self.play.as_ref().and_then(PlaySession::look) {
             paths.extend(look.sheet_paths().map(str::to_owned));
+        }
+        // 이펙트 시트 (FX) — 플레이 중에만, 이미 올린 것은 라이브러리가 건너뛴다
+        if self.play.is_some()
+            && let Some(data) = self.data.as_ref()
+        {
+            paths.extend(data.effect_sheet_paths().map(str::to_owned));
         }
         if paths.is_empty() {
             return;

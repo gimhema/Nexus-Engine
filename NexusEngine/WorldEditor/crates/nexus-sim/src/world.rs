@@ -2289,6 +2289,7 @@ impl SimWorld {
         }
 
         let facing = t.pos - a.pos;
+        let aimed = t.pos;
         let now = self.now;
         let a = self.unit_mut(attacker).ok_or(Rejection::UnknownEntity)?;
         a.cooldowns.insert(skill, now + def.cooldown());
@@ -2296,6 +2297,11 @@ impl SimWorld {
         if facing.length_squared() > ARRIVE_EPSILON * ARRIVE_EPSILON {
             a.heading = dir_to_heading(facing);
         }
+        events.push(Event::SkillUsed {
+            unit: attacker,
+            skill,
+            at: aimed,
+        });
 
         // 날아가는 스킬 (T8) — 시전자 아닌 유닛에게는 투사체가 날라 가 닿을 때 들어간다.
         let flies = self.skill_projectiles.get(&skill).copied();
@@ -2386,6 +2392,11 @@ impl SimWorld {
         a.cooldowns.insert(skill, now + def.cooldown());
         a.mp -= def.mp_cost;
         a.heading = dir_to_heading(dir);
+        events.push(Event::SkillUsed {
+            unit: caster,
+            skill,
+            at: anchor,
+        });
 
         // 시전자에게 들어가는 효과는 곧바로
         let mut on_hit = Vec::new();

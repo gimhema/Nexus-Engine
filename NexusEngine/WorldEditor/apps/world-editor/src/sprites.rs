@@ -610,6 +610,30 @@ impl Sheet {
         (uv, layers.into_iter().map(|(_, t, c)| (t, c)).collect())
     }
 
+    /// 이펙트 한 칸 (FX) — 화면 기준 방향 `heading` 의 행, `frame` 번째 칸. 첫 클립을 쓴다.
+    pub(crate) fn fx_frame(&self, heading: f32, frame: u32) -> (TextureId, nexus_render::UvRect) {
+        let index = units::direction_index(heading, self.sheet.directions()) as usize;
+        let row = self.direction_rows.get(index).copied().unwrap_or(0);
+        (
+            self.texture,
+            self.sheet.uv(nexus_assets::AnimState::Idle, row, frame),
+        )
+    }
+
+    /// 이펙트 재생 정보 (FX) — (프레임 수, 한 프레임 길이, 되풀이하나). 첫 클립 (`Idle` 이 있으면 그것).
+    pub(crate) fn fx_clip(&self) -> (u32, std::time::Duration, bool) {
+        self.sheet
+            .clip_or_fallback(nexus_assets::AnimState::Idle)
+            .map_or((1, std::time::Duration::from_millis(100), false), |c| {
+                (c.frames.max(1), c.frame_time, c.looping)
+            })
+    }
+
+    /// 칸의 가로 ÷ 세로 (FX — 이펙트 너비를 높이에서 낸다).
+    pub(crate) fn aspect(&self) -> f32 {
+        self.cell.0 as f32 / self.cell.1.max(1) as f32
+    }
+
     /// 칸 크기 (픽셀).
     pub(crate) fn cell(&self) -> (u32, u32) {
         self.cell
@@ -966,6 +990,11 @@ impl SpriteLibrary {
                 Err(e) => warnings.push(format!("외형 시트를 칠하지 못함 — {path}: {e}")),
             }
         }
+    }
+
+    /// 경로로 올린 시트 (FX) — 아직 올리지 않았거나 실패했으면 `None`.
+    pub(crate) fn sheet_at(&self, path: &str) -> Option<&Sheet> {
+        self.by_path.get(path)
     }
 
     /// 경로의 시트와 그 위에 곱할 색 — 램프로 칠해 둔 것이 있으면 그것(색 곱하지 않음).

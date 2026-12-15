@@ -165,27 +165,45 @@
 
     buffs: {
         1: (name: "독", color: (0.45, 0.7, 0.25)),
-        2: (name: "수호", color: (0.3, 0.5, 0.85)),
+        2: (name: "수호", color: (0.3, 0.5, 0.85), aura_fx: Some(7)),
+    },
+
+    // 이펙트 (FX) — 캔버스가 구운 플립북(WorldCanvas fx/<이름>.fx.json → tools/build_effects.mjs)을 띄우는 법.
+    // size 는 m (서는 그림 = 화면 높이, 바닥 그림 = 지름) · place: Ground(바닥)·Stand(세상 속)·Top(늘 위) ·
+    // blend: Additive(빛)·Alpha(연기) · mount: Feet·Body·Head · follow(유닛 따라감) · fit_area(판정 원 크기) · spin.
+    // 스킬의 cast_fx·hit_fx·area_fx·projectile_fx 와 버프의 aura_fx 가 번호로 가리킨다. 문법은 FX_GUIDE.md.
+    effects: {
+        1: (sheet: "assets/fx/hit_spark.sheet.ron", size: 0.9, place: Top, mount: Body),
+        2: (sheet: "assets/fx/slash.sheet.ron", size: 1.4, place: Top, mount: Body, follow: true),
+        3: (sheet: "assets/fx/wind_blade.sheet.ron", size: 1.2, place: Stand, mount: Body),
+        4: (sheet: "assets/fx/quake.sheet.ron", size: 4.0, place: Ground, blend: Alpha, fit_area: true, spin: true),
+        5: (sheet: "assets/fx/rock_hit.sheet.ron", size: 1.3, place: Stand, blend: Alpha, mount: Feet, lift: 0.5),
+        6: (sheet: "assets/fx/guard_shout.sheet.ron", size: 2.2, place: Top, mount: Body, follow: true),
+        7: (sheet: "assets/fx/guard_aura.sheet.ron", size: 1.4, place: Ground),
+        8: (sheet: "assets/fx/mend.sheet.ron", size: 1.8, place: Top, mount: Body, follow: true),
+        9: (sheet: "assets/fx/fireball.sheet.ron", size: 0.9, place: Stand, mount: Body),
+        10: (sheet: "assets/fx/fire_burst.sheet.ron", size: 1.5, place: Top, mount: Body),
+        11: (sheet: "assets/fx/fire_burst.sheet.ron", size: 0.9, place: Top, mount: Body, color: (1.0, 0.7, 0.5)),
     },
 
     // 스킬 이름 · 스킬창 설명(description) · 아이콘(icon — 아이템 아이콘과 같은 모양, 없으면 쓰는 방식 색 네모).
     skills: {
-        1: (name: "베기", description: "기본 공격 — 가까운 적을 벤다.", icon: Some((image: "assets/icons/skills.png", region: Some((0, 0, 64, 64))))),
-        2: (name: "물기", icon: Some((image: "assets/icons/skills.png", region: Some((64, 0, 64, 64))))),
-        3: (name: "일격", icon: Some((image: "assets/icons/skills.png", region: Some((128, 0, 64, 64))))),
-        4: (name: "강타", icon: Some((image: "assets/icons/skills.png", region: Some((192, 0, 64, 64))))),
-        5: (name: "강베기", description: "힘을 실어 크게 벤다. 레벨이 오를수록 세진다.", icon: Some((image: "assets/icons/skills.png", region: Some((0, 64, 64, 64))))),
-        6: (name: "돌 던지기", description: "돌을 던져 고른 적을 맞힌다.", icon: Some((image: "assets/icons/skills.png", region: Some((64, 64, 64, 64))))),
-        7: (name: "회오리 베기", description: "몸을 돌려 대상 둘레 2.5m 의 적을 모두 벤다.", icon: Some((image: "assets/icons/skills.png", region: Some((128, 64, 64, 64))))),
-        8: (name: "치유", description: "자신의 상처를 치유한다. 지능이 높을수록 많이.", icon: Some((image: "assets/icons/skills.png", region: Some((192, 64, 64, 64))))),
-        9: (name: "화염구", description: "불덩이를 날려 고른 적을 태운다.", icon: Some((image: "assets/icons/skills.png", region: Some((0, 128, 64, 64))))),
+        1: (name: "베기", description: "기본 공격 — 가까운 적을 벤다.", icon: Some((image: "assets/icons/skills.png", region: Some((0, 0, 64, 64)))), hit_fx: Some(1)),
+        2: (name: "물기", icon: Some((image: "assets/icons/skills.png", region: Some((64, 0, 64, 64)))), hit_fx: Some(1)),
+        3: (name: "일격", icon: Some((image: "assets/icons/skills.png", region: Some((128, 0, 64, 64)))), hit_fx: Some(1)),
+        4: (name: "강타", icon: Some((image: "assets/icons/skills.png", region: Some((192, 0, 64, 64)))), hit_fx: Some(1)),
+        5: (name: "강베기", description: "힘을 실어 크게 벤다. 레벨이 오를수록 세진다.", icon: Some((image: "assets/icons/skills.png", region: Some((0, 64, 64, 64)))), cast_fx: Some(2), hit_fx: Some(1)),
+        6: (name: "돌 던지기", description: "돌을 던져 고른 적을 맞힌다.", icon: Some((image: "assets/icons/skills.png", region: Some((64, 64, 64, 64)))), hit_fx: Some(5)),
+        7: (name: "회오리 베기", description: "몸을 돌려 대상 둘레 2.5m 의 적을 모두 벤다.", icon: Some((image: "assets/icons/skills.png", region: Some((128, 64, 64, 64)))), cast_fx: Some(2), hit_fx: Some(1)),
+        8: (name: "치유", description: "자신의 상처를 치유한다. 지능이 높을수록 많이.", icon: Some((image: "assets/icons/skills.png", region: Some((192, 64, 64, 64)))), cast_fx: Some(8)),
+        9: (name: "화염구", description: "불덩이를 날려 고른 적을 태운다.", icon: Some((image: "assets/icons/skills.png", region: Some((0, 128, 64, 64)))), projectile_fx: Some(9), hit_fx: Some(10)),
         10: (name: "독 물기", icon: Some((image: "assets/icons/skills.png", region: Some((64, 128, 64, 64))))),
-        11: (name: "돌풍 베기", description: "강베기와 돌 던지기를 엮은 기술 — 대상 둘레 1.5m.", icon: Some((image: "assets/icons/skills.png", region: Some((128, 128, 64, 64))))),
-        12: (name: "불꽃 탄", icon: Some((image: "assets/icons/skills.png", region: Some((192, 128, 64, 64))))),
-        13: (name: "내려찍기", icon: Some((image: "assets/icons/skills.png", region: Some((0, 192, 64, 64))))),
-        14: (name: "바람 칼날", description: "겨눈 쪽으로 바람 칼날을 날린다. 곧게 날아가 처음 닿는 적 하나를 벤다.", icon: Some((image: "assets/icons/skills.png", region: Some((64, 192, 64, 64))))),
-        15: (name: "대지 균열", description: "고른 땅을 내려쳐 둘레 2m 의 적을 모두 친다.", icon: Some((image: "assets/icons/skills.png", region: Some((128, 192, 64, 64))))),
-        16: (name: "수호의 외침", description: "함성으로 자신을 북돋운다 — 30초 동안 방어 +6.", icon: Some((image: "assets/icons/skills.png", region: Some((192, 192, 64, 64))))),
+        11: (name: "돌풍 베기", description: "강베기와 돌 던지기를 엮은 기술 — 대상 둘레 1.5m.", icon: Some((image: "assets/icons/skills.png", region: Some((128, 128, 64, 64)))), cast_fx: Some(2), hit_fx: Some(5)),
+        12: (name: "불꽃 탄", icon: Some((image: "assets/icons/skills.png", region: Some((192, 128, 64, 64)))), projectile_fx: Some(9), hit_fx: Some(11)),
+        13: (name: "내려찍기", icon: Some((image: "assets/icons/skills.png", region: Some((0, 192, 64, 64)))), area_fx: Some(4), hit_fx: Some(5)),
+        14: (name: "바람 칼날", description: "겨눈 쪽으로 바람 칼날을 날린다. 곧게 날아가 처음 닿는 적 하나를 벤다.", icon: Some((image: "assets/icons/skills.png", region: Some((64, 192, 64, 64)))), projectile_fx: Some(3), hit_fx: Some(1)),
+        15: (name: "대지 균열", description: "고른 땅을 내려쳐 둘레 2m 의 적을 모두 친다.", icon: Some((image: "assets/icons/skills.png", region: Some((128, 192, 64, 64)))), area_fx: Some(4), hit_fx: Some(5)),
+        16: (name: "수호의 외침", description: "함성으로 자신을 북돋운다 — 30초 동안 방어 +6.", icon: Some((image: "assets/icons/skills.png", region: Some((192, 192, 64, 64)))), cast_fx: Some(6)),
     },
 
     // 진영의 표시 이름. 번호는 rules.ron 의 진영 번호(서버 EFactionId 번호 공간)와 같다.
