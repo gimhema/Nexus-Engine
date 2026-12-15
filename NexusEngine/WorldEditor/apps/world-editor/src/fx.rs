@@ -37,10 +37,16 @@ use std::time::Duration;
 
 use nexus_core::{Entity, Vec2, Vec3};
 use nexus_render::{
-    DEPTH_LAYER, DrawLayer, QuadBlend, RenderCommand, SpriteAnchor, TextureId, UvRect,
+    DEPTH_LAYER, DrawLayer, PointLight, QuadBlend, RenderCommand, SpriteAnchor, TextureId, UvRect,
 };
 
 use crate::game_data::{FxBlend, FxFile, FxPlace};
+
+/// 한 프레임에 이펙트가 낼 수 있는 빛 수 — 밝은 것부터. 렌더러 전체 상한(64)을 가로등·플레이어 빛과 나눠 쓴다.
+pub(crate) const MAX_FX_LIGHTS: usize = 16;
+
+/// 바닥 이펙트의 빛을 땅에서 띄우는 높이 (m) — 땅에 딱 붙으면 바닥만 비추고 서 있는 것은 어둡다.
+const GROUND_LIGHT_LIFT: f32 = 0.4;
 
 /// 한 번에 떠 있을 수 있는 이벤트 이펙트 수 — 넘치면 가장 오래된 것부터 버린다 (저사양 상한).
 pub(crate) const MAX_ACTIVE: usize = 128;
@@ -144,6 +150,39 @@ pub(crate) struct Draw<'a> {
     pub(crate) rotation: f32,
     /// 바닥 그림의 지름 — 없으면 `size`.
     pub(crate) diameter: Option<f32>,
+    /// 주변을 비추는 빛 — [`light_at`] 이 만든다.
+    pub(crate) light: Option<PointLight>,
+}
+
+/// 이펙트가 지금 내는 빛 (`light` 칸이 있을 때).
+///
+/// - `progress`: 한 번 재생이면 재생한 비율(0~1) — 처음에 가장 밝고 끝으로 갈수록 꺼진다. 되풀이면 `None` — 고르게.
+/// - `frame`: 홀수 칸에서 `flicker` 만큼 어두워진다 (그림의 불꽃과 박자를 맞춘다).
+/// - 세기에 `opacity` 도 곱한다 — 흐리게 쓴 이펙트는 빛도 약하다.
+pub(crate) fn light_at(
+    def: &FxFile,
+    pos: Vec3,
+    progress: Option<f32>,
+    frame: u32,
+) -> Option<PointLight> {
+    let l = def.light?;
+    let fade = progress.map_or(1.0, |p| (1.0 - p.clamp(0.0, 1.0)).powf(1.5));
+    let flicker = if frame % 2 == 1 { 1.0 - l.flicker } else { 1.0 };
+    let intensity = l.intensity * fade * flicker * def.opacity;
+    if intensity <= 0.01 {
+        return None;
+    }
+    let pos = match def.place {
+        FxPlace::Ground => pos + Vec3::Z * GROUND_LIGHT_LIFT,
+        FxPlace::Stand | FxPlace::Top => pos,
+    };
+    let (r, g, b) = l.color;
+    Some(PointLight {
+        pos,
+        color: [r, g, b],
+        radius: l.radius,
+        intensity,
+    })
 }
 
 /// 이펙트를 낸다 — 자리마다 층을, 섞는 방식마다 `SetBlend` 를 바꾸고 끝에 오브젝트 층·보통 방식으로 되돌린다.
@@ -152,6 +191,15 @@ pub(crate) fn draw(items: &[Draw<'_>], out: &mut Vec<RenderCommand>) {
     if items.is_empty() {
         return;
     }
+    // 빛 — 밝은 것(세기 × 반지름)부터 상한까지. 조명이 꺼진 장면이면 렌더러가 무시한다.
+    let mut lights: Vec<PointLight> = items.iter().filter_map(|d| d.light).collect();
+    lights.sort_by(|a, b| (b.intensity * b.radius).total_cmp(&(a.intensity * a.radius)));
+    out.extend(
+        lights
+            .into_iter()
+            .take(MAX_FX_LIGHTS)
+            .map(RenderCommand::AddLight),
+    );
     let mut state: Option<(DrawLayer, QuadBlend)> = None;
     for place in [FxPlace::Ground, FxPlace::Stand, FxPlace::Top] {
         for d in items.iter().filter(|d| d.def.place == place) {
@@ -263,6 +311,63 @@ mod tests {
         assert_eq!(e.len(), 0);
     }
 
+    /// 빛은 한 번 재생이면 끝으로 갈수록 꺼지고, 홀수 칸에서 깜빡이며, 밝은 것부터 상한까지만 낸다.
+    #[test]
+    fn an_effect_light_fades_flickers_and_is_capped() {
+        let mut def = fx(FxPlace::Ground, FxBlend::Additive);
+        assert!(
+            light_at(&def, Vec3::ZERO, Some(0.0), 0).is_none(),
+            "light 칸이 없으면 빛도 없다"
+        );
+        def.light = Some(crate::game_data::FxLightFile {
+            color: (1.0, 0.6, 0.2),
+            radius: 3.0,
+            intensity: 2.0,
+            flicker: 0.5,
+        });
+        let start = light_at(&def, Vec3::ZERO, Some(0.0), 0).unwrap();
+        assert_eq!(start.intensity, 2.0);
+        assert!(start.pos.z > 0.0, "바닥 이펙트의 빛은 땅에서 띄운다");
+        let mid = light_at(&def, Vec3::ZERO, Some(0.5), 0).unwrap();
+        assert!(mid.intensity < start.intensity);
+        assert!(
+            light_at(&def, Vec3::ZERO, Some(1.0), 0).is_none(),
+            "다 재생하면 꺼짐"
+        );
+        let odd = light_at(&def, Vec3::ZERO, None, 1).unwrap();
+        assert_eq!(odd.intensity, 1.0, "깜빡임 0.5");
+        // 상한 — 밝은 것부터
+        let item = |i: f32| Draw {
+            def: &def,
+            texture: TextureId::WHITE,
+            uv: UvRect::FULL,
+            aspect: 1.0,
+            pos: Vec3::ZERO,
+            rotation: 0.0,
+            diameter: None,
+            light: Some(PointLight {
+                pos: Vec3::ZERO,
+                color: [1.0; 3],
+                radius: 1.0,
+                intensity: i,
+            }),
+        };
+        let items: Vec<_> = (0..(MAX_FX_LIGHTS + 4))
+            .map(|i| item(i as f32 + 1.0))
+            .collect();
+        let mut out = Vec::new();
+        draw(&items, &mut out);
+        let lights: Vec<f32> = out
+            .iter()
+            .filter_map(|c| match c {
+                RenderCommand::AddLight(l) => Some(l.intensity),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lights.len(), MAX_FX_LIGHTS);
+        assert_eq!(lights[0], (MAX_FX_LIGHTS + 4) as f32, "가장 밝은 것이 먼저");
+    }
+
     #[test]
     fn effects_go_to_their_layer_and_blend_and_restore_the_state() {
         let ground = fx(FxPlace::Ground, FxBlend::Alpha);
@@ -275,6 +380,7 @@ mod tests {
             pos: Vec3::ZERO,
             rotation: 0.0,
             diameter: Some(4.0),
+            light: None,
         };
         let mut out = Vec::new();
         // 내는 순서와 상관없이 바닥 → 위

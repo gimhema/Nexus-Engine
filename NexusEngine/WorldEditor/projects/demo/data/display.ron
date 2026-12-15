@@ -170,20 +170,21 @@
 
     // 이펙트 (FX) — 캔버스가 구운 플립북(WorldCanvas fx/<이름>.fx.json → tools/build_effects.mjs)을 띄우는 법.
     // size 는 m (서는 그림 = 화면 높이, 바닥 그림 = 지름) · place: Ground(바닥)·Stand(세상 속)·Top(늘 위) ·
-    // blend: Additive(빛)·Alpha(연기) · mount: Feet·Body·Head · follow(유닛 따라감) · fit_area(판정 원 크기) · spin.
+    // blend: Additive(빛)·Alpha(연기) · mount: Feet·Body·Head · follow(유닛 따라감) · fit_area(판정 원 크기) · spin ·
+    // light: 주변을 비추는 빛 (color, radius m, intensity, flicker) — 조명이 켜진 장면(밤·해 질 녘)에서만 보인다.
     // 스킬의 cast_fx·hit_fx·area_fx·projectile_fx 와 버프의 aura_fx 가 번호로 가리킨다. 문법은 FX_GUIDE.md.
     effects: {
-        1: (sheet: "assets/fx/hit_spark.sheet.ron", size: 0.9, place: Top, mount: Body),
-        2: (sheet: "assets/fx/slash.sheet.ron", size: 1.4, place: Top, mount: Body, follow: true),
-        3: (sheet: "assets/fx/wind_blade.sheet.ron", size: 1.2, place: Stand, mount: Body),
-        4: (sheet: "assets/fx/quake.sheet.ron", size: 4.0, place: Ground, blend: Alpha, fit_area: true, spin: true),
+        1: (sheet: "assets/fx/hit_spark.sheet.ron", size: 0.9, place: Top, mount: Body, light: Some((color: (1.0, 0.9, 0.6), radius: 2.0, intensity: 1.2))),
+        2: (sheet: "assets/fx/slash.sheet.ron", size: 1.4, place: Top, mount: Body, follow: true, light: Some((color: (0.6, 0.8, 1.0), radius: 2.5))),
+        3: (sheet: "assets/fx/wind_blade.sheet.ron", size: 1.2, place: Stand, mount: Body, light: Some((color: (0.5, 0.9, 1.0), radius: 2.5, intensity: 0.8))),
+        4: (sheet: "assets/fx/quake.sheet.ron", size: 4.0, place: Ground, blend: Alpha, fit_area: true, spin: true, light: Some((color: (1.0, 0.6, 0.3), radius: 3.0, intensity: 0.8))),
         5: (sheet: "assets/fx/rock_hit.sheet.ron", size: 1.3, place: Stand, blend: Alpha, mount: Feet, lift: 0.5),
-        6: (sheet: "assets/fx/guard_shout.sheet.ron", size: 2.2, place: Top, mount: Body, follow: true),
-        7: (sheet: "assets/fx/guard_aura.sheet.ron", size: 1.4, place: Ground),
-        8: (sheet: "assets/fx/mend.sheet.ron", size: 1.8, place: Top, mount: Body, follow: true),
-        9: (sheet: "assets/fx/fireball.sheet.ron", size: 0.9, place: Stand, mount: Body),
-        10: (sheet: "assets/fx/fire_burst.sheet.ron", size: 1.5, place: Top, mount: Body),
-        11: (sheet: "assets/fx/fire_burst.sheet.ron", size: 0.9, place: Top, mount: Body, color: (1.0, 0.7, 0.5)),
+        6: (sheet: "assets/fx/guard_shout.sheet.ron", size: 2.2, place: Top, mount: Body, follow: true, light: Some((color: (1.0, 0.85, 0.45), radius: 4.0, intensity: 1.5))),
+        7: (sheet: "assets/fx/guard_aura.sheet.ron", size: 1.4, place: Ground, light: Some((color: (0.45, 0.6, 1.0), radius: 2.5, intensity: 0.7, flicker: 0.15))),
+        8: (sheet: "assets/fx/mend.sheet.ron", size: 1.8, place: Top, mount: Body, follow: true, light: Some((color: (0.5, 1.0, 0.6), radius: 3.0, intensity: 1.2))),
+        9: (sheet: "assets/fx/fireball.sheet.ron", size: 0.9, place: Stand, mount: Body, light: Some((color: (1.0, 0.55, 0.2), radius: 3.5, intensity: 1.6, flicker: 0.3))),
+        10: (sheet: "assets/fx/fire_burst.sheet.ron", size: 1.5, place: Top, mount: Body, light: Some((color: (1.0, 0.6, 0.25), radius: 4.5, intensity: 2.0))),
+        11: (sheet: "assets/fx/fire_burst.sheet.ron", size: 0.9, place: Top, mount: Body, color: (1.0, 0.7, 0.5), light: Some((color: (1.0, 0.55, 0.25), radius: 3.0, intensity: 1.4))),
     },
 
     // 스킬 이름 · 스킬창 설명(description) · 아이콘(icon — 아이템 아이콘과 같은 모양, 없으면 쓰는 방식 색 네모).

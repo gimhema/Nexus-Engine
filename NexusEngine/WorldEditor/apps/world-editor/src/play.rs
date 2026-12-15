@@ -4479,6 +4479,10 @@ impl PlaySession {
                 }
                 _ => (ground + def.mount.height() + def.lift, 0.0),
             };
+            // 빛 — 한 번 재생이면 재생한 비율만큼 꺼진다
+            let progress = (!looping)
+                .then(|| age.as_secs_f32() / (frame_time.as_secs_f32() * frames as f32).max(1e-3));
+            let light = crate::fx::light_at(def, at.extend(z), progress, frame);
             items.push(crate::fx::Draw {
                 def,
                 texture,
@@ -4487,6 +4491,7 @@ impl PlaySession {
                 pos: at.extend(z),
                 rotation,
                 diameter,
+                light,
             });
         };
         // 이벤트 이펙트 — 한 바퀴. 따라가는 것은 유닛의 보간 자리로.

@@ -1212,6 +1212,25 @@ pub(crate) struct FxFile {
     /// 불투명도 (0~1).
     #[serde(default = "default_fx_opacity")]
     pub(crate) opacity: f32,
+    /// 주변을 비추는 빛 — 조명이 켜진 장면(밤·고정 조명 레벨)에서만 보인다.
+    #[serde(default)]
+    pub(crate) light: Option<FxLightFile>,
+}
+
+/// 이펙트가 내는 점광원 (FX) — 이펙트 자리에서 퍼진다.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FxLightFile {
+    /// sRGB 색 (0~1).
+    pub(crate) color: (f32, f32, f32),
+    /// 빛이 닿는 거리 (m).
+    pub(crate) radius: f32,
+    /// 세기 배수 — 1 이면 광원 바로 옆이 색만큼 밝아진다.
+    #[serde(default = "default_fx_opacity")]
+    pub(crate) intensity: f32,
+    /// 깜빡임 (0~1) — 홀수 칸에서 세기가 이만큼 줄어든다 (불꽃).
+    #[serde(default)]
+    pub(crate) flicker: f32,
 }
 
 fn default_fx_size() -> f32 {
@@ -1763,6 +1782,17 @@ impl GameData {
         }
         // 이펙트 (FX) — 가리키는 번호가 있어야 하고, 크기·색이 말이 되어야 한다.
         for (id, fx) in &d.effects {
+            if let Some(l) = fx.light {
+                let (r_, g, b) = l.color;
+                check(
+                    [r_, g, b, l.flicker]
+                        .iter()
+                        .all(|c| (0.0..=1.0).contains(c))
+                        && l.radius > 0.0
+                        && l.intensity >= 0.0,
+                    format!("이펙트 {id}: light 의 색·flicker 는 0~1, radius 는 0 보다 크게"),
+                );
+            }
             check(
                 !fx.sheet.trim().is_empty(),
                 format!("이펙트 {id}: sheet 가 비었음"),
