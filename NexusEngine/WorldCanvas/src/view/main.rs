@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! worldcanvas-view [폴더 또는 .canvas 파일]     (기본: sprites)
+//! worldcanvas-view --ref-score <모델> <레퍼런스> [차이그림폴더]   (창 없이 실루엣 비교)
 //! ```
 //!
 //! 자동 확인용 환경 변수 (WorldEditor 의 `NEXUS_SCREENSHOT` 과 같은 방식):
@@ -23,6 +24,8 @@
 //! | `WORLDCANVAS_SCREENSHOT_FRAME=15` | 캡처 프레임 (기본 15). 실행 중 파일 변경을 확인할 때 늘린다 |
 //! | `WORLDCANVAS_TURNTABLE=dir` | 3D 탭에서 8방향(30°)+얼굴 확대 PNG 를 한 번에 저장하고 종료 |
 //! | `WORLDCANVAS_CLEAN=1` | 3D 탭에서 사이드바·툴바를 숨겨 순수 뷰포트만 표시 |
+//! | `WORLDCANVAS_REF=그림` · `WORLDCANVAS_REF_DIR=SE` · `WORLDCANVAS_REF_MODE=diff` | 3D 탭 레퍼런스 겹쳐 보기로 시작 |
+//! | `WORLDCANVAS_PINS=0.5,0.3:메모;…` | 3D 탭 뷰 비율 좌표에 주석 핀을 꽂고 시작 (`WORLDCANVAS_PINS_SEND=1` 이면 바로 입력창으로 보낸다) |
 //! | `WORLDCANVAS_BG=white\|light\|dark` | 초기 배경색 |
 //! | `WORLDCANVAS_SIZE=WxH` | 창 초기 크기 (예: `720x900`) |
 //! | `WORLDCANVAS_FONT=/path/font.ttc` | 한글 폰트 직접 지정 |
@@ -32,6 +35,7 @@
 mod agent;
 mod chat;
 mod model3d;
+mod refimg;
 mod render3d;
 mod view3d;
 
@@ -65,6 +69,28 @@ const FONT_CANDIDATES: &[&str] = &[
 ];
 
 fn main() -> eframe::Result {
+    // `worldcanvas-view --ref-score 모델 레퍼런스 [출력폴더]` — 창 없이 실루엣 비교만 하고 끝낸다.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--ref-score") {
+        let code = match (args.get(2), args.get(3)) {
+            (Some(m), Some(r)) => {
+                match ref_score(Path::new(m), Path::new(r), args.get(4).map(Path::new)) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("실패 — {e}");
+                        1
+                    }
+                }
+            }
+            _ => {
+                eprintln!(
+                    "사용법: worldcanvas-view --ref-score <모델> <레퍼런스 그림> [차이 그림 폴더]"
+                );
+                2
+            }
+        };
+        std::process::exit(code);
+    }
     let target = std::env::args()
         .nth(1)
         .map_or_else(|| PathBuf::from("sprites"), PathBuf::from);
@@ -93,6 +119,59 @@ fn main() -> eframe::Result {
             Ok(Box::new(Viewer::new(target)))
         }),
     )
+}
+
+/// 레퍼런스 실루엣 비교 (창 없음). 시트면 8방향 전부, 한 장이면 정면(S).
+/// 자세: `idle` 클립 0초 (없으면 기본 자세). 출력 폴더를 주면 방향마다 차이 그림을 남긴다.
+fn ref_score(model_path: &Path, ref_path: &Path, out: Option<&Path>) -> Result<(), String> {
+    let model = model3d::load(model_path)?;
+    let img = refimg::RefImage::load(ref_path)?;
+    let clip = model.clips.iter().position(|c| c.name == "idle");
+    let pose = model.pose(clip, 0.0);
+    let morph = view3d::base_morph(&model, &pose);
+    let dirs: Vec<usize> = if img.is_sheet() {
+        (0..8).collect()
+    } else {
+        vec![0]
+    };
+    let mut total = 0.0;
+    for &d in &dirs {
+        let (name, yaw, pitch) = refimg::SHEET_DIRS[d];
+        let crop = img.crop(img.cell(d));
+        let mask = refimg::silhouette(&crop);
+        let tris = refimg::project_model(&model, &pose, &morph, yaw, pitch);
+        let Some(c) = refimg::compare(&mask, &tris) else {
+            println!("{name}: 실루엣을 찾지 못함");
+            continue;
+        };
+        total += c.iou;
+        println!("{}", refimg::summary(name, &c));
+        if let Some(dir) = out {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let mut o = Rgba8::new(c.w as u32, c.h as u32);
+            for i in 0..c.w * c.h {
+                let src = &crop.rgba[i * 4..i * 4 + 4];
+                let d = &c.diff[i * 4..i * 4 + 4];
+                let a = f32::from(d[3]) / 255.0;
+                let mix = |k: usize| (f32::from(src[k]) * (1.0 - a) + f32::from(d[k]) * a) as u8;
+                o.put(
+                    (i % c.w) as u32,
+                    (i / c.w) as u32,
+                    [mix(0), mix(1), mix(2), 255],
+                );
+            }
+            let path = dir.join(format!("{name}.png"));
+            export::encode_png(&o)
+                .map_err(|e| e.to_string())
+                .and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()))?;
+        }
+    }
+    println!(
+        "평균 실루엣 일치 {:.1}% ({}방향)",
+        total / dirs.len() as f32 * 100.0,
+        dirs.len()
+    );
+    Ok(())
 }
 
 /// 한글이 보이도록 시스템 폰트를 기본 글꼴 뒤에 붙인다. 못 찾으면 알리고 그대로 간다.
@@ -243,6 +322,8 @@ struct Viewer {
     chat: chat::Chat,
     /// 3D 탭 — models/ 의 glTF.
     view3d: view3d::View3d,
+    /// 스크린샷을 기다리는 3D 주석.
+    annotation: Option<view3d::AnnotationRequest>,
 }
 
 impl Viewer {
@@ -294,6 +375,7 @@ impl Viewer {
             auto_tab: tab.is_none(),
             chat: chat::Chat::new(),
             view3d: view3d::View3d::new(),
+            annotation: None,
         };
         v.rescan();
         if let Some(want) = env("WORLDCANVAS_SELECT")
@@ -381,7 +463,9 @@ impl Viewer {
         }
         let shot = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                egui::Event::Screenshot {
+                    image, user_data, ..
+                } if !is_annotation_shot(user_data) => Some(image.clone()),
                 _ => None,
             })
         });
@@ -403,6 +487,91 @@ impl Viewer {
         }
     }
 
+    /// 3D 주석 보내기 — 핀이 보이는 뷰를 찍어 `.session/annotations/` 에 두고, 본문을 입력창에 붙인다.
+    fn handle_annotation(&mut self, ctx: &egui::Context) {
+        if self.annotation.is_none()
+            && let Some(req) = self.view3d.take_request()
+        {
+            self.annotation = Some(req);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+                view3d::AnnotationShot,
+            )));
+            return;
+        }
+        if self.annotation.is_none() {
+            return;
+        }
+        let shot = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot {
+                    image, user_data, ..
+                } if user_data
+                    .data
+                    .as_ref()
+                    .is_some_and(|d| d.is::<view3d::AnnotationShot>()) =>
+                {
+                    Some(image.clone())
+                }
+                _ => None,
+            })
+        });
+        let Some(image) = shot else {
+            return;
+        };
+        let Some(req) = self.annotation.take() else {
+            return;
+        };
+        // 찍힌 프레임의 배치 — 요청한 프레임과 패널 크기가 다를 수 있다 (이 함수는 그 다음 프레임의 화면 그리기 뒤에 돈다).
+        let rect = self.view3d.view_rect().unwrap_or(req.rect);
+        let ppp = ctx.pixels_per_point();
+        let [w, h] = image.size;
+        let x0 = ((rect.left() * ppp).round().max(0.0) as usize).min(w);
+        let y0 = ((rect.top() * ppp).round().max(0.0) as usize).min(h);
+        let x1 = ((rect.right() * ppp).round().max(0.0) as usize).clamp(x0, w);
+        let y1 = ((rect.bottom() * ppp).round().max(0.0) as usize).clamp(y0, h);
+        let mut out = Rgba8::new((x1 - x0) as u32, (y1 - y0) as u32);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                out.put(
+                    (x - x0) as u32,
+                    (y - y0) as u32,
+                    image.pixels[y * w + x].to_array(),
+                );
+            }
+        }
+        let stem = req
+            .model
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .split('.')
+            .next()
+            .unwrap_or("model")
+            .to_owned();
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let rel = PathBuf::from(".session")
+            .join("annotations")
+            .join(format!("{stem}-{stamp}.png"));
+        let abs = self.chat.workdir().join(&rel);
+        let saved = abs
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .map_err(|e| e.to_string())
+            .and_then(|()| export::encode_png(&out).map_err(|e| e.to_string()))
+            .and_then(|b| std::fs::write(&abs, b).map_err(|e| e.to_string()));
+        let shot_text = match saved {
+            Ok(()) => rel.display().to_string().replace('\\', "/"),
+            Err(e) => {
+                eprintln!("주석 스크린샷 실패 — {e}");
+                "(저장 실패)".to_owned()
+            }
+        };
+        self.chat
+            .append_input(&req.text.replace("{shot}", &shot_text));
+    }
+
     fn handle_turntable(&mut self, ctx: &egui::Context) {
         let Some(tt) = self.turntable.as_mut() else {
             return;
@@ -412,7 +581,9 @@ impl Viewer {
         }
         let shot = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                egui::Event::Screenshot {
+                    image, user_data, ..
+                } if !is_annotation_shot(user_data) => Some(image.clone()),
                 _ => None,
             })
         });
@@ -691,8 +862,14 @@ impl eframe::App for Viewer {
 
         self.handle_screenshot(&ctx);
         self.handle_turntable(&ctx);
+        self.handle_annotation(&ctx);
         // 재생 중이 아니어도 파일 감시는 계속한다.
-        if self.playing || self.screenshot.is_some() || self.turntable.is_some() || busy {
+        if self.playing
+            || self.screenshot.is_some()
+            || self.turntable.is_some()
+            || self.annotation.is_some()
+            || busy
+        {
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(POLL);
@@ -998,4 +1175,12 @@ fn show_over(
     }
     painter.image(tex.id(), rect, uv, Color32::WHITE);
     rect
+}
+
+/// 3D 주석 보내기가 요청한 캡처인가 — 자동 확인용 캡처는 이것을 건너뛴다.
+fn is_annotation_shot(user_data: &egui::UserData) -> bool {
+    user_data
+        .data
+        .as_ref()
+        .is_some_and(|d| d.is::<view3d::AnnotationShot>())
 }

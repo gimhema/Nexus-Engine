@@ -2346,6 +2346,10 @@ struct Prim {
 struct Placed {
     /// 원본 부품 이름 (거울 복제본도 원본 이름).
     source: String,
+    /// 보이는 이름 — 거울 복제본은 반대쪽 이름(`arm_l` → `arm_r`), 이름 없는 부품은 `부품 3`.
+    display: String,
+    /// 묶인 뼈 이름 (거울 복제본은 반대쪽 뼈).
+    bone_name: Option<String>,
     mirrored: bool,
     prim: usize,
     start: usize,
@@ -2684,6 +2688,11 @@ impl Builder {
             let smooth_shape =
                 !matches!(part.shape, Shape::Box { .. } | Shape::Mesh { .. }) || part.subdivide > 0;
             let reflect = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+            let base_name = if part.name.is_empty() {
+                format!("부품 {k}")
+            } else {
+                part.name.clone()
+            };
             for (mirrored, k) in copies {
                 let mk = match &part.repeat {
                     Some(r) => {
@@ -2836,8 +2845,15 @@ impl Builder {
                         p.idx.extend([b + t[0], b + t[1], b + t[2]]);
                     }
                 }
+                let display = if mirrored {
+                    swap_side(&base_name).unwrap_or_else(|| format!("{base_name} (거울)"))
+                } else {
+                    base_name.clone()
+                };
                 placed.push(Placed {
                     source: part.name.clone(),
+                    display,
+                    bone_name: bone_name.clone(),
                     mirrored,
                     prim: mi,
                     start,
@@ -3321,6 +3337,23 @@ impl Builder {
                 attrs["WEIGHTS_0"] = json!(bin.accessor(&weights, "VEC4", Some(34962), None));
             }
             let mut prim = json!({ "attributes": attrs, "indices": idx, "material": mi });
+            // 부품 정점 범위 — 뷰어 주석이 클릭한 곳의 부품 이름을 찾는다.
+            let parts: Vec<Value> = self
+                .placed
+                .iter()
+                .filter(|pl| pl.prim == mi && !pl.geo.v.is_empty())
+                .map(|pl| {
+                    json!({
+                        "name": pl.display,
+                        "start": pl.start,
+                        "count": pl.geo.v.len(),
+                        "bone": pl.bone_name,
+                    })
+                })
+                .collect();
+            if !parts.is_empty() {
+                prim["extras"] = json!({ "worldcanvas": { "parts": parts } });
+            }
             if !morphs.is_empty() {
                 let targets: Vec<Value> = morphs
                     .iter()

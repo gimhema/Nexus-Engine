@@ -118,6 +118,19 @@ impl Chat {
         self.save();
     }
 
+    /// 작업 폴더 — 에이전트가 읽을 파일(주석 스크린샷 등)을 여기 기준으로 둔다.
+    pub fn workdir(&self) -> &std::path::Path {
+        &self.workdir
+    }
+
+    /// 프롬프트 입력창 끝에 붙인다 (3D 주석 보내기). 보내기는 사용자가 한다.
+    pub fn append_input(&mut self, text: &str) {
+        if !self.input.trim().is_empty() && !self.input.ends_with('\n') {
+            self.input.push('\n');
+        }
+        self.input.push_str(text);
+    }
+
     /// 우측 패널 — 백엔드 선택, 대화 내역.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {

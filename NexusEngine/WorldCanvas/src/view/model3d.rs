@@ -140,6 +140,32 @@ pub struct Mesh {
     /// 스킨 번호 — 있으면 노드 변환 대신 관절 행렬로 옮긴다.
     pub skin: Option<usize>,
     pub morphs: Vec<MorphTarget>,
+    /// glTF mesh 이름 (없으면 `메시 3`) — 부품 정보가 없는 외부 모델의 주석 이름.
+    pub label: String,
+    /// `.model.ron` 부품 정점 범위 (`extras.worldcanvas.parts`). 외부 모델은 비어 있다.
+    pub parts: Vec<PartRange>,
+}
+
+/// 원본 부품 하나가 차지한 정점 범위.
+#[derive(Clone, Debug)]
+pub struct PartRange {
+    pub name: String,
+    pub start: usize,
+    pub count: usize,
+    pub bone: Option<String>,
+}
+
+/// 광선이 맞힌 삼각형.
+#[derive(Clone, Copy, Debug)]
+pub struct Hit {
+    pub mesh: usize,
+    /// 삼각형 번호 (`indices` 의 3개 묶음).
+    pub tri: usize,
+    /// 무게중심 좌표 — 자세가 바뀌어도 같은 표면 점을 따라간다.
+    pub bary: [f32; 3],
+    pub pos: Vec3,
+    /// 광선 원점에서의 거리 (광선 방향 길이 단위).
+    pub t: f32,
 }
 
 /// RGBA8 텍스처 (sRGB 인지 선형인지는 쓰는 곳이 정한다).
@@ -495,6 +521,203 @@ impl Model {
         }
     }
 
+    /// 정점 하나의 최종 위치 — 모프 가중치를 더하고 자세를 적용한다.
+    fn vertex_world(&self, mesh: &Mesh, vi: usize, weights: Option<&[f32]>, pose: &Pose) -> Vec3 {
+        let mut v = mesh.vertices[vi];
+        if let Some(ws) = weights {
+            for (t, &w) in mesh.morphs.iter().zip(ws) {
+                if w.abs() < 1e-4 {
+                    continue;
+                }
+                if let Some(d) = t.pos.get(vi) {
+                    for (p, dp) in v.pos.iter_mut().zip(d) {
+                        *p += dp * w;
+                    }
+                }
+            }
+        }
+        self.posed_position(mesh, &v, pose)
+    }
+
+    /// 메시 정점 전부의 최종 위치 (모프·자세 적용).
+    pub fn world_vertices(
+        &self,
+        mesh: usize,
+        pose: &Pose,
+        morph: &[(usize, Vec<f32>)],
+    ) -> Vec<Vec3> {
+        let m = &self.meshes[mesh];
+        let weights = morph
+            .iter()
+            .find(|(g, _)| *g == m.gltf_mesh)
+            .map(|(_, w)| w.as_slice());
+        (0..m.vertices.len())
+            .map(|vi| self.vertex_world(m, vi, weights, pose))
+            .collect()
+    }
+
+    /// 반투명(`Blend`) 재질 — 실루엣 비교에서 뺀다 (볼터치·눈 그림 판·그림자 판).
+    pub fn is_blend(&self, mesh: usize) -> bool {
+        self.materials
+            .get(self.meshes[mesh].material)
+            .is_some_and(|m| m.alpha == AlphaMode::Blend)
+    }
+
+    /// 광선(원점 `o`, 방향 `d`)이 처음 맞히는 표면. `morph` 는 그릴 때와 같은 최종 가중치.
+    pub fn raycast(
+        &self,
+        pose: &Pose,
+        morph: &[(usize, Vec<f32>)],
+        o: Vec3,
+        d: Vec3,
+    ) -> Option<Hit> {
+        let mut best: Option<Hit> = None;
+        for (mi, mesh) in self.meshes.iter().enumerate() {
+            let weights = morph
+                .iter()
+                .find(|(m, _)| *m == mesh.gltf_mesh)
+                .map(|(_, w)| w.as_slice());
+            let world: Vec<Vec3> = (0..mesh.vertices.len())
+                .map(|vi| self.vertex_world(mesh, vi, weights, pose))
+                .collect();
+            for (ti, t) in mesh.indices.chunks_exact(3).enumerate() {
+                let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
+                let (Some(&pa), Some(&pb), Some(&pc)) = (world.get(a), world.get(b), world.get(c))
+                else {
+                    continue;
+                };
+                let Some((dist, u, v)) = ray_triangle(o, d, pa, pb, pc) else {
+                    continue;
+                };
+                if best.is_some_and(|h| h.t <= dist) {
+                    continue;
+                }
+                // 투명한 곳(눈 그림 판의 빈 부분·머리카락 끝)은 뚫고 지나간다.
+                if !self.opaque_at(mesh, [a, b, c], [1.0 - u - v, u, v]) {
+                    continue;
+                }
+                best = Some(Hit {
+                    mesh: mi,
+                    tri: ti,
+                    bary: [1.0 - u - v, u, v],
+                    pos: o + d * dist,
+                    t: dist,
+                });
+            }
+        }
+        best
+    }
+
+    /// 표면 점이 보이는가 — 재질 알파 × 텍스처 알파 × 정점색 알파를 기준값과 비교한다.
+    fn opaque_at(&self, mesh: &Mesh, tri: [usize; 3], bary: [f32; 3]) -> bool {
+        let Some(mat) = self.materials.get(mesh.material) else {
+            return true;
+        };
+        let cutoff = match mat.alpha {
+            AlphaMode::Opaque => return true,
+            AlphaMode::Mask(c) => c,
+            AlphaMode::Blend => 0.1,
+        };
+        let mut uv = [0.0f32; 2];
+        let mut vc = 0.0;
+        for (k, &vi) in tri.iter().enumerate() {
+            let v = &mesh.vertices[vi];
+            uv[0] += v.uv[0] * bary[k];
+            uv[1] += v.uv[1] * bary[k];
+            vc += v.color[3] * bary[k];
+        }
+        let tex = mat
+            .base_tex
+            .and_then(|t| self.textures.get(t))
+            .filter(|t| t.width > 0 && t.height > 0)
+            .map_or(1.0, |t| {
+                let x = (uv[0].rem_euclid(1.0) * t.width as f32) as u32;
+                let y = (uv[1].rem_euclid(1.0) * t.height as f32) as u32;
+                let i = (y.min(t.height - 1) * t.width + x.min(t.width - 1)) as usize * 4 + 3;
+                t.rgba.get(i).map_or(1.0, |&a| f32::from(a) / 255.0)
+            });
+        mat.base[3] * tex * vc >= cutoff
+    }
+
+    /// 맞힌 삼각형의 지금 자세 위치 (모델이 다시 빌드되어 삼각형이 없으면 `None`).
+    pub fn surface_point(
+        &self,
+        pose: &Pose,
+        morph: &[(usize, Vec<f32>)],
+        mesh: usize,
+        tri: usize,
+        bary: [f32; 3],
+    ) -> Option<Vec3> {
+        let m = self.meshes.get(mesh)?;
+        let t = m.indices.get(tri * 3..tri * 3 + 3)?;
+        let weights = morph
+            .iter()
+            .find(|(g, _)| *g == m.gltf_mesh)
+            .map(|(_, w)| w.as_slice());
+        let mut p = Vec3::ZERO;
+        for (k, &vi) in t.iter().enumerate() {
+            let vi = vi as usize;
+            if vi >= m.vertices.len() {
+                return None;
+            }
+            p += self.vertex_world(m, vi, weights, pose) * bary[k];
+        }
+        Some(p)
+    }
+
+    /// 삼각형이 속한 부품 (이름, 뼈). 부품 정보가 없으면 메시 이름.
+    pub fn part_at(&self, mesh: usize, tri: usize) -> (String, Option<String>) {
+        let Some(m) = self.meshes.get(mesh) else {
+            return (String::new(), None);
+        };
+        let vi = m.indices.get(tri * 3).map_or(0, |&i| i as usize);
+        m.parts
+            .iter()
+            .find(|p| (p.start..p.start + p.count).contains(&vi))
+            .map_or_else(
+                || (m.label.clone(), None),
+                |p| (p.name.clone(), p.bone.clone()),
+            )
+    }
+
+    /// 이름이 같은 부품에서 `near` 에 가장 가까운 정점을 지나는 삼각형 — 다시 빌드된 뒤 핀을 옮겨 붙인다.
+    pub fn reanchor(
+        &self,
+        pose: &Pose,
+        morph: &[(usize, Vec<f32>)],
+        part: &str,
+        near: Vec3,
+    ) -> Option<(usize, usize, [f32; 3])> {
+        let mut best: Option<(f32, usize, usize, [f32; 3])> = None;
+        for (mi, m) in self.meshes.iter().enumerate() {
+            let Some(range) = m.parts.iter().find(|p| p.name == part) else {
+                continue;
+            };
+            let weights = morph
+                .iter()
+                .find(|(g, _)| *g == m.gltf_mesh)
+                .map(|(_, w)| w.as_slice());
+            let span = range.start..(range.start + range.count).min(m.vertices.len());
+            for (ti, t) in m.indices.chunks_exact(3).enumerate() {
+                for (k, &vi) in t.iter().enumerate() {
+                    let vi = vi as usize;
+                    if !span.contains(&vi) {
+                        continue;
+                    }
+                    let dist = self
+                        .vertex_world(m, vi, weights, pose)
+                        .distance_squared(near);
+                    if best.is_none_or(|b| dist < b.0) {
+                        let mut bary = [0.0; 3];
+                        bary[k] = 1.0;
+                        best = Some((dist, mi, ti, bary));
+                    }
+                }
+            }
+        }
+        best.map(|(_, mi, ti, bary)| (mi, ti, bary))
+    }
+
     /// 모프 가중치를 더한 정점. 가중치가 모두 0 이면 원래 정점 그대로.
     pub fn morphed_vertices(&self, mesh: &Mesh, weights: &[f32]) -> Vec<Vertex> {
         let mut out = mesh.vertices.clone();
@@ -737,7 +960,21 @@ fn from_gltf(
                 continue;
             }
             let mat = prim.material().index().unwrap_or(default_material);
-            if let Some(m) = primitive(&prim, i, mesh.index(), skin, mat, buffers) {
+            if let Some(mut m) = primitive(&prim, i, mesh.index(), skin, mat, buffers) {
+                m.label = mesh
+                    .name()
+                    .map_or_else(|| format!("메시 {}", mesh.index()), str::to_owned);
+                // 법선이 없어 정점을 나눴으면 범위가 맞지 않는다.
+                if prim.get(&gltf::Semantic::Normals).is_some() {
+                    m.parts = raw
+                        .pointer(&format!(
+                            "/meshes/{}/primitives/{}",
+                            mesh.index(),
+                            prim.index()
+                        ))
+                        .map(part_ranges)
+                        .unwrap_or_default();
+                }
                 meshes.push(m);
             }
         }
@@ -1417,7 +1654,52 @@ fn primitive(
         gltf_mesh,
         skin,
         morphs,
+        label: String::new(),
+        parts: Vec::new(),
     })
+}
+
+/// `extras.worldcanvas.parts` — 빌더가 남긴 부품 정점 범위.
+fn part_ranges(raw: &Value) -> Vec<PartRange> {
+    raw.pointer("/extras/worldcanvas/parts")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| {
+                    Some(PartRange {
+                        name: p.get("name")?.as_str()?.to_owned(),
+                        start: p.get("start")?.as_u64()? as usize,
+                        count: p.get("count")?.as_u64()? as usize,
+                        bone: p.get("bone").and_then(Value::as_str).map(str::to_owned),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Möller–Trumbore — 맞으면 (t, u, v). 양면 모두 맞힌다.
+fn ray_triangle(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, f32, f32)> {
+    let e1 = b - a;
+    let e2 = c - a;
+    let p = d.cross(e2);
+    let det = e1.dot(p);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = o - a;
+    let u = s.dot(p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = d.dot(q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(q) * inv;
+    (t > 0.0).then_some((t, u, v))
 }
 
 /// 법선이 없는 메시 — glTF 규약대로 평면 법선. 삼각형마다 정점을 나눈다.
@@ -1527,6 +1809,35 @@ mod tests {
                 .join(name),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn raycast_finds_part_names() {
+        let m = fixture("figure.model.ron");
+        let pose = m.pose(None, 0.0);
+        let shoot = |x: f32, y: f32| {
+            let hit = m
+                .raycast(&pose, &[], Vec3::new(x, y, 1.0), Vec3::NEG_Z)
+                .expect("맞아야 한다");
+            (hit, m.part_at(hit.mesh, hit.tri))
+        };
+        let (hit, (part, bone)) = shoot(0.0, 1.45);
+        assert_eq!((part.as_str(), bone.as_deref()), ("head", Some("head")));
+        assert!(hit.pos.z > 0.0, "앞면을 맞혀야 한다: {:?}", hit.pos);
+        // 맞힌 점을 무게중심으로 다시 계산해도 같은 자리.
+        let again = m
+            .surface_point(&pose, &[], hit.mesh, hit.tri, hit.bary)
+            .unwrap();
+        assert!((again - hit.pos).length() < 1e-4);
+        let (_, (part, bone)) = shoot(0.0, 1.0);
+        assert_eq!((part.as_str(), bone.as_deref()), ("torso", Some("spine")));
+        // 거울 복제본은 반대쪽 이름·뼈.
+        let (_, (part, bone)) = shoot(-0.325, 0.76);
+        assert_eq!((part.as_str(), bone.as_deref()), ("hand_r", Some("hand_r")));
+        // 다시 빌드된 뒤 같은 이름 부품으로 옮겨 붙는다.
+        let (mesh, tri, _) = m.reanchor(&pose, &[], "head", hit.pos).unwrap();
+        assert_eq!(m.part_at(mesh, tri).0, "head");
+        assert!(m.reanchor(&pose, &[], "없는부품", hit.pos).is_none());
     }
 
     #[test]

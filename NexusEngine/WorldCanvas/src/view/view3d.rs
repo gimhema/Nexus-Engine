@@ -10,17 +10,194 @@
 //! `WORLDCANVAS_FOCUS=head` — 얼굴 확대로 시작.
 //! `WORLDCANVAS_ORTHO=1` · `WORLDCANVAS_CREASE=0` — 정사영 아이소메트릭, 내부 선화 끄기.
 //! `WORLDCANVAS_GRID=0` — 바닥 격자 숨기기.
+//!
+//! 주석: [주석] 을 켜고 모델 표면을 클릭하면 번호 핀이 꽂힌다. 핀은 그 표면 점(삼각형·무게중심)을
+//! 따라 애니메이션·표정에도 붙어 다니고, 원본이 다시 빌드되면 같은 이름 부품의 가장 가까운 점으로
+//! 옮겨 붙는다. [대화창으로 보내기] 는 핀이 보이는 뷰 스크린샷과 핀마다 부품·뼈·재질·좌표·메모를
+//! 프롬프트 입력창에 붙인다.
+//! `WORLDCANVAS_PINS=0.5,0.3:메모;0.4,0.6:메모` — 뷰 비율 좌표에 핀을 꽂고 시작 (스크린샷 확인용).
+//! `WORLDCANVAS_PINS_SEND=1` — 그 핀들을 바로 대화창으로 보낸다.
+//!
+//! 레퍼런스: [레퍼런스] 를 켜고 `reference/`(`WORLDCANVAS_REFS`)의 그림을 고르면 같은 방향에서 본 모델 위에
+//! 겹쳐 그린다. 8방향 시트는 방향 버튼이 카메라를 그 각도(정사영 30°)로 맞춘다. [차이] 는 레퍼런스에만
+//! 있는 곳을 빨강, 모델에만 있는 곳을 파랑으로 칠하고 실루엣 일치율·구간별 폭 차이를 보여 준다.
+//! `WORLDCANVAS_REF=reference/CharSheet/case1.webp` · `WORLDCANVAS_REF_DIR=SE` · `WORLDCANVAS_REF_MODE=diff`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use eframe::egui::{self, Color32, RichText, Sense};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, TextureHandle};
 use eframe::egui_wgpu;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 
 use crate::model3d::{self, Model};
+use crate::refimg::{self, Compare, Crop, Mask, RefImage};
 use crate::render3d::{Paint, Shading};
+
+/// 레퍼런스 겹쳐 보기 상태.
+struct RefOverlay {
+    on: bool,
+    root: PathBuf,
+    files: Vec<PathBuf>,
+    path: Option<PathBuf>,
+    img: Option<Arc<RefImage>>,
+    error: Option<String>,
+    /// 시트 칸 (`refimg::SHEET_DIRS` 번호).
+    cell: usize,
+    diff: bool,
+    opacity: f32,
+    /// 칸 그림·실루엣 (그림·칸이 바뀔 때만 다시 만든다).
+    crop: Option<(PathBuf, usize, Crop, Mask)>,
+    crop_tex: Option<TextureHandle>,
+    /// 마지막 비교와 그 조건.
+    cmp: Option<Compare>,
+    cmp_key: String,
+    diff_tex: Option<TextureHandle>,
+    /// 비교한 시점의 화면 축 (yaw°, pitch°).
+    cmp_view: (f32, f32),
+}
+
+impl RefOverlay {
+    fn new() -> Self {
+        let env = |k: &str| std::env::var(k).ok();
+        let path = env("WORLDCANVAS_REF").map(PathBuf::from);
+        let cell = env("WORLDCANVAS_REF_DIR")
+            .and_then(|d| refimg::SHEET_DIRS.iter().position(|(n, _, _)| *n == d))
+            .unwrap_or(0);
+        let mut r = Self {
+            on: path.is_some(),
+            root: env("WORLDCANVAS_REFS").map_or_else(|| PathBuf::from("reference"), PathBuf::from),
+            files: Vec::new(),
+            path,
+            img: None,
+            error: None,
+            cell,
+            diff: env("WORLDCANVAS_REF_MODE").is_some_and(|m| m == "diff"),
+            opacity: 0.5,
+            crop: None,
+            crop_tex: None,
+            cmp: None,
+            cmp_key: String::new(),
+            diff_tex: None,
+            cmp_view: (0.0, 0.0),
+        };
+        r.rescan();
+        r
+    }
+
+    /// `reference/` 아래 그림 목록 (하위 폴더 포함).
+    fn rescan(&mut self) {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if depth < 3 {
+                        walk(&p, out, depth + 1);
+                    }
+                } else if p.extension().is_some_and(|x| {
+                    let x = x.to_string_lossy().to_lowercase();
+                    matches!(x.as_str(), "png" | "jpg" | "jpeg" | "webp")
+                }) {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&self.root, &mut files, 0);
+        files.sort();
+        self.files = files;
+    }
+
+    /// 고른 그림을 읽는다 (바뀌었을 때만).
+    fn ensure_image(&mut self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if self.img.is_some() || self.error.is_some() {
+            return;
+        }
+        match RefImage::load(path) {
+            Ok(img) => self.img = Some(Arc::new(img)),
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn select(&mut self, path: PathBuf) {
+        if self.path.as_ref() != Some(&path) {
+            self.path = Some(path);
+            self.img = None;
+            self.error = None;
+            self.crop = None;
+            self.crop_tex = None;
+            self.cmp = None;
+            self.cmp_key.clear();
+        }
+    }
+
+    /// 지금 비교 요약 (주석 보내기에 붙인다).
+    fn summary(&self) -> Option<String> {
+        let c = self.cmp.as_ref()?;
+        let name = self
+            .img
+            .as_ref()
+            .filter(|i| i.is_sheet())
+            .map_or("지금 시점", |_| refimg::SHEET_DIRS[self.cell].0);
+        Some(refimg::summary(name, c))
+    }
+}
+
+/// 비교용 모프 가중치 — 기본값에 애니메이션이 건 값을 덮는다 (표정·직접 조절은 뺀다).
+pub fn base_morph(model: &Model, pose: &model3d::Pose) -> Vec<(usize, Vec<f32>)> {
+    model
+        .morph_groups
+        .iter()
+        .map(|g| {
+            let w = pose
+                .morph
+                .iter()
+                .find(|(m, _)| *m == g.gltf_mesh)
+                .map_or_else(|| g.defaults.clone(), |(_, w)| w.clone());
+            (g.gltf_mesh, w)
+        })
+        .collect()
+}
+
+/// 모델 표면에 꽂은 주석 핀.
+#[derive(Clone, Debug)]
+struct Pin {
+    /// 핀을 꽂은 모델 파일 — 다른 모델을 보는 동안은 숨긴다.
+    path: PathBuf,
+    mesh: usize,
+    tri: usize,
+    bary: [f32; 3],
+    /// 삼각형 번호가 맞는 모델 세대.
+    generation: u64,
+    /// 마지막으로 계산한 월드 위치 (미터).
+    pos: Vec3,
+    part: String,
+    bone: Option<String>,
+    material: String,
+    note: String,
+    /// 다시 빌드된 모델에서 부품을 못 찾았다 — 마지막 위치에 그대로 둔다.
+    lost: bool,
+}
+
+/// 주석 스크린샷 요청 표시 (`egui::UserData` 로 넘겨 다른 캡처와 구별한다).
+#[derive(Debug)]
+pub struct AnnotationShot;
+
+/// 대화창에 붙일 주석 — 뷰 영역(포인트 단위)과 프롬프트 본문 (스크린샷 경로는 저장한 쪽이 채운다).
+#[derive(Debug)]
+pub struct AnnotationRequest {
+    pub rect: Rect,
+    pub model: PathBuf,
+    /// `{shot}` 자리에 스크린샷 경로가 들어간다.
+    pub text: String,
+}
 
 pub struct ModelFile {
     pub path: PathBuf,
@@ -149,6 +326,21 @@ pub struct View3d {
     morph: Vec<Vec<f32>>,
     last_input_time: Option<f64>,
     next_generation: u64,
+    /// 주석 모드 — 클릭하면 핀을 꽂는다 (드래그 회전은 그대로).
+    annotate: bool,
+    pins: Vec<Pin>,
+    /// 방금 꽂은 핀 — 메모 입력창에 초점을 준다.
+    focus_pin: Option<usize>,
+    /// `WORLDCANVAS_PINS` — 첫 프레임에 꽂을 (x비율, y비율, 메모).
+    env_pins: Vec<(f32, f32, String)>,
+    /// [대화창으로 보내기] 를 눌렀다 — 뷰어가 가져간다.
+    request: Option<AnnotationRequest>,
+    /// 지난 프레임의 뷰 영역과 시점 설명 (보내기용).
+    last_rect: Option<Rect>,
+    last_view: String,
+    /// `WORLDCANVAS_PINS_SEND=1` — 환경 변수 핀을 꽂은 뒤 바로 대화창으로 보낸다 (확인용).
+    auto_send: bool,
+    reference: RefOverlay,
 }
 
 impl std::fmt::Debug for View3d {
@@ -185,7 +377,21 @@ impl View3d {
             morph: Vec::new(),
             last_input_time: None,
             next_generation: 1,
+            annotate: false,
+            pins: Vec::new(),
+            focus_pin: None,
+            env_pins: std::env::var("WORLDCANVAS_PINS")
+                .map(|s| parse_env_pins(&s))
+                .unwrap_or_default(),
+            request: None,
+            last_rect: None,
+            last_view: String::new(),
+            auto_send: std::env::var("WORLDCANVAS_PINS_SEND").is_ok_and(|v| v == "1"),
+            reference: RefOverlay::new(),
         };
+        if !v.env_pins.is_empty() {
+            v.annotate = true;
+        }
         v.rescan();
         if let Ok(want) = std::env::var("WORLDCANVAS_SELECT_MODEL") {
             v.selected = v.files.iter().position(|f| {
@@ -429,6 +635,9 @@ impl View3d {
                         cam.focus_head(&model);
                     }
                 }
+                ui.separator();
+                ui.toggle_value(&mut self.annotate, "◎ 주석")
+                    .on_hover_text("모델 표면을 클릭해 번호 핀과 메모를 남기고, 스크린샷과 함께 대화창으로 보낸다");
             });
         }
         if self.camera.is_none() || self.camera_for.as_ref() != Some(&path) {
@@ -478,17 +687,31 @@ impl View3d {
                     self.time = t;
                     self.playing = false;
                 }
+                // WORLDCANVAS_REF_DIR — 레퍼런스 칸 방향에서 정사영으로 시작.
+                if self.reference.on && std::env::var("WORLDCANVAS_REF_DIR").is_ok() {
+                    let (_, yaw, pitch) = refimg::SHEET_DIRS[self.reference.cell];
+                    if let Some(cam) = &mut self.camera {
+                        cam.set_angle(yaw, pitch);
+                    }
+                    self.ortho = true;
+                }
             }
-            self.camera_for = Some(path);
+            self.camera_for = Some(path.clone());
         }
         self.clip = self.clip.filter(|&c| c < model.clips.len());
         if !clean {
             self.animation_bar(ui, &model);
+            self.reference_bar(ui);
             ui.separator();
             if !model.morph_groups.is_empty() {
                 egui::Panel::right("morphs")
                     .default_size(220.0)
                     .show(ui, |ui| self.morph_panel(ui, &model));
+            }
+            if self.annotate || self.pins.iter().any(|p| p.path == path) {
+                egui::Panel::right("annotations")
+                    .default_size(240.0)
+                    .show(ui, |ui| self.pin_panel(ui, &path));
             }
         }
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
@@ -516,9 +739,17 @@ impl View3d {
                 cam.distance = (cam.distance * (-scroll * 0.002).exp()).max(model.radius() * 0.05);
             }
         }
-        if resp.double_clicked() {
+        // 주석 모드에서는 더블클릭이 핀 두 개가 되므로 시점 초기화를 하지 않는다.
+        if resp.double_clicked() && !self.annotate {
             *cam = Camera::fit(&model);
         }
+        let (yaw_deg, pitch_deg) = (cam.yaw.to_degrees(), cam.pitch.to_degrees());
+        let view_desc = format!(
+            "yaw {:.0}°, pitch {:.0}° ({})",
+            cam.yaw.to_degrees(),
+            cam.pitch.to_degrees(),
+            if self.ortho { "정사영" } else { "원근" }
+        );
         let now = ui.input(|i| i.time);
         let dt = self.spring_clock.map_or(0.0, |t| (now - t) as f32);
         self.spring_clock = Some(now);
@@ -553,6 +784,130 @@ impl View3d {
         };
         let view_proj = cam.view_proj(rect.width() / rect.height().max(1.0), self.ortho);
         let morph = self.final_morph(&model, &pose);
+
+        // 주석 — 클릭(또는 WORLDCANVAS_PINS)으로 핀을 꽂고, 핀 위치를 지금 자세로 갱신한다.
+        let ray = |p: Pos2| -> (Vec3, Vec3) {
+            let x = (p.x - rect.left()) / rect.width().max(1.0) * 2.0 - 1.0;
+            let y = 1.0 - (p.y - rect.top()) / rect.height().max(1.0) * 2.0;
+            let inv = view_proj.inverse();
+            let near = inv.project_point3(Vec3::new(x, y, 0.0));
+            let far = inv.project_point3(Vec3::new(x, y, 1.0));
+            (near, (far - near).normalize_or(Vec3::NEG_Z))
+        };
+        let mut clicks: Vec<(Pos2, String)> = std::mem::take(&mut self.env_pins)
+            .into_iter()
+            .map(|(fx, fy, note)| {
+                (
+                    Pos2::new(
+                        rect.left() + fx * rect.width(),
+                        rect.top() + fy * rect.height(),
+                    ),
+                    note,
+                )
+            })
+            .collect();
+        if self.annotate
+            && resp.clicked_by(egui::PointerButton::Primary)
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            clicks.push((p, String::new()));
+        }
+        for (p, note) in clicks {
+            let (o, d) = ray(p);
+            if let Some(hit) = model.raycast(&pose, &morph, o, d) {
+                let (part, bone) = model.part_at(hit.mesh, hit.tri);
+                let material = model
+                    .materials
+                    .get(model.meshes[hit.mesh].material)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default();
+                self.pins.push(Pin {
+                    path: path.clone(),
+                    mesh: hit.mesh,
+                    tri: hit.tri,
+                    bary: hit.bary,
+                    generation,
+                    pos: hit.pos,
+                    part,
+                    bone,
+                    material,
+                    note,
+                    lost: false,
+                });
+                self.focus_pin = Some(self.pins.len() - 1);
+            }
+        }
+        for pin in self.pins.iter_mut().filter(|p| p.path == path) {
+            if pin.generation != generation {
+                // 원본이 다시 빌드됨 — 같은 이름 부품의 가장 가까운 점으로 옮겨 붙인다.
+                match model.reanchor(&pose, &morph, &pin.part, pin.pos) {
+                    Some((mesh, tri, bary)) => {
+                        pin.mesh = mesh;
+                        pin.tri = tri;
+                        pin.bary = bary;
+                        pin.lost = false;
+                    }
+                    None => pin.lost = true,
+                }
+                pin.generation = generation;
+            }
+            if !pin.lost
+                && let Some(p) = model.surface_point(&pose, &morph, pin.mesh, pin.tri, pin.bary)
+            {
+                pin.pos = p;
+            }
+        }
+        let pin_marks: Vec<(Pos2, bool)> = self
+            .pins
+            .iter()
+            .filter(|p| p.path == path)
+            .filter_map(|pin| {
+                let c = view_proj * pin.pos.extend(1.0);
+                (c.w > 1e-6).then(|| {
+                    let n = c.truncate() / c.w;
+                    (
+                        Pos2::new(
+                            rect.left() + (n.x + 1.0) * 0.5 * rect.width(),
+                            rect.top() + (1.0 - n.y) * 0.5 * rect.height(),
+                        ),
+                        pin.lost,
+                    )
+                })
+            })
+            .collect();
+        let mut desc = view_desc;
+        if let Some(c) = self.clip.and_then(|c| model.clips.get(c)) {
+            desc.push_str(&format!(" · 클립 {} {:.2}초", c.name, self.time));
+        }
+        let expr: Vec<String> = model
+            .expressions
+            .iter()
+            .zip(&self.expr)
+            .filter(|(_, w)| **w > 0.0)
+            .map(|(e, w)| format!("{}:{w:.2}", e.name))
+            .collect();
+        if !expr.is_empty() {
+            desc.push_str(&format!(" · 표정 {}", expr.join(",")));
+        }
+        self.last_view = desc;
+        self.last_rect = Some(rect);
+        let ref_quad = self.update_reference(
+            ui.ctx(),
+            &model,
+            &pose,
+            &morph,
+            generation,
+            (yaw_deg, pitch_deg),
+        );
+        if self.auto_send && !pin_marks.is_empty() {
+            self.auto_send = false;
+            self.request = Some(AnnotationRequest {
+                rect,
+                model: path.clone(),
+                text: self.prompt_text(&path),
+            });
+        }
+
         let light = if self.cam_light {
             let v = (raw_eye - target).normalize_or(Vec3::Z);
             let flat = Vec3::new(v.x, 0.0, v.z).normalize_or(Vec3::Z);
@@ -581,7 +936,370 @@ impl View3d {
         };
         ui.painter()
             .add(egui_wgpu::Callback::new_paint_callback(rect, paint));
+        let painter = ui.painter_at(rect);
+        // 레퍼런스 — 칸 네 귀퉁이를 화면 평면 → 화면 좌표로 옮겨 텍스처 사각형으로 그린다.
+        if let Some((tex, corners, alpha)) = ref_quad {
+            let proj = |p: Vec3| {
+                let c = view_proj * p.extend(1.0);
+                let n = c.truncate() / c.w.max(1e-6);
+                Pos2::new(
+                    rect.left() + (n.x + 1.0) * 0.5 * rect.width(),
+                    rect.top() + (1.0 - n.y) * 0.5 * rect.height(),
+                )
+            };
+            let tint = Color32::from_white_alpha((alpha * 255.0) as u8);
+            let mut mesh = egui::Mesh::with_texture(tex);
+            let uvs = [
+                Pos2::new(0.0, 0.0),
+                Pos2::new(1.0, 0.0),
+                Pos2::new(1.0, 1.0),
+                Pos2::new(0.0, 1.0),
+            ];
+            for (c, uv) in corners.iter().zip(uvs) {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: proj(*c),
+                    uv,
+                    color: tint,
+                });
+            }
+            mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+            painter.add(egui::Shape::mesh(mesh));
+        }
+        // 핀 — 번호는 주석 목록·보내는 프롬프트의 번호와 같다.
+        for (i, (p, lost)) in pin_marks.iter().enumerate() {
+            let fill = if *lost {
+                Color32::from_rgb(0x90, 0x90, 0x90)
+            } else {
+                Color32::from_rgb(0xff, 0x4d, 0x6d)
+            };
+            painter.circle(*p, 9.0, fill, egui::Stroke::new(1.5, Color32::WHITE));
+            painter.text(
+                *p,
+                egui::Align2::CENTER_CENTER,
+                (i + 1).to_string(),
+                egui::FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+        }
+        if self.annotate && !clean {
+            painter.text(
+                rect.left_top() + egui::vec2(8.0, 8.0),
+                egui::Align2::LEFT_TOP,
+                "주석 모드 — 표면을 클릭해 핀을 꽂는다",
+                egui::FontId::proportional(13.0),
+                Color32::from_rgb(0xff, 0x9d, 0xb0),
+            );
+        }
     }
+
+    /// [대화창으로 보내기] 요청을 가져간다.
+    pub fn take_request(&mut self) -> Option<AnnotationRequest> {
+        self.request.take()
+    }
+
+    /// 지난 프레임의 3D 뷰 영역 (포인트 단위) — 캡처를 자를 때 그 프레임 배치를 쓴다.
+    pub fn view_rect(&self) -> Option<Rect> {
+        self.last_rect
+    }
+
+    /// 레퍼런스 줄 — 켜기, 그림 고르기, 방향, 그림/차이, 투명도, 일치율.
+    fn reference_bar(&mut self, ui: &mut egui::Ui) {
+        let mut angle = None;
+        let r = &mut self.reference;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .toggle_value(&mut r.on, "▣ 레퍼런스")
+                .on_hover_text(
+                    "캐릭터 시트를 같은 방향에서 본 모델 위에 겹쳐 비율·실루엣을 비교한다",
+                )
+                .changed()
+                && r.on
+            {
+                r.rescan();
+                if r.img.as_ref().is_some_and(|i| i.is_sheet()) {
+                    let (_, yaw, pitch) = refimg::SHEET_DIRS[r.cell];
+                    angle = Some((yaw, pitch));
+                }
+            }
+            if !r.on {
+                return;
+            }
+            let label = r.path.as_ref().map_or_else(
+                || "그림 고르기".to_owned(),
+                |p| p.strip_prefix(&r.root).unwrap_or(p).display().to_string(),
+            );
+            let mut pick = None;
+            egui::ComboBox::from_id_salt("refimg")
+                .selected_text(label)
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for f in &r.files {
+                        let name = f.strip_prefix(&r.root).unwrap_or(f).display().to_string();
+                        if ui
+                            .selectable_label(r.path.as_ref() == Some(f), name)
+                            .clicked()
+                        {
+                            pick = Some(f.clone());
+                        }
+                    }
+                    if r.files.is_empty() {
+                        ui.label(format!("{} 에 그림이 없음", r.root.display()));
+                    }
+                });
+            if let Some(p) = pick {
+                r.select(p);
+                r.ensure_image();
+                if r.img.as_ref().is_some_and(|i| i.is_sheet()) {
+                    let (_, yaw, pitch) = refimg::SHEET_DIRS[r.cell];
+                    angle = Some((yaw, pitch));
+                }
+            }
+            if r.img.as_ref().is_some_and(|i| i.is_sheet()) {
+                ui.separator();
+                for (i, (name, yaw, pitch)) in refimg::SHEET_DIRS.iter().enumerate() {
+                    if ui.selectable_label(r.cell == i, *name).clicked() {
+                        r.cell = i;
+                        angle = Some((*yaw, *pitch));
+                    }
+                }
+            }
+            ui.separator();
+            ui.selectable_value(&mut r.diff, false, "그림");
+            ui.selectable_value(&mut r.diff, true, "차이")
+                .on_hover_text(
+                    "빨강 = 레퍼런스에만 있음 (모델이 모자람) · 파랑 = 모델에만 있음 (모델이 넘침)",
+                );
+            ui.add(egui::Slider::new(&mut r.opacity, 0.0..=1.0).text("투명도"));
+            if let Some(e) = &r.error {
+                ui.colored_label(Color32::from_rgb(0xe0, 0x60, 0x50), e);
+            }
+            if let Some(c) = &r.cmp {
+                let s = r.summary().unwrap_or_default();
+                ui.label(RichText::new(format!("일치 {:.1}%", c.iou * 100.0)).strong())
+                    .on_hover_text(s);
+            }
+        });
+        if let Some((yaw, pitch)) = angle {
+            if let Some(cam) = &mut self.camera {
+                cam.set_angle(yaw, pitch);
+            }
+            self.ortho = true;
+        }
+    }
+
+    /// 비교를 (조건이 바뀌었으면) 다시 하고, 그릴 사각형을 돌려준다 — (텍스처, 화면 평면 귀퉁이 4개, 알파).
+    fn update_reference(
+        &mut self,
+        ctx: &egui::Context,
+        model: &Model,
+        pose: &model3d::Pose,
+        morph: &[(usize, Vec<f32>)],
+        generation: u64,
+        (yaw, pitch): (f32, f32),
+    ) -> Option<(egui::TextureId, [Vec3; 4], f32)> {
+        let playing = self.playing && self.clip.is_some();
+        let (clip, time) = (self.clip, self.time);
+        let r = &mut self.reference;
+        if !r.on {
+            return None;
+        }
+        r.ensure_image();
+        let img = r.img.clone()?;
+        let path = r.path.clone()?;
+        let cell = if img.is_sheet() { r.cell } else { 0 };
+        if r.crop
+            .as_ref()
+            .is_none_or(|(p, c, _, _)| *p != path || *c != cell)
+        {
+            let crop = img.crop(img.cell(cell));
+            let mask = refimg::silhouette(&crop);
+            r.crop_tex = Some(ctx.load_texture(
+                "ref_crop",
+                egui::ColorImage::from_rgba_unmultiplied([crop.w, crop.h], &crop.rgba),
+                egui::TextureOptions::LINEAR,
+            ));
+            r.crop = Some((path.clone(), cell, crop, mask));
+            r.cmp_key.clear();
+        }
+        // 재생 중에는 시각을 키에서 빼서 매 프레임 다시 비교하지 않는다.
+        let key = format!(
+            "{generation}|{yaw:.1}|{pitch:.1}|{clip:?}|{}|{}|{cell}",
+            if playing {
+                "play".to_owned()
+            } else {
+                format!("{time:.2}")
+            },
+            path.display()
+        );
+        if key != r.cmp_key {
+            let (_, _, _, mask) = r.crop.as_ref()?;
+            let tris = refimg::project_model(model, pose, morph, yaw, pitch);
+            r.cmp = refimg::compare(mask, &tris);
+            r.cmp_view = (yaw, pitch);
+            r.diff_tex = r.cmp.as_ref().map(|c| {
+                ctx.load_texture(
+                    "ref_diff",
+                    egui::ColorImage::from_rgba_unmultiplied([c.w, c.h], &c.diff),
+                    egui::TextureOptions::NEAREST,
+                )
+            });
+            r.cmp_key = key;
+        }
+        let c = r.cmp.as_ref()?;
+        let (right, up, _) = refimg::view_axes(r.cmp_view.0, r.cmp_view.1);
+        let corner = |u: f32, v: f32| {
+            let p: Vec2 = c.fit.to_view(u, v);
+            right * p.x + up * p.y
+        };
+        let (w, h) = (c.w as f32, c.h as f32);
+        let corners = [
+            corner(0.0, 0.0),
+            corner(w, 0.0),
+            corner(w, h),
+            corner(0.0, h),
+        ];
+        let tex = if r.diff {
+            r.diff_tex.as_ref()?
+        } else {
+            r.crop_tex.as_ref()?
+        };
+        Some((tex.id(), corners, r.opacity))
+    }
+
+    /// 주석 목록 — 핀마다 부품·메모, 보내기·지우기.
+    fn pin_panel(&mut self, ui: &mut egui::Ui, path: &Path) {
+        ui.horizontal(|ui| {
+            ui.strong("주석");
+            ui.label(RichText::new("표면 클릭 = 핀").small().weak());
+        });
+        ui.separator();
+        let mut remove = None;
+        let focus = self.focus_pin.take();
+        egui::ScrollArea::vertical()
+            .max_height(ui.available_height() - 60.0)
+            .show(ui, |ui| {
+                let mut n = 0;
+                for (i, pin) in self.pins.iter_mut().enumerate() {
+                    if pin.path != path {
+                        continue;
+                    }
+                    n += 1;
+                    ui.horizontal(|ui| {
+                        ui.strong(format!("{n}. {}", pin.part));
+                        if pin.lost {
+                            ui.label(RichText::new("(부품 없음)").small().weak());
+                        }
+                        if ui.small_button("지우기").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                    let mut info = Vec::new();
+                    if let Some(b) = &pin.bone {
+                        info.push(format!("뼈 {b}"));
+                    }
+                    if !pin.material.is_empty() {
+                        info.push(format!("재질 {}", pin.material));
+                    }
+                    info.push(format!(
+                        "({:.3}, {:.3}, {:.3})",
+                        pin.pos.x, pin.pos.y, pin.pos.z
+                    ));
+                    ui.label(RichText::new(info.join(" · ")).small().weak());
+                    let edit = ui.add(
+                        egui::TextEdit::multiline(&mut pin.note)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("무엇을 어떻게 고칠지"),
+                    );
+                    if focus == Some(i) {
+                        edit.request_focus();
+                    }
+                    ui.add_space(6.0);
+                }
+                if n == 0 {
+                    ui.label(RichText::new("아직 핀이 없음").weak());
+                }
+            });
+        if let Some(i) = remove {
+            self.pins.remove(i);
+        }
+        ui.separator();
+        let count = self.pins.iter().filter(|p| p.path == path).count();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(count > 0, egui::Button::new("대화창으로 보내기"))
+                .on_hover_text("핀이 보이는 스크린샷과 핀 목록을 프롬프트 입력창에 붙인다")
+                .clicked()
+                && let Some(rect) = self.last_rect
+            {
+                self.request = Some(AnnotationRequest {
+                    rect,
+                    model: path.to_owned(),
+                    text: self.prompt_text(path),
+                });
+            }
+            if ui
+                .add_enabled(count > 0, egui::Button::new("모두 지우기"))
+                .clicked()
+            {
+                self.pins.retain(|p| p.path != path);
+            }
+        });
+    }
+
+    /// 에이전트에게 보낼 주석 본문. `{shot}` 은 스크린샷 경로로 바뀐다.
+    fn prompt_text(&self, path: &Path) -> String {
+        let mut s = format!(
+            "[3D 주석] {}\n시점: {}\n스크린샷: {{shot}} (빨간 번호 핀 = 아래 번호)\n",
+            path.display(),
+            self.last_view
+        );
+        if self.reference.on
+            && let (Some(p), Some(sum)) = (&self.reference.path, self.reference.summary())
+        {
+            s.push_str(&format!("레퍼런스 {} — {sum}\n", p.display()));
+        }
+        for (n, pin) in self.pins.iter().filter(|p| p.path == path).enumerate() {
+            let mut where_ = format!("부품 {}", pin.part);
+            if let Some(b) = &pin.bone {
+                where_.push_str(&format!(", 뼈 {b}"));
+            }
+            if !pin.material.is_empty() {
+                where_.push_str(&format!(", 재질 {}", pin.material));
+            }
+            s.push_str(&format!(
+                "{}. {where_} — 위치 ({:.3}, {:.3}, {:.3}) m\n",
+                n + 1,
+                pin.pos.x,
+                pin.pos.y,
+                pin.pos.z
+            ));
+            let note = pin.note.trim();
+            if !note.is_empty() {
+                for (k, line) in note.lines().enumerate() {
+                    s.push_str(if k == 0 { "   메모: " } else { "         " });
+                    s.push_str(line);
+                    s.push('\n');
+                }
+            }
+        }
+        s
+    }
+}
+
+/// `0.5,0.3:메모;0.4,0.6:메모` → [(x비율, y비율, 메모)].
+fn parse_env_pins(s: &str) -> Vec<(f32, f32, String)> {
+    s.split(';')
+        .filter_map(|item| {
+            let (xy, note) = item.split_once(':').unwrap_or((item, ""));
+            let (x, y) = xy.split_once(',')?;
+            Some((
+                x.trim().parse().ok()?,
+                y.trim().parse().ok()?,
+                note.trim().to_owned(),
+            ))
+        })
+        .collect()
 }
 
 impl View3d {
