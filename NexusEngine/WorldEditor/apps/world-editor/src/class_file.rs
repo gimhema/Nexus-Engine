@@ -100,6 +100,10 @@ pub(crate) struct ClassFile {
     /// 시작 스킬 (R3) — 새 게임에서 1레벨로 배우고 처음 단축키에 차례로 놓인다. 비우면 액터 타입의 것.
     #[serde(default)]
     pub(crate) skills: Vec<u32>,
+    /// 기본 공격 스킬 — 적지 않으면 액터 타입의 것. 날아가는 스킬(`projectile_speed`)이면 A 키 논타겟 공격이
+    /// 커서 쪽 투사체, 아니면 앞 부채꼴 휘두르기다.
+    #[serde(default)]
+    pub(crate) basic_attack: Option<u32>,
     /// 이 직업만 다른 파생 수식.
     #[serde(default)]
     formulas: DerivedFile,
@@ -217,6 +221,9 @@ pub(crate) fn validate(
         for skill in c.skills.iter().filter(|s| !skill_exists(**s)) {
             err(format!("{owner}: 없는 스킬 {skill}"));
         }
+        if let Some(skill) = c.basic_attack.filter(|s| !skill_exists(*s)) {
+            err(format!("{owner}: 기본 공격이 없는 스킬 {skill}"));
+        }
         check_formulas(&owner, &c.formulas, &mut err);
     }
     for e in equipment {
@@ -314,6 +321,8 @@ pub(crate) struct ClassForm {
     pub(crate) base: Vec<i64>,
     pub(crate) growth: Vec<i64>,
     pub(crate) skills: Vec<u32>,
+    /// 직업의 기본 공격 — 디자이너가 고치지 않고 저장할 때 그대로 둔다.
+    pub(crate) basic_attack: Option<u32>,
     /// [`DerivedStat::ALL`] 순서. 빈 칸 = 공통 수식.
     pub(crate) formulas: [String; 5],
 }
@@ -370,6 +379,7 @@ impl StatForm {
                         base: per_stat(&c.base),
                         growth: per_stat(&c.growth),
                         skills: c.skills.clone(),
+                        basic_attack: c.basic_attack,
                         formulas: c.formulas.to_array(),
                     }
                 })
@@ -497,6 +507,9 @@ impl StatForm {
             if !c.skills.is_empty() {
                 let list: Vec<String> = c.skills.iter().map(u32::to_string).collect();
                 classes.push(format!("    skills: [{}],", list.join(", ")));
+            }
+            if let Some(skill) = c.basic_attack {
+                classes.push(format!("    basic_attack: Some({skill}),"));
             }
             let over: Vec<String> = DerivedStat::ALL
                 .into_iter()

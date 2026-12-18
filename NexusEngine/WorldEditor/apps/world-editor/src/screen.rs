@@ -1217,6 +1217,8 @@ pub(crate) enum Action {
     ScrollGrid { source: GridSource, row: u32 },
     /// 고른 스킬을 고른 장착 칸에 (칸을 고르지 않았으면 첫 빈 칸에).
     EquipSkill,
+    /// 손 제작 창을 연다·닫는다 (B 키와 같다) — NPC 없이 `rules.ron` 의 `hand_crafts`.
+    HandCraft,
     /// 아무것도 하지 않는다 — 배치만 해 두는 버튼.
     None,
 }
@@ -1249,6 +1251,7 @@ impl Action {
             Self::PickHotbar(_) => "장착 칸 고르기",
             Self::ScrollGrid { .. } => "칸 스크롤",
             Self::EquipSkill => "스킬 장착",
+            Self::HandCraft => "손 제작 창",
             Self::None => "없음",
         }
     }
@@ -1507,16 +1510,27 @@ impl Values {
             player: None,
             recipe: play.recipe_values(),
             creation: CreationValues::default(),
-            npc: play.npc_screen().map(|s| NpcValues {
-                name: s.name,
-                profile: s.profile,
-                page: s.page,
-                rows: s
-                    .rows
-                    .into_iter()
-                    .map(|r| ListRow::new(r.text, r.right, r.enabled))
-                    .collect(),
-            }),
+            npc: play
+                .npc_screen()
+                .map(|s| NpcValues {
+                    name: s.name,
+                    profile: s.profile,
+                    page: s.page,
+                    rows: s
+                        .rows
+                        .into_iter()
+                        .map(|r| ListRow::new(r.text, r.right, r.enabled))
+                        .collect(),
+                })
+                .or_else(|| {
+                    // 손 제작 창 — 말 건 NPC 가 없으니 제작 창 머리에 "손 제작"
+                    play.hand_crafting().then(|| NpcValues {
+                        name: String::from("손 제작"),
+                        profile: String::new(),
+                        page: String::from("제작"),
+                        rows: Vec::new(),
+                    })
+                }),
         })
     }
 

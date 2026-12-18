@@ -18,6 +18,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
             (
                 y: 0,
@@ -26,6 +27,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 6,
             ),
             (
                 y: 0,
@@ -34,6 +36,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
             (
                 y: 1,
@@ -42,6 +45,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
             (
                 y: 1,
@@ -50,6 +54,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
             (
                 y: 2,
@@ -90,6 +95,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
             (
                 y: 4,
@@ -98,6 +104,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
             (
                 y: 4,
@@ -182,10 +189,19 @@
             (
                 y: 9,
                 x: 19,
-                len: 4,
+                len: 3,
                 walkable: false,
                 level: 0,
                 ramp: false,
+            ),
+            (
+                y: 9,
+                x: 22,
+                len: 1,
+                walkable: false,
+                level: 0,
+                ramp: false,
+                block: 6,
             ),
             (
                 y: 10,
@@ -314,6 +330,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
             (
                 y: 18,
@@ -330,6 +347,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
             (
                 y: 19,
@@ -386,6 +404,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
             (
                 y: 22,
@@ -394,6 +413,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
             (
                 y: 22,
@@ -402,6 +422,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 6,
             ),
             (
                 y: 22,
@@ -410,6 +431,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
             (
                 y: 23,
@@ -418,6 +440,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
             (
                 y: 23,
@@ -426,6 +449,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
             (
                 y: 23,
@@ -434,6 +458,7 @@
                 walkable: false,
                 level: 0,
                 ramp: false,
+                block: 5,
             ),
         ],
     ),

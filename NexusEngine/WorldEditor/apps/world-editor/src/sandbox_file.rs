@@ -86,6 +86,32 @@ pub(crate) struct BlockFile {
     item: Option<u32>,
     #[serde(default)]
     loot: Option<u32>,
+    /// 채집물 — 붙으면 부수지 않고 캔다(칸은 그대로). `loot` 를 캘 때마다 굴린다.
+    #[serde(default)]
+    gather: Option<GatherFile>,
+}
+
+/// 채집물의 성질 (`nexus_sim::GatherDef`).
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GatherFile {
+    /// 한 번 캐는 데 걸리는 시간 (ms).
+    #[serde(default = "gather_time")]
+    time_ms: u32,
+    /// 시든 뒤 다시 자라기까지 (ms).
+    #[serde(default = "gather_regrow")]
+    regrow_ms: u32,
+    /// 시들기 전에 캘 수 있는 횟수.
+    #[serde(default = "one")]
+    uses: u32,
+}
+
+fn gather_time() -> u32 {
+    nexus_sim::GatherDef::default().time_ms
+}
+
+fn gather_regrow() -> u32 {
+    nexus_sim::GatherDef::default().regrow_ms
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -162,6 +188,11 @@ pub(crate) enum TrackFile {
         block: Option<u16>,
     },
     Place {
+        #[serde(default)]
+        block: Option<u16>,
+    },
+    /// 채집 — 다 캔 한 번이 1.
+    Gather {
         #[serde(default)]
         block: Option<u16>,
     },
@@ -456,7 +487,9 @@ pub(crate) fn validate(
                 {
                     e(format!("없는 아이템 {i}"));
                 }
-                TrackFile::Break { block: Some(b) } | TrackFile::Place { block: Some(b) }
+                TrackFile::Break { block: Some(b) }
+                | TrackFile::Place { block: Some(b) }
+                | TrackFile::Gather { block: Some(b) }
                     if !t.blocks.contains_key(&b) =>
                 {
                     e(format!("없는 블록 {b}"));
@@ -529,6 +562,11 @@ pub(crate) fn build(t: &Tables<'_>, actors: ActorDefs<'_>) -> Built {
                         hits: b.hits.max(1),
                         item: b.item.map(ItemId),
                         loot: b.loot.map(LootTableId),
+                        gather: b.gather.map(|g| nexus_sim::GatherDef {
+                            time_ms: g.time_ms,
+                            regrow_ms: g.regrow_ms,
+                            uses: g.uses.max(1),
+                        }),
                     },
                 )
             })
@@ -618,6 +656,9 @@ pub(crate) fn build(t: &Tables<'_>, actors: ActorDefs<'_>) -> Built {
                                         block: block.map(BlockId),
                                     },
                                     TrackFile::Place { block } => Track::Place {
+                                        block: block.map(BlockId),
+                                    },
+                                    TrackFile::Gather { block } => Track::Gather {
                                         block: block.map(BlockId),
                                     },
                                 };

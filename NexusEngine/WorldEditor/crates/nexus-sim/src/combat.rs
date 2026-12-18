@@ -1443,6 +1443,82 @@ mod shape_tests {
         assert!(!hit.contains(&far) && !hit.contains(&west) && !hit.contains(&friend));
     }
 
+    fn rejected(events: &[Event]) -> Option<Rejection> {
+        events.iter().find_map(|e| match e {
+            Event::Rejected { reason, .. } => Some(*reason),
+            _ => None,
+        })
+    }
+
+    fn swing(auth: &mut LocalAuthority, me: Entity, toward: Vec2) -> Vec<Event> {
+        auth.submit(Intent::Swing { unit: me, toward });
+        auth.tick(DT)
+    }
+
+    /// 논타겟 근거리 — 기본 공격(대상 하나·사거리 2m)이 앞 120° 부채꼴(2m + 몸 0.5m) 안의 적 모두를 친다.
+    /// 뒤의 적·사거리 밖·우호는 맞지 않는다.
+    #[test]
+    fn a_melee_swing_hits_every_enemy_in_front_and_none_behind() {
+        let def = SkillDef {
+            range: 2.0,
+            cooldown_ms: 1000,
+            effects: damage_all(),
+            ..SkillDef::default()
+        };
+        let (mut auth, me, [near, far, west, friend]) = arena(def);
+        auth.world_mut().unit_mut(me).unwrap().def.basic_attack = Some(SPELL);
+        let beside = auth.world_mut().spawn_unit(
+            Vec2::new(6.2, 6.0),
+            0.0,
+            UnitDef {
+                faction: FactionId(2),
+                max_hp: 100,
+                ..UnitDef::default()
+            },
+        );
+        let hit = damaged(&swing(&mut auth, me, Vec2::new(9.0, 5.0)));
+        assert!(hit.contains(&near) && hit.contains(&beside), "{hit:?}");
+        assert!(!hit.contains(&far) && !hit.contains(&west) && !hit.contains(&friend));
+        // 쿨타임은 기본 공격 스킬의 것
+        assert_eq!(
+            rejected(&swing(&mut auth, me, Vec2::new(9.0, 5.0))),
+            Some(Rejection::OnCooldown)
+        );
+    }
+
+    /// 논타겟 원거리 — 기본 공격이 날아가는 스킬이면 커서 쪽으로 곧게 날아가 처음 닿는 적 하나에게.
+    #[test]
+    fn a_ranged_swing_flies_toward_the_cursor_and_stops_at_the_first_enemy() {
+        let def = SkillDef {
+            range: 8.0,
+            effects: damage_all(),
+            ..SkillDef::default()
+        };
+        let (mut auth, me, [near, far, west, _]) = arena(def);
+        auth.world_mut().unit_mut(me).unwrap().def.basic_attack = Some(SPELL);
+        auth.world_mut().define_skill_projectile(SPELL, 20.0);
+        let mut hit = damaged(&swing(&mut auth, me, Vec2::new(20.0, 5.0)));
+        for _ in 0..20 {
+            hit.extend(damaged(&auth.tick(DT)));
+        }
+        assert_eq!(
+            hit,
+            vec![near],
+            "처음 닿는 적 하나 — 그 뒤의 적은 맞지 않는다"
+        );
+        assert!(!hit.contains(&far) && !hit.contains(&west));
+    }
+
+    /// 기본 공격이 없는 유닛은 휘두를 것이 없다.
+    #[test]
+    fn a_unit_without_a_basic_attack_cannot_swing() {
+        let (mut auth, me, _) = arena(SkillDef::default());
+        assert_eq!(
+            rejected(&swing(&mut auth, me, Vec2::new(9.0, 5.0))),
+            Some(Rejection::UnknownSkill)
+        );
+    }
+
     /// 발동하면 `SkillUsed` 가 겨눈 곳과 함께 온다 — 화면이 시전 이펙트를 띄우는 자리. 거절되면 오지 않는다.
     #[test]
     fn a_fired_skill_announces_where_it_was_aimed() {

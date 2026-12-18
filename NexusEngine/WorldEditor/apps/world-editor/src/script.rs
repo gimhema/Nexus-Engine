@@ -31,6 +31,8 @@
 //! key left|right|up|down|none 횡스크롤 키를 누르고 있기 (다음 key 까지, none = 모두 뗌) — ←→ 걷기, ↑↓ 사다리
 //! jump                        횡스크롤 점프 (Space 와 같다)
 //! dig X Y                     그 자리 칸의 블록을 한 번 친다 (Q 와 같다, 플레이 중)
+//! swing X Y                   그 자리 쪽으로 논타겟 기본 공격 (A 와 같다, 플레이 중)
+//! zoom N                      플레이 줌을 N 단계 (양수 = 확대, 휠 · +/- 와 같다)
 //! place X Y [solid|platform|background]   그 칸에 가방의 블록을 놓는다 (E 와 같다)
 //! fuse 조합번호               스킬 조합 (플레이 패널의 "조합")
 //! weather 날씨번호            날씨를 바로 바꾼다 (0 = 없음) — 화면 확인용
@@ -152,6 +154,10 @@ pub(crate) enum Step {
     Jump,
     /// 그 월드 자리의 칸을 친다 (Q 와 같다).
     Dig(Vec2),
+    /// 그 월드 자리 쪽으로 논타겟 기본 공격 (A 와 같다).
+    Swing(Vec2),
+    /// 플레이 줌 단계를 바꾼다 (휠 · +/- 와 같다, 양수 = 확대).
+    Zoom(f32),
     /// 그 칸에 블록을 놓는다 (E 와 같다) — 통과 속성을 함께 고른다.
     Place(Vec2, nexus_sim::Collision),
     /// 스킬 조합 (플레이 패널의 "조합" 단추).
@@ -358,6 +364,8 @@ fn parse_step(text: &str) -> Result<Step, String> {
         "items" => return Ok(Step::ToggleItems),
         "jump" => return Ok(Step::Jump),
         "dig" => return Ok(Step::Dig(Vec2::new(number(1)?, number(2)?))),
+        "swing" => return Ok(Step::Swing(Vec2::new(number(1)?, number(2)?))),
+        "zoom" => return Ok(Step::Zoom(number(1)?)),
         "place" => {
             let collision = match words.get(3).copied() {
                 None | Some("solid") => nexus_sim::Collision::Solid,

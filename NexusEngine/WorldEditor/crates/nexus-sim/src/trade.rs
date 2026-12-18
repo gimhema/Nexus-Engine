@@ -579,6 +579,33 @@ mod tests {
         );
     }
 
+    /// 손 제작 — NPC 자리에 자기 자신을 넣으면 손 제작 표의 것만, 어디서나 만든다.
+    #[test]
+    fn hand_crafting_needs_no_npc_but_only_hand_tables() {
+        let (mut auth, me, _) = smithy();
+        assert!(auth.world_mut().give_item(me, JELLY, 7));
+        let craft = Intent::Craft {
+            unit: me,
+            npc: me,
+            craft: CRAFT,
+            recipe: 0,
+            times: 1,
+        };
+        assert_eq!(
+            rejected(&run(&mut auth, craft)),
+            Some(Rejection::NoService),
+            "손 제작 표가 아니다"
+        );
+        auth.world_mut().set_hand_crafts(vec![CRAFT]);
+        auth.world_mut().set_position(me, Vec2::new(30.5, 30.5));
+        let events = run(&mut auth, craft);
+        assert!(events.contains(&Event::Crafted {
+            unit: me,
+            item: POTION,
+            count: 1
+        }));
+    }
+
     #[test]
     fn teleporting_inside_the_zone_or_to_another_level() {
         let (mut auth, me, smith) = smithy();

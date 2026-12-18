@@ -123,6 +123,19 @@ impl Chat {
         &self.workdir
     }
 
+    /// `mark` 번째 내역 이후 마지막으로 보낸 요청과, 다음에 쓸 표시 (변경 기록이 "이 버전을 만든 요청"으로 붙인다).
+    pub fn last_prompt_since(&self, mark: usize) -> (String, usize) {
+        let text = self
+            .entries
+            .iter()
+            .skip(mark)
+            .rev()
+            .find(|e| e.role == Role::User)
+            .map(|e| e.text.clone())
+            .unwrap_or_default();
+        (text, self.entries.len())
+    }
+
     /// 프롬프트 입력창 끝에 붙인다 (3D 주석 보내기). 보내기는 사용자가 한다.
     pub fn append_input(&mut self, text: &str) {
         if !self.input.trim().is_empty() && !self.input.ends_with('\n') {

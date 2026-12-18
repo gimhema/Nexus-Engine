@@ -20,6 +20,7 @@ mod combat;
 mod dungeon;
 mod faction;
 mod fusion;
+mod gather;
 mod item;
 mod loot;
 mod platformer;
@@ -49,6 +50,7 @@ pub use combat::{
 pub use dungeon::{ClearDef, SurvivalDef};
 pub use faction::{FactionId, FactionTable, Relation};
 pub use fusion::{FusionDef, FusionId};
+pub use gather::GatherDef;
 pub use item::{
     AccessoryKind, BAG_SLOTS, Bag, BagKind, EquipPos, EquipSlot, GroundItem, Inventory, ItemDef,
     ItemId, ItemKind, ItemStack,
@@ -76,4 +78,4 @@ pub use trigger::{
 };
 pub use unit::{ActorType, AiKind, Unit, UnitDef};
 pub use weather::{BiomeDef, BiomeId, WeatherDef, WeatherId};
-pub use world::{DEFAULT_PICKUP_RANGE, SimWorld};
+pub use world::{DEFAULT_PICKUP_RANGE, SWING_ANGLE, SWING_REACH, SimWorld};

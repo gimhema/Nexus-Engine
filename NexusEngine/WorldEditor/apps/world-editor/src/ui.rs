@@ -183,12 +183,18 @@ pub(crate) struct UiActions {
     /// 스킬창 (K) · 특성창 (T) 열고 닫기.
     pub(crate) toggle_skills: bool,
     pub(crate) toggle_traits: bool,
+    /// 손 제작 창 (B) 열고 닫기.
+    pub(crate) toggle_craft: bool,
     /// 단축키 스킬 (숫자키 1~9, 플레이 중) — 1부터 센다.
     pub(crate) skill_key: Option<usize>,
     /// 횡스크롤 키보드 (플레이 중) — 걷기(←/→, A/D) · 사다리(↑/↓, W/S) 는 -1·0·1, 점프(Space·Alt)는 이번에 눌렸나.
     pub(crate) side_walk: i8,
     pub(crate) side_climb: i8,
     pub(crate) side_jump: bool,
+    /// 플레이 중 줌 단계 (휠 노치 · +/- 키, 양수 = 확대). 플레이 카메라가 배율 단계로 바꾼다.
+    pub(crate) play_zoom: f32,
+    /// A 키 — 논타겟 기본 공격 (근거리 = 둘레 휘두르기, 원거리 = 커서 쪽 투사체).
+    pub(crate) basic_attack: bool,
     /// 커서 칸의 블록을 친다 (Q) · 블록을 놓는다 (E) · 놓을 통과 속성을 바꾼다 (R).
     pub(crate) dig: bool,
     pub(crate) place: bool,
@@ -1235,6 +1241,8 @@ fn shortcuts(ui: &mut egui::Ui, model: &UiModel<'_>, actions: &mut UiActions) {
         actions.toggle_character |= i.key_pressed(Key::C) && !i.modifiers.command;
         actions.toggle_skills |= i.key_pressed(Key::K) && !i.modifiers.command;
         actions.toggle_traits |= i.key_pressed(Key::T) && !i.modifiers.command;
+        actions.toggle_craft |=
+            i.key_pressed(Key::B) && !i.modifiers.command && model.play.is_some();
         if model.play.is_some() {
             const DIGITS: [Key; 9] = [
                 Key::Num1,
@@ -1251,6 +1259,13 @@ fn shortcuts(ui: &mut egui::Ui, model: &UiModel<'_>, actions: &mut UiActions) {
                 actions.skill_key = Some(n + 1);
             }
             if !typing {
+                if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
+                    actions.play_zoom += 1.0;
+                }
+                if i.key_pressed(Key::Minus) {
+                    actions.play_zoom -= 1.0;
+                }
+                actions.basic_attack = i.key_pressed(Key::A);
                 let axis = |neg: [Key; 2], pos: [Key; 2]| {
                     let held = |ks: [Key; 2]| ks.iter().any(|k| i.key_down(*k));
                     i8::from(held(pos)) - i8::from(held(neg))
@@ -2669,7 +2684,10 @@ fn viewport(
                     })
                     .sum::<f32>()
             });
-            if notches.abs() > f32::EPSILON {
+            if notches.abs() > f32::EPSILON && model.play.is_some() {
+                // 플레이 중에는 고정 배율 단계로 — 플레이 카메라가 매 프레임 배율을 다시 잡는다.
+                actions.play_zoom += notches;
+            } else if notches.abs() > f32::EPSILON {
                 let local = Vec2::new((pos.x - rect.min.x) * ppp, (pos.y - rect.min.y) * ppp);
                 camera.zoom_at(notches, local);
             }

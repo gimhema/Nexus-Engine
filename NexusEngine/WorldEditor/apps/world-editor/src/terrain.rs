@@ -811,6 +811,23 @@ pub(crate) fn build_props(
     elevate: bool,
     out: &mut Vec<RenderCommand>,
 ) {
+    build_props_tinted(
+        art, map, terrain, camera, depth_bias, elevate, [1.0; 4], out,
+    );
+}
+
+/// [`build_props`] 에 색을 곱해서 — 다 캐서 시든 채집물을 어둡게 그릴 때.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_props_tinted(
+    art: &ArtLayer,
+    map: &TileMap,
+    terrain: &Terrain,
+    camera: &Camera2d,
+    depth_bias: f32,
+    elevate: bool,
+    tint: [f32; 4],
+    out: &mut Vec<RenderCommand>,
+) {
     let (right, up, _) = camera.basis();
     for (at, entry) in visible(art, terrain, map, camera, ArtKind::Prop) {
         let center = map.tile_center(at);
@@ -832,7 +849,7 @@ pub(crate) fn build_props(
             depth_bias,
             uv: entry.uv,
             texture: entry.texture,
-            tint: [1.0; 4],
+            tint,
         });
     }
 }

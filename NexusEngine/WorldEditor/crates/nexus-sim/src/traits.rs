@@ -28,11 +28,25 @@ pub struct TraitId(pub u16);
 /// 세는 일 — `None` 이면 종류를 가리지 않는다.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Track {
-    Kill { actor: Option<ActorType> },
-    PickUp { item: Option<ItemId> },
-    Craft { item: Option<ItemId> },
-    Break { block: Option<BlockId> },
-    Place { block: Option<BlockId> },
+    Kill {
+        actor: Option<ActorType>,
+    },
+    PickUp {
+        item: Option<ItemId>,
+    },
+    Craft {
+        item: Option<ItemId>,
+    },
+    Break {
+        block: Option<BlockId>,
+    },
+    Place {
+        block: Option<BlockId>,
+    },
+    /// 채집 (`crate::gather`) — 다 캔 한 번이 1.
+    Gather {
+        block: Option<BlockId>,
+    },
 }
 
 /// 레벨 하나가 더하는 파생값.
@@ -97,6 +111,7 @@ enum Did {
     Craft(ItemId, u32),
     Break(BlockId),
     Place(BlockId),
+    Gather(BlockId),
 }
 
 impl Track {
@@ -106,6 +121,7 @@ impl Track {
             (Self::PickUp { item }, Did::PickUp(i)) if item.is_none_or(|a| a == i) => 1,
             (Self::Craft { item }, Did::Craft(i, n)) if item.is_none_or(|a| a == i) => n.max(1),
             (Self::Break { block }, Did::Break(b)) if block.is_none_or(|a| a == b) => 1,
+            (Self::Gather { block }, Did::Gather(b)) if block.is_none_or(|a| a == b) => 1,
             (Self::Place { block }, Did::Place(b)) if block.is_none_or(|a| a == b) => 1,
             _ => 0,
         }
@@ -181,6 +197,7 @@ impl SimWorld {
                 Event::Crafted { unit, item, count } => done.push((unit, Did::Craft(item, count))),
                 Event::BlockBroken { unit, block, .. } => done.push((unit, Did::Break(block))),
                 Event::BlockPlaced { unit, block, .. } => done.push((unit, Did::Place(block))),
+                Event::Gathered { unit, block, .. } => done.push((unit, Did::Gather(block))),
                 _ => {}
             }
         }

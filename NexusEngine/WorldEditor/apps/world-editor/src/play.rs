@@ -23,7 +23,7 @@ use nexus_script::RhaiHost;
 use nexus_sim::{
     Authority, BagKind, ClassId, Condition, CraftId, EquipPos, EquipSlot, Event, Intent, ItemId,
     ItemStack, LocalAuthority, PortalDef, Price, Progress, QuestId, QuestState, Rejection,
-    Relation, Service, ShopId, SimWorld, SkillId, TeleportId, Unit,
+    Relation, Service, ShopId, SimWorld, SkillId, TeleportId, TileCoord, Unit,
 };
 
 use crate::game_data::{ActorLook, GameData};
@@ -117,7 +117,7 @@ fn side_facing_west(heading: f32, was_west: bool) -> bool {
 pub(crate) const HOTBAR_SLOTS: usize = 9;
 
 /// 플레이어가 클릭으로 내린 주문. 매 tick 이것을 보고 Intent 를 낸다.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Order {
     /// 할 일 없음 (이동은 `MoveTo` 한 번으로 끝나므로 주문으로 남기지 않는다).
     Idle,
@@ -130,6 +130,8 @@ enum Order {
     },
     /// 다가가서 줍는다.
     PickUp(Entity),
+    /// 채집물 옆 걸을 수 있는 자리(`stand`)로 가서 그 칸을 캔다.
+    Gather { at: TileCoord, stand: Vec2 },
     /// 다가가서 말을 건다 — 기능이 있는 NPC (R4).
     Talk(Entity),
 }
@@ -672,6 +674,8 @@ pub(crate) struct PlaySession {
     trait_scroll: u32,
     /// 제작 창에서 고른 레시피 (지금 제작 표 안의 번호).
     craft_pick: usize,
+    /// 손 제작 창이 열려 있으면 그 표 — NPC 없이 B 키(HUD 「제작」)로 연다.
+    hand_craft: Option<CraftId>,
     /// 다른 레벨로 가는 텔레포트 요청 `(레벨, 도착 위치)` (R4-2) — 에디터가 꺼내 레벨을 연다.
     travel: Option<(String, Vec2)>,
     /// 포털이 가는 레벨 — `PORTAL_TRAVEL_BASE + 색인` 이 `travel` 번호다 (R6).
@@ -847,6 +851,9 @@ impl PlaySession {
                 let mut def = item.overrides.apply(data.unit_def(actor));
                 if is_player {
                     def.class = player_class;
+                    if let Some(skill) = player_class.and_then(|c| data.class_basic_attack(c)) {
+                        def.basic_attack = Some(skill);
+                    }
                     def.race = player_race.map(nexus_sim::RaceId);
                     if let Some(f) = player_faction {
                         def.faction = nexus_sim::FactionId(f);
@@ -976,6 +983,7 @@ impl PlaySession {
             skill_scroll: 0,
             trait_scroll: 0,
             craft_pick: 0,
+            hand_craft: None,
             travel: None,
             portal_levels,
             scripted_revive,
@@ -1869,6 +1877,10 @@ impl PlaySession {
 
     /// NPC 창을 처음 메뉴로 (R4b).
     pub(crate) fn npc_back(&mut self) {
+        // 손 제작 창에는 돌아갈 NPC 메뉴가 없다 — 닫는다.
+        if self.hand_craft.take().is_some() {
+            return;
+        }
         self.npc_page = NpcPage::Menu;
     }
 
@@ -1902,6 +1914,20 @@ impl PlaySession {
             at
         };
         Some((me, at, def))
+    }
+
+    /// A 키 — 논타겟 기본 공격을 `toward`(커서) 쪽으로. 근거리는 앞 부채꼴, 원거리는 곧은 투사체 (`Intent::Swing`).
+    /// 하던 주문(이동·추격)은 그만두고 그 자리에서 휘두른다.
+    pub(crate) fn swing(&mut self, toward: Vec2) {
+        if self.view().platformer() {
+            return;
+        }
+        self.order = Order::Idle;
+        self.auth.submit(Intent::Stop { unit: self.player });
+        self.auth.submit(Intent::Swing {
+            unit: self.player,
+            toward,
+        });
     }
 
     /// 겨눈 곳으로 발동한다 — `Intent::Cast`.
@@ -2691,6 +2717,8 @@ impl PlaySession {
             };
         } else if let Some((item, _)) = nearest_item {
             self.order = Order::PickUp(item);
+        } else if let Some((node, stand)) = self.gather_pick(at, lift) {
+            self.order = Order::Gather { at: node, stand };
         } else {
             self.order = Order::Idle;
             self.auth.submit(Intent::MoveTo {
@@ -2698,6 +2726,67 @@ impl PlaySession {
                 target: at,
             });
         }
+    }
+
+    /// 누른 자리의 채집물과 그 옆 설 자리 — 나무·바위 그림은 칸 위로 솟아 있어 몸통 쪽(`lift`)도 본다.
+    /// 시든 칸도 고른다(다가가서 거절 이유를 듣게).
+    fn gather_pick(&self, at: Vec2, lift: Vec2) -> Option<(TileCoord, Vec2)> {
+        let world = self.auth.world();
+        let tiles = world.tiles();
+        let size = tiles.tile_size();
+        let node = [at, at - lift * 0.5, at - lift]
+            .into_iter()
+            .filter_map(|p| {
+                let c = tiles.world_to_tile(p);
+                world.gather_node(c)?;
+                Some((c, tiles.tile_center(c).distance(p)))
+            })
+            .filter(|(_, d)| *d <= size * 0.9)
+            .min_by(|a, b| a.1.total_cmp(&b.1))?
+            .0;
+        let me = world.unit(self.player)?.pos();
+        let center = tiles.tile_center(node);
+        // 채집물 칸이 걸을 수 있으면 그 자리, 아니면 둘레 8칸 중 걸을 수 있고 가장 가까운 칸
+        let stand = if tiles.get(node).is_some_and(|t| t.walkable) {
+            center
+        } else {
+            (-1..=1)
+                .flat_map(|dy| (-1..=1).map(move |dx| (dx, dy)))
+                .filter(|&d| d != (0, 0))
+                .map(|(dx, dy)| TileCoord {
+                    x: node.x + dx,
+                    y: node.y + dy,
+                })
+                .filter(|c| tiles.get(*c).is_some_and(|t| t.walkable))
+                .map(|c| {
+                    // 칸 가운데에서 채집물 쪽으로 조금 — 손이 확실히 닿게
+                    let p = tiles.tile_center(c);
+                    p + (center - p) * 0.25
+                })
+                .min_by(|a, b| a.distance(me).total_cmp(&b.distance(me)))?
+        };
+        Some((node, stand))
+    }
+
+    /// 오브젝트 그림 층을 둘로 — 그대로 그릴 것과 시든 채집물(어둡게 그릴 것). 시든 칸이 없으면 둘째가 빈다.
+    pub(crate) fn split_withered(
+        &self,
+        props: &crate::terrain::ArtLayer,
+    ) -> Option<(crate::terrain::ArtLayer, crate::terrain::ArtLayer)> {
+        let world = self.world();
+        if !world.any_depleted() {
+            return None;
+        }
+        let (withered, fresh): (crate::terrain::ArtLayer, crate::terrain::ArtLayer) = props
+            .iter()
+            .map(|(c, id)| (*c, *id))
+            .partition(|(c, _)| world.is_depleted(*c));
+        Some((fresh, withered))
+    }
+
+    /// 지금 캐는 중이면 그 칸과 진행 정도 — 머리 위 막대.
+    pub(crate) fn gathering(&self) -> Option<(TileCoord, f32)> {
+        self.world().gathering_of(self.player)
     }
 
     /// 하던 주문(치기·줍기·말 걸기)이 있는가 — 경제 시뮬레이터의 봇이 다음 할 일을 고를 때 (R7).
@@ -2851,11 +2940,42 @@ impl PlaySession {
 
     /// 제작 창이 떠 있어야 하나 — NPC 창에서 제작을 골랐다.
     pub(crate) fn craft_open(&self) -> bool {
-        self.trading.is_some() && matches!(self.npc_page, NpcPage::Craft(_))
+        self.hand_craft.is_some()
+            || (self.trading.is_some() && matches!(self.npc_page, NpcPage::Craft(_)))
     }
 
-    /// 지금 제작 표와 그 레시피들.
+    /// 손 제작 창을 연다·닫는다 (B 키, HUD 「제작」) — 손 제작 표가 없으면 아무 일 없다.
+    /// NPC 와 거래 중이면 열지 않는다(그 NPC 의 제작 창과 겹치지 않게).
+    pub(crate) fn toggle_hand_craft(&mut self) {
+        if self.hand_craft.take().is_some() {
+            return;
+        }
+        if self.trading.is_some() {
+            return;
+        }
+        if let Some(&craft) = self.world().hand_crafts().first() {
+            self.hand_craft = Some(craft);
+            self.craft_pick = 0;
+        } else {
+            self.note(String::from("손으로 만들 수 있는 것이 없다"));
+        }
+    }
+
+    /// 손 제작 창이 열려 있나.
+    pub(crate) fn hand_crafting(&self) -> bool {
+        self.hand_craft.is_some()
+    }
+
+    /// 손 제작 창을 닫는다 (사람이 창을 닫았다).
+    pub(crate) fn close_hand_craft(&mut self) -> bool {
+        self.hand_craft.take().is_some()
+    }
+
+    /// 지금 제작 표와 그 레시피들 — 손 제작 창이 먼저.
     fn craft_table(&self) -> Option<(CraftId, &[nexus_sim::Recipe])> {
+        if let Some(id) = self.hand_craft {
+            return Some((id, self.world().craft_def(id)?.recipes.as_slice()));
+        }
         let NpcPage::Craft(id) = self.npc_page else {
             return None;
         };
@@ -2990,6 +3110,17 @@ impl PlaySession {
             return;
         }
         let recipe = u16::try_from(self.craft_pick).unwrap_or(u16::MAX);
+        if self.hand_craft.is_some() {
+            // 손 제작 — NPC 자리에 자기 자신
+            self.auth.submit(Intent::Craft {
+                unit: self.player,
+                npc: self.player,
+                craft,
+                recipe,
+                times: 1,
+            });
+            return;
+        }
         self.trade(TradeAction::Craft {
             craft,
             recipe,
@@ -3566,8 +3697,18 @@ impl PlaySession {
             return Vec::new();
         };
 
+        let mut walk_to = None;
         let (goal, reach) = match self.order {
             Order::Idle => return Vec::new(),
+            Order::Gather { at, stand } => {
+                if world.gather_node(at).is_none() {
+                    self.order = Order::Idle;
+                    return Vec::new();
+                }
+                walk_to = Some(stand);
+                let reach = world.reach() + world.tiles().tile_size() * 0.5;
+                (world.tiles().tile_center(at), reach * 0.9)
+            }
             Order::Attack { target, skill } => {
                 let Some(t) = world.unit(target).filter(|t| t.is_alive()) else {
                     self.order = Order::Idle;
@@ -3641,6 +3782,10 @@ impl PlaySession {
                     out.push(Intent::Interact { unit: me, npc });
                     self.order = Order::Idle;
                 }
+                Order::Gather { at, .. } => {
+                    out.push(Intent::Gather { unit: me, at });
+                    self.order = Order::Idle;
+                }
                 Order::Idle => {}
             }
         } else if self
@@ -3648,10 +3793,19 @@ impl PlaySession {
             .is_none_or(|g| g.distance(goal) > REPATH_DISTANCE)
             || !u.is_moving()
         {
+            // 설 자리에 닿았는데도 손이 닿지 않으면(높이·벽) 그만둔다 — 같은 자리로 끝없이 걷지 않게.
+            if let Some(stand) = walk_to
+                && u.pos().distance(stand) < 0.1
+                && !u.is_moving()
+            {
+                self.order = Order::Idle;
+                self.chase_goal = None;
+                return out;
+            }
             self.chase_goal = Some(goal);
             out.push(Intent::MoveTo {
                 unit: me,
-                target: goal,
+                target: walk_to.unwrap_or(goal),
             });
         }
         out
@@ -3820,6 +3974,15 @@ impl PlaySession {
             }
             Event::Crafted { unit, item, count } if unit == self.player => {
                 format!("만들었다: {} ×{count}", self.data.item_name(item))
+            }
+            Event::GatherStarted { unit, block, .. } if unit == self.player => {
+                format!("{} 을(를) 캐는 중…", self.data.block_name(block))
+            }
+            Event::GatherInterrupted { unit } if unit == self.player => {
+                String::from("채집을 그만뒀다 — 다 캘 때까지 움직이지 말 것")
+            }
+            Event::GatherGot { unit, item, count } if unit == self.player => {
+                format!("채집: {} ×{count}", self.data.item_name(item))
             }
             Event::Teleported { unit, .. } if unit == self.player => String::from("순간이동했다"),
             Event::PortalBlocked { unit, portal } if unit == self.player => {
@@ -4682,9 +4845,35 @@ impl PlaySession {
                 color,
                 out,
             );
+            // 채집 진행 — HP 막대 위에 노란 막대 (플레이어만)
+            if unit == self.player
+                && let Some((_, progress)) = self.gathering()
+            {
+                let above = above + (HEIGHT_PX + 4.0) * px;
+                push_bar(
+                    Vec3::new(at.x, at.y, above),
+                    full + 2.0 * px,
+                    (HEIGHT_PX + 2.0) * px,
+                    0.0,
+                    BAR_BACK,
+                    out,
+                );
+                let fill = full * progress;
+                push_bar(
+                    Vec3::new(at.x - (full - fill) * 0.5, at.y, above),
+                    fill,
+                    HEIGHT_PX * px,
+                    DEPTH_LAYER,
+                    BAR_GATHER,
+                    out,
+                );
+            }
         }
     }
 }
+
+/// 채집 진행 막대 색.
+const BAR_GATHER: [f32; 4] = [0.95, 0.78, 0.25, 1.0];
 
 /// 흰 텍스처 빌보드 하나 — 막대의 한 층.
 fn push_bar(
@@ -4841,6 +5030,8 @@ mod text {
             Rejection::QuestUnavailable => "받을 수 없는 퀘스트입니다",
             Rejection::QuestNotReady => "아직 보고할 수 없습니다",
             Rejection::NotBreakable => "부술 수 없는 칸입니다",
+            Rejection::NotGatherable => "캘 것이 없는 칸입니다",
+            Rejection::Depleted => "다 캐 갔다 — 다시 자랄 때까지 기다려야 한다",
             Rejection::NotBuilt => "자연 지형은 부술 수 없습니다",
             Rejection::Occupied => "그 칸은 비어 있지 않습니다",
             Rejection::MissingSkills => "재료 스킬이 모자랍니다",
@@ -6175,7 +6366,7 @@ mod tests {
         );
         assert_eq!(
             s.hotbar[..3],
-            [Some(SkillId(8)), Some(SkillId(6)), None],
+            [Some(SkillId(8)), Some(SkillId(17)), Some(SkillId(19))],
             "직업의 시작 스킬"
         );
         s.inventory(InventoryAction::Equip(0));
@@ -6272,12 +6463,15 @@ mod tests {
                 ..nexus_sim::UnitDef::default()
             },
         );
+        // 마법사 기본 공격은 마력 탄(27, 날아간다) — 닿을 때까지 몇 tick
         s.auth.submit(Intent::Attack {
             unit: me,
             target: dummy,
-            skill: SkillId(1),
+            skill: SkillId(27),
         });
-        s.tick(DT, None);
+        for _ in 0..6 {
+            s.tick(DT, None);
+        }
         assert_eq!(s.world().unit(me).unwrap().progress().level(), 3);
         assert!(s.world().unit(me).unwrap().knows(fireball), "{:?}", s.log);
         assert!(
@@ -6309,10 +6503,13 @@ mod tests {
         let u = s.world().unit(s.player()).unwrap();
         assert_eq!(
             u.learned_skills().collect::<Vec<_>>(),
-            [SkillId(5), SkillId(6)],
+            [SkillId(6), SkillId(20), SkillId(22)],
             "궁수의 시작 스킬"
         );
-        assert_eq!(s.hotbar[..2], [Some(SkillId(6)), Some(SkillId(5))]);
+        assert_eq!(
+            s.hotbar[..3],
+            [Some(SkillId(6)), Some(SkillId(20)), Some(SkillId(22))]
+        );
     }
 
     #[test]
@@ -7401,11 +7598,12 @@ mod tests {
         }
     }
 
-    /// 노드 채집물(`worldgen.ron` content — 블록 3~6)은 아이소에서도 부서지고 그 바이옴의 재료를 떨어뜨린다.
+    /// 채집물(블록 3~8 — 아이소 마을의 나무·바위·덤불, 생성 월드 노드)은 부서지지 않고 캔다 —
+    /// 클릭하면 옆에 가서 캐고, 재료가 가방에 들어온다. 칸은 그대로다.
     #[test]
-    fn node_gatherables_break_into_their_materials() {
-        // (블록, 타격 수, 떨어지는 재료) — 참나무·덤불(들판), 눈 소나무·눈 바위(설원)
-        for (block, hits, item) in [(3, 4, 920), (4, 1, 921), (5, 4, 922), (6, 3, 923)] {
+    fn gatherables_are_harvested_into_the_bag_and_stay() {
+        // (블록, 재료) — 참나무·덤불·소나무·바위(들판), 눈 소나무·눈 바위(설원)
+        for (block, item) in [(3, 920), (4, 921), (7, 922), (8, 910), (5, 922), (6, 923)] {
             let mut s = village_with(None);
             settle(&mut s, 5);
             let me = s.player();
@@ -7422,21 +7620,125 @@ mod tests {
                     ..nexus_sim::Tile::default()
                 },
             );
-            for _ in 0..hits {
-                s.dig_at(center);
-                settle(&mut s, 6);
-            }
+            // Q 로는 부서지지 않는다
+            s.dig_at(center);
+            settle(&mut s, 6);
+            assert!(!s.world().tiles().get(at).unwrap().walkable);
+            // 클릭 — 다가가서 캔다 (가장 긴 2.2초 + 여유)
+            s.click(center, 1.0 / 32.0);
+            settle(&mut s, 70);
             assert!(
-                s.world().tiles().get(at).unwrap().is_empty(),
-                "블록 {block} 이 {hits} 번에 부서진다 — {:?}",
+                s.carried(ItemId(item)) > 0,
+                "블록 {block} → 재료 {item} — {:?}",
                 s.log
             );
-            let dropped = s
-                .world()
-                .ground_items()
-                .any(|(_, g)| g.stack.item == ItemId(item));
-            assert!(dropped, "블록 {block} → 재료 {item} — {:?}", s.log);
+            let tile = s.world().tiles().get(at).unwrap();
+            assert!(!tile.walkable && tile.block.0 == block, "칸은 그대로");
+            assert!(s.log().any(|l| l.starts_with("채집:")));
         }
+    }
+
+    /// A 키 — 전사는 앞 부채꼴의 적 둘을 한 번에, 마법사는 커서 쪽으로 마력 탄을 쏜다(직업의 basic_attack).
+    #[test]
+    fn the_a_key_swings_or_shoots_by_class() {
+        let foe = |s: &mut PlaySession, at: Vec2| {
+            s.auth.world_mut().spawn_unit(
+                at,
+                0.0,
+                nexus_sim::UnitDef {
+                    max_hp: 500,
+                    faction: nexus_sim::FactionId(201),
+                    ..nexus_sim::UnitDef::default()
+                },
+            )
+        };
+        let hurt = |s: &PlaySession, e: Entity| s.world().unit(e).is_some_and(|u| u.hp() < 500);
+        // 전사 — 앞 1.2m 에 둘(살짝 벌어져), 뒤에 하나
+        let mut s = new_game(Some(ClassId(1)), None);
+        let p = s.world().unit(s.player()).unwrap().pos();
+        let (a, b, back) = (
+            foe(&mut s, p + Vec2::new(1.2, 0.4)),
+            foe(&mut s, p + Vec2::new(1.2, -0.4)),
+            foe(&mut s, p + Vec2::new(-1.2, 0.0)),
+        );
+        s.swing(p + Vec2::new(5.0, 0.0));
+        s.tick(DT, None);
+        assert!(hurt(&s, a) && hurt(&s, b), "{:?}", s.log);
+        assert!(!hurt(&s, back), "뒤의 적은 맞지 않는다");
+        assert!(
+            s.effects.iter().any(|e| e.effect == 12),
+            "휘두르기 이펙트(베기 궤적 — 스킬 1 의 cast_fx)"
+        );
+        // 마법사 — 4m 앞의 적에게 날아가 닿는다
+        let mut s = new_game(Some(ClassId(2)), None);
+        let p = s.world().unit(s.player()).unwrap().pos();
+        let far = foe(&mut s, p + Vec2::new(4.0, 0.0));
+        s.swing(p + Vec2::new(8.0, 0.0));
+        s.tick(DT, None);
+        assert!(!hurt(&s, far), "아직 날아가는 중");
+        for _ in 0..10 {
+            s.tick(DT, None);
+        }
+        assert!(hurt(&s, far), "{:?}", s.log);
+    }
+
+    /// 손 제작 — B 키로 NPC 없이 창을 열고, 캔 통나무로 나무 판자를 만든다.
+    #[test]
+    fn hand_crafting_turns_gathered_logs_into_planks() {
+        let mut s = new_game(None, None);
+        assert!(!s.craft_open());
+        let me = s.player();
+        assert!(s.auth.world_mut().give_item(me, ItemId(920), 2));
+        s.toggle_hand_craft();
+        assert!(s.craft_open() && s.hand_crafting());
+        assert!(
+            s.recipe_values()
+                .is_some_and(|r| r.info.contains("만들 수 있다"))
+        );
+        s.craft_select(0);
+        s.craft_selected();
+        s.tick(DT, None);
+        assert_eq!(s.carried(ItemId(4002)), 3, "{:?}", s.log);
+        assert_eq!(s.carried(ItemId(920)), 0);
+        s.toggle_hand_craft();
+        assert!(!s.craft_open());
+    }
+
+    /// 아이소 마을의 나무를 캐다 보면 시들어 어둡게 그려지고, 시든 동안은 캐지지 않는다.
+    #[test]
+    fn a_withered_node_is_drawn_dark_and_refuses_until_it_regrows() {
+        let mut s = village_with(None);
+        settle(&mut s, 5);
+        let me = s.player();
+        let p = s.world().unit(me).unwrap().pos();
+        let at = {
+            let tiles = s.world().tiles();
+            let here = tiles.world_to_tile(p);
+            nexus_sim::TileCoord::new(here.x + 1, here.y)
+        };
+        s.auth.world_mut().tiles_mut().set(
+            at,
+            nexus_sim::Tile {
+                walkable: false,
+                block: nexus_sim::BlockId(4),
+                ..nexus_sim::Tile::default()
+            },
+        );
+        // 덤불은 한 번 캐면 시든다
+        s.auth.submit(Intent::Gather { unit: me, at });
+        settle(&mut s, 30);
+        assert!(s.world().is_depleted(at));
+        let mut props = crate::terrain::ArtLayer::new();
+        props.insert(at, crate::scene::ArtId::new(126));
+        let (fresh, withered) = s.split_withered(&props).expect("시든 칸이 있다");
+        assert!(fresh.is_empty() && withered.contains_key(&at));
+        s.auth.submit(Intent::Gather { unit: me, at });
+        settle(&mut s, 2);
+        assert!(
+            s.log().any(|l| l.contains("다시 자랄 때까지")),
+            "{:?}",
+            s.log
+        );
     }
 
     /// 들판(바이옴 1)의 밤 — 슬라임이 플레이어 둘레로 몰려오고 필드보스가 나타난다. 이름이 붙어 있다.
@@ -7485,7 +7787,7 @@ mod tests {
     fn two_skills_fuse_into_a_new_one() {
         let mut s = new_game(Some(ClassId(1)), None);
         let fusions = s.fusion_lines();
-        assert_eq!(fusions.len(), 1);
+        assert_eq!(fusions.len(), 3);
         assert!(fusions[0].2, "전사는 재료를 둘 다 가졌다");
         assert!(fusions[0].1.contains("돌풍 베기"));
         s.fuse(fusions[0].0);

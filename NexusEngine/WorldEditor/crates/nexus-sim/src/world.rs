@@ -50,6 +50,10 @@ const ARRIVE_EPSILON: f32 = 1e-4;
 
 /// 스킬샷 판정 폭을 적지 않았을 때 (m) — `Area::Line` 이 아닌 방향 투사체.
 const STRAIGHT_WIDTH: f32 = 0.6;
+/// 논타겟 근거리 기본 공격의 부채꼴 전체 각 (라디안, 120°) — [`Intent::Swing`](crate::Intent::Swing).
+pub const SWING_ANGLE: f32 = std::f32::consts::TAU / 3.0;
+/// 논타겟 근거리 기본 공격이 사거리에 더하는 몸 반경 (m) — 붙어 선 적의 몸이 사거리 끝에 걸쳐도 맞게.
+pub const SWING_REACH: f32 = 0.5;
 /// 스킬샷이 유닛에 닿는 몸 반지름 (m) — 길에서 폭의 반 + 이만큼 안이면 닿는다.
 const STRAIGHT_BODY: f32 = 0.4;
 
@@ -76,6 +80,10 @@ pub struct SimWorld {
     pub(crate) rng: Rng,
     /// 블록 규칙과 바뀐 칸 (`crate::block`).
     pub(crate) blocks: crate::block::Blocks,
+    /// 채집 — 캐는 중인 일과 캔 칸 (`crate::gather`).
+    pub(crate) harvests: crate::gather::Harvests,
+    /// NPC 없이 어디서나 쓰는 제작 표 — `Intent::Craft` 의 `npc` 가 자기 자신일 때.
+    hand_crafts: Vec<CraftId>,
     /// 날씨·바이옴 (`crate::weather`).
     pub(crate) weathers: HashMap<crate::weather::WeatherId, crate::weather::WeatherDef>,
     pub(crate) biomes: HashMap<crate::weather::BiomeId, crate::weather::BiomeDef>,
@@ -157,6 +165,8 @@ impl SimWorld {
             factions: FactionTable::default(),
             rng: Rng::new(0),
             blocks: crate::block::Blocks::default(),
+            harvests: crate::gather::Harvests::default(),
+            hand_crafts: Vec::new(),
             weathers: HashMap::new(),
             biomes: HashMap::new(),
             biome: None,
@@ -685,6 +695,17 @@ impl SimWorld {
         self.crafts.insert(id, def);
     }
 
+    /// NPC 없이 쓰는 제작 표 (설정 작업) — 플레이어가 `Intent::Craft { npc: 자기 자신 }` 으로 쓴다.
+    pub fn set_hand_crafts(&mut self, crafts: Vec<CraftId>) {
+        self.hand_crafts = crafts;
+    }
+
+    /// NPC 없이 쓰는 제작 표.
+    #[must_use]
+    pub fn hand_crafts(&self) -> &[CraftId] {
+        &self.hand_crafts
+    }
+
     #[must_use]
     pub fn craft_def(&self, id: CraftId) -> Option<&CraftDef> {
         self.crafts.get(&id)
@@ -787,9 +808,19 @@ impl SimWorld {
         times: u32,
         events: &mut Vec<Event>,
     ) -> Result<(), Rejection> {
-        self.near_npc(unit, npc)?;
-        if !self.services_of(npc).contains(&Service::Craft(craft)) {
-            return Err(Rejection::NoService);
+        // 손 제작 — `npc` 가 자기 자신이면 NPC 없이, 손 제작 표(`set_hand_crafts`)만.
+        if npc == unit {
+            if !self.hand_crafts.contains(&craft) {
+                return Err(Rejection::NoService);
+            }
+            if !self.unit(unit).is_some_and(Unit::is_alive) {
+                return Err(Rejection::Dead);
+            }
+        } else {
+            self.near_npc(unit, npc)?;
+            if !self.services_of(npc).contains(&Service::Craft(craft)) {
+                return Err(Rejection::NoService);
+            }
         }
         let r = self
             .crafts
@@ -2350,6 +2381,49 @@ impl SimWorld {
             combat::Aim::Unit => return Err(Rejection::NeedsAim),
             combat::Aim::Point | combat::Aim::Direction => {}
         }
+        self.cast_def(caster, skill, at, def, events)
+    }
+
+    /// 논타겟 기본 공격 — [`Intent::Swing`](crate::Intent::Swing). 기본 공격 스킬을 방향 조준으로 바꿔 쓴다:
+    /// 날아가는 스킬이면 직선 투사체, 아니면 앞 부채꼴. 효과는 그 스킬의 것 그대로(대상 → 판정 안의 적).
+    pub(crate) fn swing(
+        &mut self,
+        caster: Entity,
+        toward: Vec2,
+        events: &mut Vec<Event>,
+    ) -> Result<(), Rejection> {
+        let skill = self
+            .unit(caster)
+            .ok_or(Rejection::UnknownEntity)?
+            .def
+            .basic_attack
+            .ok_or(Rejection::UnknownSkill)?;
+        let mut def = self
+            .effective_skill(caster, skill)
+            .ok_or(Rejection::UnknownSkill)?;
+        def.aim = combat::Aim::Direction;
+        if !self.skill_projectiles.contains_key(&skill) {
+            def.area = combat::Area::Cone {
+                radius: def.range + SWING_REACH,
+                angle: SWING_ANGLE,
+            };
+        } else if !matches!(def.area, combat::Area::Line { .. }) {
+            def.area = combat::Area::Line {
+                width: STRAIGHT_WIDTH,
+            };
+        }
+        self.cast_def(caster, skill, toward, def, events)
+    }
+
+    /// 겨눈 스킬의 판정과 발동 — [`cast`](Self::cast)·[`swing`](Self::swing) 이 같이 쓴다. `def` 는 방향·지점 조준이다.
+    fn cast_def(
+        &mut self,
+        caster: Entity,
+        skill: SkillId,
+        at: Vec2,
+        def: combat::SkillDef,
+        events: &mut Vec<Event>,
+    ) -> Result<(), Rejection> {
         let a = self.unit(caster).ok_or(Rejection::UnknownEntity)?;
         if !a.is_alive() {
             return Err(Rejection::Dead);
@@ -3329,6 +3403,7 @@ impl SimWorld {
         let tick = dt;
         let dt = dt.as_secs_f32();
         self.step_projectiles(dt, events);
+        self.step_gathering(events);
         let tiles = &self.tiles;
         let platformer = self.platformer;
         for (entity, unit) in self.units.iter_mut().flatten() {

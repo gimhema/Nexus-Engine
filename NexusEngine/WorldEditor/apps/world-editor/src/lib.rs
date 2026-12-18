@@ -160,6 +160,15 @@ const ENV_YAW: &str = "NEXUS_YAW";
 /// 고정 줌 배율 (화면 px / 월드 m). 설정하면 자유 줌 대신 이 배율로 고정된다 — 게임 모드 확인용.
 const ENV_PIXELS_PER_METER: &str = "NEXUS_PIXELS_PER_METER";
 
+/// 다 캐서 시든 채집물의 색 — 거무스름하게 바래 다시 자랄 때까지 캘 수 없음을 보인다.
+const WITHERED_TINT: [f32; 4] = [0.42, 0.36, 0.30, 1.0];
+
+/// 플레이 줌 단계 (px/m) — 휠 · +/- 키가 이 사이를 오간다. 32 가 그림의 원래 배율(1:1)이고,
+/// 16·64 는 정수배라 도트가 또렷하다. 24·48 은 3D 장면을 보기 좋게 끼운 중간 단계(도트 그림은 조금 거칠다).
+const PLAY_ZOOM_STEPS: [f32; 5] = [16.0, 24.0, 32.0, 48.0, 64.0];
+/// 처음 단계 — 32 px/m.
+const PLAY_ZOOM_DEFAULT: usize = 2;
+
 /// 시작할 때 열 존 파일 경로.
 const ENV_ZONE: &str = "NEXUS_ZONE";
 
@@ -336,6 +345,10 @@ struct Editor {
     ///
     /// 게임 모드의 동작을 에디터에서 확인하기 위한 것이다 — S7 에서 플레이 모드의 기본이 된다.
     fixed_zoom: Option<f32>,
+    /// 플레이 줌 단계 — [`PLAY_ZOOM_STEPS`] 의 색인 (휠 · +/- 키). 플레이를 새로 켜도 유지한다.
+    play_zoom: usize,
+    /// 휠 노치가 한 단계에 못 미친 나머지 — 터치패드의 잘게 나뉜 스크롤을 모은다.
+    play_zoom_carry: f32,
     /// 진행 중인 플레이 (F5). 있으면 편집 대신 시뮬레이션을 보여 주고 조작한다.
     play: Option<PlaySession>,
     /// 버튼이 부르는 UI 스크립트 (P17) — 컴파일·상태 캐시.
@@ -417,6 +430,8 @@ impl Default for Editor {
             arrival: None,
             data: None,
             fixed_zoom: None,
+            play_zoom: PLAY_ZOOM_DEFAULT,
+            play_zoom_carry: 0.0,
             play: None,
             ui_scripts: ui_script::UiScripts::default(),
             zone_path: None,
@@ -1075,7 +1090,9 @@ impl Editor {
                 self.craft_shown = true;
             }
             (true, true, false) => {
-                if let Some(play) = self.play.as_mut() {
+                if let Some(play) = self.play.as_mut()
+                    && !play.close_hand_craft()
+                {
                     play.npc_back();
                 }
                 self.craft_shown = false;
@@ -1611,6 +1628,11 @@ impl Editor {
                     play.equip_picked_skill();
                 }
             }
+            Action::HandCraft => {
+                if let Some(play) = self.play.as_mut() {
+                    play.toggle_hand_craft();
+                }
+            }
             Action::Customize { class, level } => {
                 self.settle_creation();
                 let race = self
@@ -2010,6 +2032,18 @@ impl Editor {
     }
 
     /// 플레이 중의 UI 요청. 편집 요청(언두·추가·삭제·인스펙터)은 받지 않는다 — 플레이는 씬을 바꾸지 않는다.
+    /// 플레이 줌을 `steps` 단계 옮긴다 (양수 = 확대). 한 단계에 못 미친 휠은 모아 둔다.
+    fn step_play_zoom(&mut self, steps: f32) {
+        self.play_zoom_carry += steps;
+        let whole = self.play_zoom_carry.trunc();
+        if whole == 0.0 {
+            return;
+        }
+        self.play_zoom_carry -= whole;
+        let max = (PLAY_ZOOM_STEPS.len() - 1) as f32;
+        self.play_zoom = (self.play_zoom as f32 + whole).clamp(0.0, max) as usize;
+    }
+
     fn apply_play_actions(&mut self, actions: &UiActions, pointer: Option<PointerInput>) {
         // 위젯 편집기가 열려 있으면 뷰포트 클릭은 위젯을 고르고 끄는 데 쓴다 (P7) —
         // 편집 중에 클릭이 게임 명령(이동·공격)으로 새면 위젯을 잡을 수 없다.
@@ -2018,6 +2052,9 @@ impl Editor {
         // Esc — 일시정지 화면을 열고 닫는다 (레벨이 정한 화면). 없으면 아무 일도 없다.
         if actions.deselect {
             self.toggle_pause();
+        }
+        if actions.play_zoom != 0.0 {
+            self.step_play_zoom(actions.play_zoom);
         }
         let Some(session) = self.play.as_mut() else {
             return;
@@ -2065,6 +2102,9 @@ impl Editor {
         {
             if actions.dig {
                 session.dig_at(at);
+            }
+            if actions.basic_attack {
+                session.swing(at);
             }
             if actions.place {
                 session.place_at(at);
@@ -2143,8 +2183,10 @@ impl Editor {
             return;
         };
         self.camera.center = at;
-        self.camera
-            .set_pixels_per_meter(self.fixed_zoom.unwrap_or(Camera2d::PIXELS_PER_METER));
+        self.camera.set_pixels_per_meter(
+            self.fixed_zoom
+                .unwrap_or(PLAY_ZOOM_STEPS[self.play_zoom.min(PLAY_ZOOM_STEPS.len() - 1)]),
+        );
         if self.play.as_ref().is_some_and(|s| s.view().platformer()) {
             // 횡스크롤 — 존 경계(벽·바닥) 밖은 보여 주지 않는다. 땅 밑이 화면 절반을 먹지 않게.
             let (min, max) = self.camera.visible_bounds();
@@ -2229,6 +2271,11 @@ impl Editor {
         }
         if actions.toggle_traits {
             self.toggle_screen(TRAITS_SCREEN);
+        }
+        if actions.toggle_craft
+            && let Some(play) = self.play.as_mut()
+        {
+            play.toggle_hand_craft();
         }
         if actions.toggle_items {
             self.show_items = !self.show_items;
@@ -2562,6 +2609,12 @@ impl Editor {
                     play.dig_at(at);
                 }
             }
+            Step::Swing(at) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.swing(at);
+                }
+            }
+            Step::Zoom(steps) => self.step_play_zoom(steps),
             Step::Place(at, collision) => {
                 if let Some(play) = self.play.as_mut() {
                     play.set_collision(collision);
@@ -3087,6 +3140,9 @@ impl Editor {
                 &mut self.commands,
             );
         }
+        // 다 캐서 시든 채집물은 따로 어둡게 (`nexus_sim::gather`)
+        let split = play.split_withered(props_layer);
+        let props_layer = split.as_ref().map_or(props_layer, |(fresh, _)| fresh);
         terrain::build_props(
             props_layer,
             height_map,
@@ -3096,6 +3152,18 @@ impl Editor {
             elevate,
             &mut self.commands,
         );
+        if let Some((_, withered)) = &split {
+            terrain::build_props_tinted(
+                withered,
+                height_map,
+                &self.terrain,
+                &self.camera,
+                BIAS_PROP,
+                elevate,
+                WITHERED_TINT,
+                &mut self.commands,
+            );
+        }
         if let Some((_, props)) = &backdrop_layers {
             terrain::build_props(
                 props,

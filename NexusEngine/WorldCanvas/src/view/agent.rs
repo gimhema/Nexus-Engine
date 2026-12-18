@@ -290,15 +290,18 @@ fn with_context(prompt: &str, first: bool) -> String {
     )
 }
 
+/// Windows — `cmd /S /C "…"` 로 명령 줄을 그대로 넘긴다. 일반 인수로 넘기면 따옴표가 `\"` 로 바뀌어
+/// `cmd` 가 경로의 따옴표를 알아보지 못한다.
 #[cfg(windows)]
-fn shell(cmd: &str) -> Command {
+pub fn shell(cmd: &str) -> Command {
+    use std::os::windows::process::CommandExt;
     let mut c = Command::new("cmd");
-    c.args(["/C", cmd]);
+    c.args(["/S", "/C"]).raw_arg(format!("\"{cmd}\""));
     c
 }
 
 #[cfg(not(windows))]
-fn shell(cmd: &str) -> Command {
+pub fn shell(cmd: &str) -> Command {
     let mut c = Command::new("sh");
     c.args(["-c", cmd]);
     c

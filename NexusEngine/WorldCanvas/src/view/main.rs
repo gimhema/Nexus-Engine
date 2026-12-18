@@ -6,6 +6,7 @@
 //! ```text
 //! worldcanvas-view [폴더 또는 .canvas 파일]     (기본: sprites)
 //! worldcanvas-view --ref-score <모델> <레퍼런스> [차이그림폴더]   (창 없이 실루엣 비교)
+//! worldcanvas-view --history <모델>                                (변경 기록 표)
 //! ```
 //!
 //! 자동 확인용 환경 변수 (WorldEditor 의 `NEXUS_SCREENSHOT` 과 같은 방식):
@@ -25,6 +26,10 @@
 //! | `WORLDCANVAS_TURNTABLE=dir` | 3D 탭에서 8방향(30°)+얼굴 확대 PNG 를 한 번에 저장하고 종료 |
 //! | `WORLDCANVAS_CLEAN=1` | 3D 탭에서 사이드바·툴바를 숨겨 순수 뷰포트만 표시 |
 //! | `WORLDCANVAS_REF=그림` · `WORLDCANVAS_REF_DIR=SE` · `WORLDCANVAS_REF_MODE=diff` | 3D 탭 레퍼런스 겹쳐 보기로 시작 |
+//! | `WORLDCANVAS_HISTORY=1` · `WORLDCANVAS_HISTORY_VIEW=3` | 3D 탭 변경 기록 패널을 열고 시작 / 그 버전을 보기로 연다 |
+//! | `WORLDCANVAS_SKETCH=0.4,0.2 0.5,0.3:메모;…` | 3D 탭에 스케치 선을 그리고 시작 (`WORLDCANVAS_PINS_SEND=1` 과 함께 바로 보내기) |
+//! | `WORLDCANVAS_IMAGEGEN_CMD=명령` | 이미지 생성 명령 (`{prompt_file}` `{out}` `{input}`, 환경 변수 `WC_*`) — 키는 그 명령이 환경에서 읽는다 |
+//! | `WORLDCANVAS_IMAGEGEN=1` · `WORLDCANVAS_IMAGEGEN_PROMPT=…` · `WORLDCANVAS_IMAGEGEN_AUTO=view\|ref\|none` | 생성 패널을 열고 / 프롬프트를 채우고 / 처음 한 번 자동 생성 |
 //! | `WORLDCANVAS_PINS=0.5,0.3:메모;…` | 3D 탭 뷰 비율 좌표에 주석 핀을 꽂고 시작 (`WORLDCANVAS_PINS_SEND=1` 이면 바로 입력창으로 보낸다) |
 //! | `WORLDCANVAS_BG=white\|light\|dark` | 초기 배경색 |
 //! | `WORLDCANVAS_SIZE=WxH` | 창 초기 크기 (예: `720x900`) |
@@ -34,6 +39,8 @@
 
 mod agent;
 mod chat;
+mod history;
+mod imagegen;
 mod model3d;
 mod refimg;
 mod render3d;
@@ -91,6 +98,26 @@ fn main() -> eframe::Result {
         };
         std::process::exit(code);
     }
+    // `worldcanvas-view --history 모델` — 변경 기록 표.
+    if args.get(1).is_some_and(|a| a == "--history") {
+        let Some(m) = args.get(2) else {
+            eprintln!("사용법: worldcanvas-view --history <모델>");
+            std::process::exit(2);
+        };
+        let dir = history::dir_for(&std::env::current_dir().unwrap_or_default(), Path::new(m));
+        let entries = history::load(&dir);
+        if entries.is_empty() {
+            println!("{m}: 기록 없음 ({})", dir.display());
+        }
+        let now = history::now();
+        for (i, e) in entries.iter().enumerate() {
+            println!("{}", history::line(e, i.checked_sub(1).map(|p| &entries[p]), now));
+        }
+        if !entries.is_empty() {
+            println!("원본: {}", dir.display());
+        }
+        std::process::exit(0);
+    }
     let target = std::env::args()
         .nth(1)
         .map_or_else(|| PathBuf::from("sprites"), PathBuf::from);
@@ -123,29 +150,19 @@ fn main() -> eframe::Result {
 
 /// 레퍼런스 실루엣 비교 (창 없음). 시트면 8방향 전부, 한 장이면 정면(S).
 /// 자세: `idle` 클립 0초 (없으면 기본 자세). 출력 폴더를 주면 방향마다 차이 그림을 남긴다.
+/// `.model.ron` 이면 변경 기록에 버전과 점수를 남긴다 (내용이 같으면 점수만 갱신).
 fn ref_score(model_path: &Path, ref_path: &Path, out: Option<&Path>) -> Result<(), String> {
     let model = model3d::load(model_path)?;
     let img = refimg::RefImage::load(ref_path)?;
-    let clip = model.clips.iter().position(|c| c.name == "idle");
-    let pose = model.pose(clip, 0.0);
-    let morph = view3d::base_morph(&model, &pose);
-    let dirs: Vec<usize> = if img.is_sheet() {
-        (0..8).collect()
-    } else {
-        vec![0]
-    };
+    let results = refimg::score_all(&model, &img);
+    if results.is_empty() {
+        return Err("레퍼런스에서 실루엣을 찾지 못함".into());
+    }
     let mut total = 0.0;
-    for &d in &dirs {
-        let (name, yaw, pitch) = refimg::SHEET_DIRS[d];
-        let crop = img.crop(img.cell(d));
-        let mask = refimg::silhouette(&crop);
-        let tris = refimg::project_model(&model, &pose, &morph, yaw, pitch);
-        let Some(c) = refimg::compare(&mask, &tris) else {
-            println!("{name}: 실루엣을 찾지 못함");
-            continue;
-        };
+    for r in &results {
+        let (name, c, crop) = (r.name, &r.cmp, &r.crop);
         total += c.iou;
-        println!("{}", refimg::summary(name, &c));
+        println!("{}", refimg::summary(name, c));
         if let Some(dir) = out {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             let mut o = Rgba8::new(c.w as u32, c.h as u32);
@@ -168,9 +185,30 @@ fn ref_score(model_path: &Path, ref_path: &Path, out: Option<&Path>) -> Result<(
     }
     println!(
         "평균 실루엣 일치 {:.1}% ({}방향)",
-        total / dirs.len() as f32 * 100.0,
-        dirs.len()
+        total / results.len() as f32 * 100.0,
+        results.len()
     );
+    if model_path.to_string_lossy().ends_with(".model.ron")
+        && let Ok(text) = std::fs::read_to_string(model_path)
+    {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let dir = history::dir_for(&cwd, model_path);
+        let reference = ref_path.display().to_string().replace('\\', "/");
+        let made = history::record(&dir, &text, "", "ref-score").map_err(|e| e.to_string())?;
+        let scores = results.iter().map(|r| (r.name.to_owned(), r.cmp.iou)).collect();
+        let _ = history::set_reference(&dir, &reference);
+        if let Some(v) = history::set_scores(&dir, &history::hash(&text), &reference, scores, true)
+            .map_err(|e| e.to_string())?
+        {
+            let entries = history::load(&dir);
+            let i = entries.iter().position(|e| e.v == v).unwrap_or(0);
+            println!(
+                "기록 {}: {}",
+                if made.is_some() { "새 버전" } else { "점수 갱신" },
+                history::line(&entries[i], i.checked_sub(1).map(|p| &entries[p]), history::now())
+            );
+        }
+    }
     Ok(())
 }
 
@@ -324,7 +362,36 @@ struct Viewer {
     view3d: view3d::View3d,
     /// 스크린샷을 기다리는 3D 주석.
     annotation: Option<view3d::AnnotationRequest>,
+    hist: HistState,
 }
+
+/// 변경 기록 — 새 버전 남기기 · 백그라운드 채점 · 썸네일.
+#[derive(Default)]
+struct HistState {
+    /// 대화 내역 중 이미 버전에 붙인 곳.
+    prompt_mark: usize,
+    /// 지금 모델 (경로, 모델, 내용 해시) — 채점할 때 쓴다.
+    current: Option<(PathBuf, Arc<model3d::Model>, String)>,
+    /// 채점 중 — (기록 폴더, 해시) 와 결과 받는 곳.
+    scoring: Option<(PathBuf, String, std::sync::mpsc::Receiver<ScoreResult>)>,
+    /// 마지막으로 채점을 시작한 (해시, 레퍼런스) — 같은 조합은 다시 하지 않는다.
+    scored: Option<(String, String)>,
+    /// 썸네일을 찍을 버전 (기록 폴더, 버전, 남은 프레임).
+    thumb: Option<(PathBuf, u32, u32)>,
+    /// 찍어 달라고 한 썸네일.
+    thumb_pending: Option<(PathBuf, u32)>,
+}
+
+/// 백그라운드 채점 결과 — (레퍼런스, 방향별 점수).
+type ScoreResult = Result<(String, Vec<(String, f32)>), String>;
+
+/// 변경 기록 썸네일 캡처 표시 (`egui::UserData`).
+#[derive(Debug)]
+struct HistoryShot;
+
+/// 이미지 생성 참고 그림(3D 뷰) 캡처 표시 — 생성 프롬프트를 담는다.
+#[derive(Debug)]
+struct GenShot(String);
 
 impl Viewer {
     fn new(target: PathBuf) -> Self {
@@ -376,6 +443,7 @@ impl Viewer {
             chat: chat::Chat::new(),
             view3d: view3d::View3d::new(),
             annotation: None,
+            hist: HistState::default(),
         };
         v.rescan();
         if let Some(want) = env("WORLDCANVAS_SELECT")
@@ -570,6 +638,220 @@ impl Viewer {
         };
         self.chat
             .append_input(&req.text.replace("{shot}", &shot_text));
+    }
+
+    /// 이미지 생성 — 진행 확인, 3D 뷰를 참고 그림으로 쓰면 레퍼런스·핀을 숨기고 찍어 넘긴다. 진행 중이면 true.
+    fn handle_imagegen(&mut self, ctx: &egui::Context) -> bool {
+        let running = self.view3d.poll_generation();
+        if let Some(prompt) = self.view3d.take_gen_shot() {
+            self.view3d.capture_clean = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+                GenShot(prompt),
+            )));
+            return true;
+        }
+        let shot = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot {
+                    image, user_data, ..
+                } => user_data
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.downcast_ref::<GenShot>())
+                    .map(|g| (image.clone(), g.0.clone())),
+                _ => None,
+            })
+        });
+        let Some((image, prompt)) = shot else {
+            return running;
+        };
+        self.view3d.capture_clean = false;
+        let Some(rect) = self.view3d.view_rect() else {
+            return running;
+        };
+        let ppp = ctx.pixels_per_point();
+        let [w, h] = image.size;
+        let x0 = ((rect.left() * ppp).max(0.0) as usize).min(w);
+        let y0 = ((rect.top() * ppp).max(0.0) as usize).min(h);
+        let x1 = ((rect.right() * ppp).max(0.0) as usize).clamp(x0, w);
+        let y1 = ((rect.bottom() * ppp).max(0.0) as usize).clamp(y0, h);
+        let mut out = Rgba8::new((x1 - x0) as u32, (y1 - y0) as u32);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                out.put((x - x0) as u32, (y - y0) as u32, image.pixels[y * w + x].to_array());
+            }
+        }
+        let path = self
+            .chat
+            .workdir()
+            .join(".session")
+            .join("imagegen")
+            .join(format!("{}-view.png", history::now()));
+        let saved = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .map_err(|e| e.to_string())
+            .and_then(|()| export::encode_png(&out).map_err(|e| e.to_string()))
+            .and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
+        match saved {
+            Ok(()) => self.view3d.start_generation(&prompt, Some(&path)),
+            Err(e) => {
+                eprintln!("참고 그림 저장 실패 — {e}");
+                self.view3d.start_generation(&prompt, None);
+            }
+        }
+        true
+    }
+
+    /// 변경 기록 — 새로 읽힌 원본을 버전으로 남기고, 최신 버전을 채점하고, 썸네일을 찍는다.
+    fn handle_history(&mut self, ctx: &egui::Context) {
+        let workdir = self.chat.workdir().to_owned();
+        // 1. 새 버전.
+        if let Some((path, model)) = self.view3d.take_loaded() {
+            let restored = self.view3d.take_restored();
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let dir = history::dir_for(&workdir, &path);
+                let (prompt, mark) = self.chat.last_prompt_since(self.hist.prompt_mark);
+                let source = restored.map_or_else(|| "뷰어".to_owned(), |v| format!("되돌림 v{v}"));
+                match history::record(&dir, &text, &prompt, &source) {
+                    Ok(Some(e)) => {
+                        self.hist.prompt_mark = mark;
+                        self.hist.thumb = Some((dir.clone(), e.v, 8));
+                        self.view3d.history_changed();
+                    }
+                    // 같은 내용 — `--ref-score` 가 남긴 버전처럼 썸네일이 없으면 지금 찍어 둔다.
+                    Ok(None) => {
+                        if let Some(last) = history::load(&dir).last()
+                            && !history::thumb_path(&dir, last.v).exists()
+                        {
+                            self.hist.thumb = Some((dir.clone(), last.v, 8));
+                        }
+                    }
+                    Err(e) => eprintln!("변경 기록 실패 — {}: {e}", dir.display()),
+                }
+                self.hist.current = Some((path, model, history::hash(&text)));
+            }
+        }
+        // 2. 채점 결과.
+        if let Some((dir, hash, rx)) = &self.hist.scoring
+            && let Ok(result) = rx.try_recv()
+        {
+            match result {
+                Ok((reference, scores)) => {
+                    if let Err(e) = history::set_scores(dir, hash, &reference, scores, false) {
+                        eprintln!("점수 기록 실패 — {e}");
+                    }
+                    self.view3d.history_changed();
+                }
+                Err(e) => eprintln!("채점 실패 — {e}"),
+            }
+            self.hist.scoring = None;
+        }
+        // 3. 최신 버전이 지금 레퍼런스로 채점되지 않았으면 백그라운드에서 채점한다.
+        if self.hist.scoring.is_none()
+            && let Some((path, model, hash)) = &self.hist.current
+            && self.view3d.selected_path().as_ref() == Some(path)
+        {
+            let dir = history::dir_for(&workdir, path);
+            // 기준 레퍼런스(ref.txt)가 있으면 그것으로만 — 겹쳐 보는 그림을 바꿔도 점수 기준은 그대로다.
+            let stored = history::reference(&dir);
+            let reference = stored.clone().or_else(|| {
+                self.view3d
+                    .reference_path()
+                    .map(|p| p.display().to_string().replace('\\', "/"))
+            });
+            if let Some(reference) = reference
+                && self.hist.scored.as_ref() != Some(&(hash.clone(), reference.clone()))
+            {
+                if stored.is_none() {
+                    let _ = history::set_reference(&dir, &reference);
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                let model = model.clone();
+                let r = reference.clone();
+                std::thread::spawn(move || {
+                    let result = refimg::RefImage::load(Path::new(&r)).map(|img| {
+                        let scores = refimg::score_all(&model, &img)
+                            .into_iter()
+                            .map(|s| (s.name.to_owned(), s.cmp.iou))
+                            .collect();
+                        (r, scores)
+                    });
+                    let _ = tx.send(result);
+                });
+                self.hist.scored = Some((hash.clone(), reference));
+                self.hist.scoring = Some((dir, hash.clone(), rx));
+            }
+        }
+        // 4. 썸네일 — 새 모델이 몇 프레임 그려진 뒤 3D 뷰를 찍는다.
+        if self.annotation.is_none()
+            && self.hist.thumb_pending.is_none()
+            && let Some((dir, v, wait)) = self.hist.thumb.take()
+        {
+            // 찍기 몇 프레임 전부터 레퍼런스·핀을 숨겨 모델만 담는다.
+            self.view3d.capture_clean = wait <= 3;
+            if self.view3d.previewing() {
+                // 예전 버전을 보는 중이면 그 그림이 찍히므로, 현재로 돌아올 때까지 미룬다.
+                self.view3d.capture_clean = false;
+                self.hist.thumb = Some((dir, v, 4));
+            } else if wait > 0 {
+                self.hist.thumb = Some((dir, v, wait - 1));
+            } else if self.tab == Tab::Model {
+                self.hist.thumb_pending = Some((dir, v));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+                    HistoryShot,
+                )));
+            } else {
+                // 3D 탭을 떠났다 — 이번 썸네일은 건너뛴다.
+                self.view3d.capture_clean = false;
+            }
+        }
+        if self.hist.thumb_pending.is_some() {
+            let shot = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot {
+                        image, user_data, ..
+                    } if user_data.data.as_ref().is_some_and(|d| d.is::<HistoryShot>()) => {
+                        Some(image.clone())
+                    }
+                    _ => None,
+                })
+            });
+            if let (Some(image), Some(rect)) = (shot, self.view3d.view_rect())
+                && let Some((dir, v)) = self.hist.thumb_pending.take()
+            {
+                let ppp = ctx.pixels_per_point();
+                let [w, h] = image.size;
+                let x0 = ((rect.left() * ppp).max(0.0) as usize).min(w);
+                let y0 = ((rect.top() * ppp).max(0.0) as usize).min(h);
+                let x1 = ((rect.right() * ppp).max(0.0) as usize).clamp(x0, w);
+                let y1 = ((rect.bottom() * ppp).max(0.0) as usize).clamp(y0, h);
+                // 세로 240 픽셀로 줄인다.
+                let scale = ((y1 - y0) as f32 / 240.0).max(1.0);
+                let (tw, th) = (
+                    (((x1 - x0) as f32 / scale) as u32).max(1),
+                    (((y1 - y0) as f32 / scale) as u32).max(1),
+                );
+                let mut out = Rgba8::new(tw, th);
+                for ty in 0..th {
+                    for tx in 0..tw {
+                        let sx = x0 + ((tx as f32 + 0.5) * scale) as usize;
+                        let sy = y0 + ((ty as f32 + 0.5) * scale) as usize;
+                        let px = image.pixels[sy.min(h - 1) * w + sx.min(w - 1)];
+                        out.put(tx, ty, px.to_array());
+                    }
+                }
+                self.view3d.capture_clean = false;
+                let path = history::thumb_path(&dir, v);
+                match export::encode_png(&out)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => self.view3d.history_changed(),
+                    Err(e) => eprintln!("썸네일 실패 — {e}"),
+                }
+            }
+        }
     }
 
     fn handle_turntable(&mut self, ctx: &egui::Context) {
@@ -863,11 +1145,17 @@ impl eframe::App for Viewer {
         self.handle_screenshot(&ctx);
         self.handle_turntable(&ctx);
         self.handle_annotation(&ctx);
+        self.handle_history(&ctx);
+        let generating = self.handle_imagegen(&ctx);
         // 재생 중이 아니어도 파일 감시는 계속한다.
         if self.playing
             || self.screenshot.is_some()
             || self.turntable.is_some()
             || self.annotation.is_some()
+            || self.hist.scoring.is_some()
+            || self.hist.thumb.is_some()
+            || self.hist.thumb_pending.is_some()
+            || generating
             || busy
         {
             ctx.request_repaint();
@@ -1177,10 +1465,12 @@ fn show_over(
     rect
 }
 
-/// 3D 주석 보내기가 요청한 캡처인가 — 자동 확인용 캡처는 이것을 건너뛴다.
+/// 주석 보내기·변경 기록 썸네일이 요청한 캡처인가 — 자동 확인용 캡처는 이것을 건너뛴다.
 fn is_annotation_shot(user_data: &egui::UserData) -> bool {
     user_data
         .data
         .as_ref()
-        .is_some_and(|d| d.is::<view3d::AnnotationShot>())
+        .is_some_and(|d| {
+            d.is::<view3d::AnnotationShot>() || d.is::<HistoryShot>() || d.is::<GenShot>()
+        })
 }

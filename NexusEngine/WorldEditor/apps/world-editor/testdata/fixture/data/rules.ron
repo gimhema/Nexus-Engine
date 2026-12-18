@@ -71,6 +71,30 @@
         15: (range: 6.0, cooldown_ms: 6000, mp_cost: 20, aim: Point, area: Circle(radius: 2.0), effects: [Damage(to: Enemies, power: "1600 + str * 10")], classes: [1, 2]),
         // 수호의 외침 — 자신에게 수호(방어 +6, 30초). 마커 없이 바로 (즉발 버프).
         16: (range: 0.0, cooldown_ms: 15000, mp_cost: 10, aim: Caster, effects: [Buff(to: Caster, id: 2)]),
+        // 서리 탄 — 마법사 기본 원거리. 직선으로 날아가 피해와 둔화(버프 3).
+        17: (range: 7.0, cooldown_ms: 2400, mp_cost: 10, projectile_speed: 14, aim: Direction, area: Line(width: 0.7), effects: [Damage(to: Enemies, power: "1200 + int * 18"), Buff(to: Enemies, id: 3)], classes: [2]),
+        // 화염 폭발 — 마법사 지점 광역(반지름 2.5m). 마도서(3003)로 습득.
+        18: (range: 6.5, cooldown_ms: 7000, mp_cost: 28, aim: Point, area: Circle(radius: 2.5), effects: [Damage(to: Enemies, power: "1800 + int * 25")], classes: [2]),
+        // 명상 — 마법사 자신 버프(집중: MP 재생 +4, 최대 MP +20, 20초).
+        19: (range: 0.0, cooldown_ms: 25000, mp_cost: 0, aim: Caster, effects: [Buff(to: Caster, id: 7)], classes: [2]),
+        // 부채꼴 사격 — 궁수 기본 광역. 전방 5.5m 60도 부채꼴의 적 모두.
+        20: (range: 5.5, cooldown_ms: 3500, mp_cost: 14, aim: Direction, area: Cone(radius: 5.5, angle: 60.0), effects: [Damage(to: Enemies, power: "1100 + agi * 15")], classes: [3]),
+        // 독시 — 궁수 직선 투사체. 피해와 독(버프 1). 비급(3004)으로 습득.
+        21: (range: 7.5, cooldown_ms: 4000, mp_cost: 12, projectile_speed: 18, aim: Direction, area: Line(width: 0.6), effects: [Damage(to: Enemies, power: "1050 + agi * 12"), Buff(to: Enemies, id: 1)], classes: [3]),
+        // 질풍 걸음 — 궁수 자신 버프(신속: 이동속도 +25%, 15초).
+        22: (range: 0.0, cooldown_ms: 20000, mp_cost: 12, aim: Caster, effects: [Buff(to: Caster, id: 4)], classes: [3]),
+        // 충격 강타 — 전사 전방 부채꼴(2.6m, 80도) 피해 + 기절(버프 8). 비급(3005)으로 습득.
+        23: (range: 2.6, cooldown_ms: 8000, mp_cost: 18, aim: Direction, area: Cone(radius: 2.6, angle: 80.0), effects: [Damage(to: Enemies, power: "1500 + str * 15"), Buff(to: Enemies, id: 8)], classes: [1]),
+        // 전투 함성 — 전사 자신 버프(분노: 공격 +6, 12초). 교본(3006)으로 습득.
+        24: (range: 0.0, cooldown_ms: 18000, mp_cost: 15, aim: Caster, effects: [Buff(to: Caster, id: 6)], classes: [1]),
+        // 서리 폭풍 — 조합(스킬 17 + 화염구). 지점 광역(반지름 2.4m) 피해 + 둔화(버프 3).
+        25: (range: 6.5, cooldown_ms: 8000, mp_cost: 26, aim: Point, area: Circle(radius: 2.4), effects: [Damage(to: Enemies, power: "1600 + int * 22"), Buff(to: Enemies, id: 3)]),
+        // 맹독 돌풍 — 조합(돌풍 베기 + 스킬 21). 전방 부채꼴(4.0m, 90도) 피해 + 독(버프 1).
+        26: (range: 4.0, cooldown_ms: 7000, mp_cost: 24, aim: Direction, area: Cone(radius: 4.0, angle: 90.0), effects: [Damage(to: Enemies, power: "1550 + agi * 18"), Buff(to: Enemies, id: 1)]),
+        // 기본 공격 — 직업의 basic_attack. A 키를 누르면 대상 없이 커서 쪽으로 쓴다:
+        // 날아가는 스킬(projectile_speed)은 곧은 투사체, 아니면 앞 120° 부채꼴 휘두르기(사거리 + 0.5m).
+        27: (range: 7.0, cooldown_ms: 1000, damage_mult: 0.9, projectile_speed: 15),  // 마력 탄 — 마법사 기본 공격
+        28: (range: 8.0, cooldown_ms: 900, damage_mult: 1.0, projectile_speed: 20),   // 궁수 기본 공격 — 곧게 쏜다
     },
 
     // 버프·상태이상 (R2b) — 수치는 파생 스탯에 더해지고, 같은 버프를 다시 걸면 시간만 다시 잰다.
@@ -78,6 +102,12 @@
     buffs: {
         1: (duration_ms: 6000, tick_ms: 1000, tick_hp: -4),  // 독
         2: (duration_ms: 30000, defense: 6),                 // 수호
+        3: (duration_ms: 4000, move_pct: -35),               // 둔화 (서리)
+        4: (duration_ms: 15000, move_pct: 25),               // 신속
+        5: (duration_ms: 8000, tick_ms: 1000, tick_hp: 10),  // 재생
+        6: (duration_ms: 12000, attack: 6),                  // 분노 (전투 함성)
+        7: (duration_ms: 20000, max_mp: 20, mp_regen: 4),    // 집중 (명상)
+        8: (duration_ms: 1500, stun: true),                  // 기절
     },
 
     items: {
@@ -85,6 +115,11 @@
         501: Consumable(heal: 60, max_stack: 20, value: 40),   // 빨간 포션
         502: Consumable(heal: 0, mana: 40, max_stack: 20, value: 50),   // 파란 포션
         504: Consumable(heal: 0, max_stack: 20, value: 40, buff: Some(2)),   // 수호 물약 — 슬라임 왕 대비
+        509: Consumable(heal: 150, max_stack: 20, value: 110),               // 상급 빨간 포션
+        505: Consumable(heal: 0, mana: 100, max_stack: 20, value: 120),      // 상급 파란 포션
+        506: Consumable(heal: 0, max_stack: 10, value: 65, buff: Some(4)),   // 신속의 영약
+        507: Consumable(heal: 0, max_stack: 10, value: 75, buff: Some(6)),   // 힘의 물약
+        508: Consumable(heal: 20, max_stack: 15, value: 85, buff: Some(5)),  // 재생 물약
         909: Consumable(heal: 15, max_stack: 99, value: 6),   // 젤리
         // 장비는 기본 스탯 보너스(stats)와 입을 수 있는 직업(classes, 비우면 누구나)을 가질 수 있다 (R2).
         1101: Equipment(slot: Weapon, attack: 12, defense: 0, classes: [1, 3], value: 200),  // 숏소드 — 마법사는 못 든다
@@ -111,9 +146,21 @@
         2501: Equipment(slot: Hand, attack: 0, defense: 1, value: 90),  // 흰 장갑
         2502: Equipment(slot: Hand, attack: 0, defense: 1, value: 60),  // 가죽 장갑
         2503: Equipment(slot: Hand, attack: 1, defense: 3, value: 260),  // 건틀릿
+        // 장신구 (1 = 목걸이, 2 = 반지, 3 = 귀걸이) — 채집·몬스터 재료로 제작하거나 드롭.
+        2601: Equipment(slot: Accessory(1), attack: 0, defense: 2, stats: {"vit": 1}, value: 90),   // 나무 목걸이
+        2602: Equipment(slot: Accessory(1), attack: 0, defense: 3, stats: {"int": 3}, value: 260),  // 서리 수정 목걸이
+        2603: Equipment(slot: Accessory(2), attack: 3, defense: 0, stats: {"str": 2}, value: 220),  // 송곳니 반지
+        2604: Equipment(slot: Accessory(2), attack: 4, defense: 0, stats: {"int": 2}, value: 280),  // 불꽃 반지
+        2605: Equipment(slot: Accessory(3), attack: 1, defense: 1, stats: {"agi": 2}, value: 200),  // 바람 귀걸이
+        2606: Equipment(slot: Accessory(3), attack: 0, defense: 4, stats: {"vit": 2}, value: 300),  // 이끼 수호 귀걸이
         // 스킬북 (R3) — 쓰면 그 스킬을 배운다 / 한 레벨 올린다. 드롭 표·상점에 실으면 그것이 습득 경로다.
         3001: SkillBook(skill: 7, max_stack: 5, value: 300),   // 회오리 베기 비급 — 전사는 이미 가졌다
         3002: SkillBook(skill: 9, max_stack: 5, value: 800),   // 화염구 마도서 — 상점 1 이 판다
+        3003: SkillBook(skill: 18, max_stack: 5, value: 700),  // 화염 폭발 마도서
+        3004: SkillBook(skill: 21, max_stack: 5, value: 500),  // 독시 비급
+        3005: SkillBook(skill: 23, max_stack: 5, value: 600),  // 충격 강타 비급
+        3006: SkillBook(skill: 24, max_stack: 5, value: 450),  // 전투 함성 교본
+        3007: SkillBook(skill: 14, max_stack: 5, value: 500),  // 바람 칼날 비급
         // 블록 아이템 — 부수면 떨어지고 E 로 놓는다 (blocks). 재료는 쓸 수 없는 제작 재료.
         4001: Block(block: 1, max_stack: 99, value: 1),   // 흙 블록
         4002: Block(block: 2, max_stack: 99, value: 3),   // 나무 판자
@@ -123,6 +170,11 @@
         921: Material(max_stack: 99, value: 2),   // 풀
         922: Material(max_stack: 99, value: 3),   // 가문비 통나무
         923: Material(max_stack: 99, value: 4),   // 얼음 결정
+        // 몬스터 드롭 재료 — 장신구 제작에 쓴다.
+        911: Material(max_stack: 99, value: 12),  // 늑대 송곳니 (서리 늑대)
+        912: Material(max_stack: 99, value: 15),  // 불꽃 잔재 (화염 임프)
+        913: Material(max_stack: 99, value: 10),  // 낡은 뼈 (해골 전사)
+        914: Material(max_stack: 99, value: 35),  // 이끼 핵 (이끼 바위 골렘)
     },
 
     // 드롭 테이블 — 줄마다 따로 굴린다.
@@ -134,10 +186,44 @@
         22: [(item: 921, count: 1, chance_per_mille: 1000)],
         23: [(item: 922, count: 2, chance_per_mille: 1000)],
         24: [(item: 923, count: 1, chance_per_mille: 1000), (item: 910, count: 1, chance_per_mille: 300)],
+        25: [(item: 922, count: 2, chance_per_mille: 1000), (item: 921, count: 1, chance_per_mille: 250)],
+        26: [(item: 910, count: 2, chance_per_mille: 1000), (item: 923, count: 1, chance_per_mille: 80)],
         1: [
             (item: 909, count: 1, chance_per_mille: 800),
             (item: 501, count: 1, chance_per_mille: 250),
             (item: 2101, count: 1, chance_per_mille: 150),
+        ],
+        // 해골 전사 (161)
+        11: [
+            (item: 913, count: 1, chance_per_mille: 750),
+            (item: 501, count: 1, chance_per_mille: 300),
+            (item: 1101, count: 1, chance_per_mille: 80),
+        ],
+        // 서리 늑대 (162)
+        12: [
+            (item: 911, count: 1, chance_per_mille: 700),
+            (item: 923, count: 1, chance_per_mille: 400),
+            (item: 506, count: 1, chance_per_mille: 120),
+        ],
+        // 화염 임프 (163)
+        13: [
+            (item: 912, count: 1, chance_per_mille: 750),
+            (item: 502, count: 1, chance_per_mille: 350),
+            (item: 3003, count: 1, chance_per_mille: 60),
+        ],
+        // 이끼 바위 골렘 (164)
+        14: [
+            (item: 914, count: 1, chance_per_mille: 600),
+            (item: 910, count: 2, chance_per_mille: 900),
+            (item: 504, count: 1, chance_per_mille: 350),
+        ],
+        // 보스 — 슬라임 왕 (104) · 들판의 거대 슬라임 (130)
+        15: [
+            (item: 909, count: 5, chance_per_mille: 1000),
+            (item: 509, count: 1, chance_per_mille: 800),
+            (item: 508, count: 1, chance_per_mille: 500),
+            (item: 2603, count: 1, chance_per_mille: 250),
+            (item: 3005, count: 1, chance_per_mille: 200),
         ],
     },
 
@@ -281,7 +367,7 @@
             aggro_range: 7.0,
             leash_range: 20.0,
             basic_attack: Some(10),
-            loot: Some(1),
+            loot: Some(15),
             exp_reward: 400,
             bounty: 100,
         ),
@@ -313,7 +399,7 @@
             aggro_range: 7.0,
             leash_range: 16.0,
             basic_attack: Some(3),
-            loot: Some(1),
+            loot: Some(11),
             exp_reward: 150,
             respawn_ms: 15000,
             bounty: 30,
@@ -329,7 +415,7 @@
             aggro_range: 10.0,
             leash_range: 20.0,
             basic_attack: Some(2),
-            loot: Some(1),
+            loot: Some(12),
             exp_reward: 130,
             respawn_ms: 15000,
             bounty: 25,
@@ -345,7 +431,7 @@
             aggro_range: 9.0,
             leash_range: 18.0,
             basic_attack: Some(12),
-            loot: Some(1),
+            loot: Some(13),
             exp_reward: 120,
             respawn_ms: 15000,
             bounty: 25,
@@ -361,7 +447,7 @@
             aggro_range: 6.0,
             leash_range: 14.0,
             basic_attack: Some(13),
-            loot: Some(1),
+            loot: Some(14),
             exp_reward: 350,
             respawn_ms: 30000,
             bounty: 80,
@@ -378,7 +464,7 @@
             aggro_range: 9.0,
             leash_range: 24.0,
             basic_attack: Some(2),
-            loot: Some(1),
+            loot: Some(15),
             exp_reward: 600,
             bounty: 150,
             breaks_built: true,
@@ -470,6 +556,18 @@
                 (item: 2405, price: 7),
                 (item: 2501, price: 135),
                 (item: 2503, price: 390),
+                // 추가 소모품·장신구·스킬북
+                (item: 509, price: 150),
+                (item: 505, price: 170),
+                (item: 506, price: 95),
+                (item: 507, price: 110),
+                (item: 508, price: 120),
+                (item: 2601, price: 140),
+                (item: 3003, price: 900),
+                (item: 3004, price: 650),
+                (item: 3005, price: 780),
+                (item: 3006, price: 580),
+                (item: 3007, price: 650),
             ],
             buy_rate: 500,
         ),
@@ -484,9 +582,31 @@
                 (inputs: [(item: 909, count: 10)], output: 1101, requires: Level(cmp: Ge, value: 3)),
                 // 흙 블록 4 → 나무 판자 2 (샌드박스).
                 (inputs: [(item: 4001, count: 4)], output: 4002, count: 2),
+                // 포션·장신구 제작 (채집·몬스터 재료 활용)
+                (inputs: [(item: 921, count: 4), (item: 909, count: 2)], fee: 15, output: 508),
+                (inputs: [(item: 501, count: 2), (item: 921, count: 3)], fee: 25, output: 509),
+                (inputs: [(item: 920, count: 3), (item: 921, count: 2)], fee: 20, output: 2601),
+                (inputs: [(item: 923, count: 4), (item: 922, count: 2)], fee: 60, output: 2602),
+                (inputs: [(item: 911, count: 4), (item: 910, count: 3)], fee: 50, output: 2603),
+                (inputs: [(item: 912, count: 4), (item: 910, count: 3)], fee: 70, output: 2604),
+                (inputs: [(item: 913, count: 3), (item: 921, count: 3)], fee: 45, output: 2605),
+                (inputs: [(item: 914, count: 2), (item: 910, count: 5)], fee: 80, output: 2606),
+            ],
+        ),
+        // 손 제작 — hand_crafts 에 적힌 표는 NPC 없이 어디서나 B 키(HUD 「제작」)로 연다. 수수료 없이 채집 재료로.
+        3: (
+            recipes: [
+                (inputs: [(item: 920, count: 2)], output: 4002, count: 3),                    // 통나무 → 나무 판자 3
+                (inputs: [(item: 922, count: 2)], output: 4002, count: 3),                    // 가문비 통나무 → 나무 판자 3
+                (inputs: [(item: 921, count: 3), (item: 909, count: 1)], output: 501),         // 풀 3 + 젤리 → 빨간 포션
+                (inputs: [(item: 921, count: 4), (item: 923, count: 1)], output: 502),         // 풀 4 + 얼음 결정 → 파란 포션
+                (inputs: [(item: 920, count: 3), (item: 921, count: 2)], output: 2601),        // 나무 목걸이
+                (inputs: [(item: 910, count: 6), (item: 920, count: 2)], output: 1101, requires: Level(cmp: Ge, value: 2)),  // 돌 + 통나무 → 숏소드
             ],
         ),
     },
+    // NPC 없이 쓰는 제작 표 (위 crafts 의 번호).
+    hand_crafts: [3],
     // 텔레포트 목적지 표 (R4-2) — level 을 비우면 지금 존 안, 적으면 그 레벨(levels/<번호>)을 열고 pos 에 선다.
     // price 는 기본 재화. 목적지 이름은 display.ron 의 teleports.
     teleports: {
@@ -546,14 +666,16 @@
         2: (
             base: {"str": 5, "vit": 6, "int": 12, "agi": 3},
             growth: {"str": 1, "vit": 1, "int": 3, "agi": 1},
-            skills: [8, 6],
+            skills: [8, 17, 19],
+            basic_attack: Some(27),
             formulas: (max_mp: "int * 12 + 20"),
         ),
         // 궁수 — 민첩이 공격에도 들어간다 (직업 수식).
         3: (
             base: {"str": 6, "vit": 7, "int": 5, "agi": 9},
             growth: {"str": 1, "vit": 1, "int": 1, "agi": 3},
-            skills: [6, 5],
+            skills: [6, 20, 22],
+            basic_attack: Some(28),
             formulas: (attack: "str + agi * 3 / 2 + equip_attack", defense: "agi / 2 + equip_defense"),
         ),
     },
@@ -630,11 +752,15 @@
     blocks: {
         1: (allowed: [Solid, Platform, Background], hits: 2, item: Some(4001), loot: Some(20)),   // 흙
         2: (allowed: [Solid, Platform, Background], hits: 3, item: Some(4002)),   // 나무 판자
-        // 노드 채집물 (worldgen.ron content) — 오브젝트 그림과 함께 놓이고, 부수면 loot 의 재료가 나온다.
-        3: (hits: 4, loot: Some(21)),   // 참나무 — 들판
-        4: (hits: 1, loot: Some(22)),   // 덤불 — 들판
-        5: (hits: 4, loot: Some(23)),   // 눈 소나무 — 설원
-        6: (hits: 3, loot: Some(24)),   // 눈 바위 — 설원
+        // 채집물 — gather 가 붙은 블록은 부수지 않고 캔다(칸·그림은 그대로). 클릭하면 옆에 가서 time_ms 동안 캐고,
+        // 캘 때마다 loot 를 굴려 가방에 넣는다. uses 번 캐면 시들어(어둡게) regrow_ms 뒤 다시 자란다.
+        // 아이소 마을의 나무·바위·덤불 칸과 생성 월드 노드(worldgen.ron content)가 이 번호를 쓴다.
+        3: (breakable: false, loot: Some(21), gather: Some((time_ms: 1800, regrow_ms: 45000, uses: 2))),   // 참나무 — 들판
+        4: (breakable: false, loot: Some(22), gather: Some((time_ms: 900, regrow_ms: 30000))),   // 덤불 — 들판
+        5: (breakable: false, loot: Some(23), gather: Some((time_ms: 1800, regrow_ms: 45000, uses: 2))),   // 눈 소나무 — 설원
+        6: (breakable: false, loot: Some(24), gather: Some((time_ms: 2200, regrow_ms: 60000, uses: 2))),   // 눈 바위 — 설원
+        7: (breakable: false, loot: Some(25), gather: Some((time_ms: 1800, regrow_ms: 45000, uses: 2))),   // 소나무 — 들판
+        8: (breakable: false, loot: Some(26), gather: Some((time_ms: 2200, regrow_ms: 60000, uses: 3))),   // 바위 — 들판
         9: (breakable: false),   // 기반암
     },
     // 번호 없이 칠한 막힌 칸(저작한 땅)은 흙으로 본다 — 존을 다시 칠하지 않아도 팔 수 있다.
@@ -676,7 +802,9 @@
     },
     // 스킬 조합 — inputs 를 다 가지면 output 을 배운다. consume 이면 재료 스킬을 잊는다.
     skill_fusions: {
-        1: (inputs: [5, 6], output: 11),   // 강베기 + 돌 던지기 → 돌풍 베기
+        1: (inputs: [5, 6], output: 11),    // 강베기 + 돌 던지기 → 돌풍 베기
+        2: (inputs: [17, 9], output: 25),   // 서리 탄 + 화염구 → 서리 폭풍
+        3: (inputs: [11, 21], output: 26),  // 돌풍 베기 + 독시 → 맹독 돌풍
     },
     // 업적 — 트리거와 같은 on · when(적지 않으면 늘 참) + rewards. 번호는 1~9999.
     // 플레이어 액터만, 한 번만 얻는다 — 달성하면 캐릭터 플래그 20000+번호가 1 이 된다(앱이 붙인다).
@@ -697,5 +825,13 @@
             on: Killed(actor: Some(130)),
             rewards: [GiveExp(500), GiveCurrency(currency: 1, amount: 300)],
         ),   // 거인 사냥꾼
+        7: (
+            on: Killed(actor: Some(162)),
+            rewards: [GiveExp(120), GiveItem(item: 506, count: 2)],
+        ),   // 설원의 추적자
+        8: (
+            on: Killed(actor: Some(164)),
+            rewards: [GiveExp(250), GiveItem(item: 2606, count: 1)],
+        ),   // 바위 분쇄자
     },
 )

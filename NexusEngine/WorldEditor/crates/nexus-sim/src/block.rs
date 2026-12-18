@@ -101,8 +101,10 @@ pub struct BlockDef {
     pub hits: u32,
     /// 부수면 떨어지는 블록 아이템 (1개) — 다시 놓을 수 있게.
     pub item: Option<ItemId>,
-    /// 부수면 더 굴리는 드롭 표.
+    /// 부수면 더 굴리는 드롭 표. 채집물이면 캘 때마다 굴린다.
     pub loot: Option<LootTableId>,
+    /// 채집물 (`crate::gather`) — 붙으면 `Intent::Gather` 로 캔다. 칸은 바뀌지 않는다.
+    pub gather: Option<crate::gather::GatherDef>,
 }
 
 impl Default for BlockDef {
@@ -113,6 +115,7 @@ impl Default for BlockDef {
             hits: 1,
             item: None,
             loot: None,
+            gather: None,
         }
     }
 }

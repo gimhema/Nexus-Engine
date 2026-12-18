@@ -1196,6 +1196,7 @@ fn kind_fields(
                 Action::Begin,
                 Action::BagTab(crate::screen::BagTab::Consumable),
                 Action::Craft,
+                Action::HandCraft,
                 Action::None,
             ];
             egui::ComboBox::from_label("동작")

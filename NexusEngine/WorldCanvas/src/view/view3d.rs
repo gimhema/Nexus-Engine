@@ -186,6 +186,46 @@ struct Pin {
     lost: bool,
 }
 
+/// 스케치 획 — 그린 시점의 화면 위 선. 시점이 바뀌면 숨기고, [그 시점으로] 로 돌아갈 수 있다.
+#[derive(Clone, Debug)]
+struct Stroke {
+    path: PathBuf,
+    /// 뷰 영역 비율 좌표 (0..1).
+    pts: Vec<Pos2>,
+    color: usize,
+    /// 그린 시점의 카메라와 정사영 여부.
+    camera: Camera,
+    ortho: bool,
+    /// 선이 지나간 부품 (지나간 순서, 중복 없이).
+    parts: Vec<String>,
+    /// 선 시작·끝이 닿은 표면 점 (모델 밖이면 없음).
+    start: Option<Vec3>,
+    end: Option<Vec3>,
+    note: String,
+}
+
+/// 스케치 색 — (이름, 색).
+const SKETCH_COLORS: [(&str, Color32); 3] = [
+    ("빨강", Color32::from_rgb(0xff, 0x3b, 0x5c)),
+    ("파랑", Color32::from_rgb(0x3b, 0x9c, 0xff)),
+    ("초록", Color32::from_rgb(0x3c, 0xd0, 0x70)),
+];
+
+/// 스케치 이름 — A, B, C … (핀 번호와 겹치지 않게 글자).
+fn stroke_label(i: usize) -> String {
+    let c = (b'A' + (i % 26) as u8) as char;
+    if i < 26 { c.to_string() } else { format!("{c}{}", i / 26) }
+}
+
+/// 같은 시점인가 (각도·거리·초점이 거의 같고 투영이 같다).
+fn same_view(a: &Camera, ao: bool, b: &Camera, bo: bool) -> bool {
+    ao == bo
+        && (a.yaw - b.yaw).abs() < 1e-3
+        && (a.pitch - b.pitch).abs() < 1e-3
+        && (a.distance - b.distance).abs() < a.distance * 1e-3
+        && a.target.distance(b.target) < a.distance * 1e-3
+}
+
 /// 주석 스크린샷 요청 표시 (`egui::UserData` 로 넘겨 다른 캡처와 구별한다).
 #[derive(Debug)]
 pub struct AnnotationShot;
@@ -331,6 +371,18 @@ pub struct View3d {
     pins: Vec<Pin>,
     /// 방금 꽂은 핀 — 메모 입력창에 초점을 준다.
     focus_pin: Option<usize>,
+    /// 스케치 모드 — 왼쪽 드래그가 회전 대신 선을 그린다.
+    sketch: bool,
+    sketch_color: usize,
+    strokes: Vec<Stroke>,
+    /// 그리는 중인 선 (뷰 비율 좌표).
+    drawing: Vec<Pos2>,
+    /// 방금 그린 획 — 메모 입력창에 초점.
+    focus_stroke: Option<usize>,
+    /// [그 시점으로] — 다음 프레임에 카메라를 옮긴다.
+    goto_view: Option<(Camera, bool)>,
+    /// `WORLDCANVAS_SKETCH` — 첫 프레임에 그릴 선 (뷰 비율 좌표, 메모).
+    env_strokes: Vec<(Vec<Pos2>, String)>,
     /// `WORLDCANVAS_PINS` — 첫 프레임에 꽂을 (x비율, y비율, 메모).
     env_pins: Vec<(f32, f32, String)>,
     /// [대화창으로 보내기] 를 눌렀다 — 뷰어가 가져간다.
@@ -341,6 +393,49 @@ pub struct View3d {
     /// `WORLDCANVAS_PINS_SEND=1` — 환경 변수 핀을 꽂은 뒤 바로 대화창으로 보낸다 (확인용).
     auto_send: bool,
     reference: RefOverlay,
+    /// 새로 읽힌 원본 — 뷰어가 변경 기록에 남긴다.
+    loaded: Option<(PathBuf, Arc<Model>)>,
+    history: HistoryPanel,
+    /// 변경 기록 썸네일을 찍는 동안 레퍼런스·핀·안내 글을 숨긴다.
+    pub capture_clean: bool,
+    imagegen: GenPanel,
+}
+
+/// 이미지 생성기 패널 상태.
+#[derive(Default)]
+struct GenPanel {
+    on: bool,
+    prompt: String,
+    /// 참고 그림 — 0 없음 · 1 지금 3D 뷰 · 2 지금 레퍼런스 칸.
+    input: u8,
+    job: Option<crate::imagegen::Job>,
+    status: String,
+    failed: bool,
+    /// 3D 뷰를 찍어 참고 그림으로 쓸 생성 — 뷰어가 찍은 뒤 [`View3d::start_generation`] 을 부른다.
+    shot_request: Option<String>,
+    recent: Vec<PathBuf>,
+    recent_stale: bool,
+    thumbs: std::collections::HashMap<PathBuf, Option<TextureHandle>>,
+    /// `WORLDCANVAS_IMAGEGEN_AUTO=view|ref|none` — 처음 한 번 자동으로 생성 (확인용).
+    auto_done: bool,
+}
+
+/// 변경 기록 패널 상태.
+#[derive(Default)]
+struct HistoryPanel {
+    on: bool,
+    /// 목록을 읽은 모델 파일.
+    for_path: Option<PathBuf>,
+    entries: Vec<crate::history::Entry>,
+    stale: bool,
+    thumbs: std::collections::HashMap<u32, Option<TextureHandle>>,
+    /// 보고 있는 예전 버전 (버전, 모델, 세대).
+    preview: Option<(u32, Arc<Model>, u64)>,
+    /// [되돌리기] 를 한 번 누른 버전 — 한 번 더 누르면 덮어쓴다.
+    confirm: Option<u32>,
+    restored: Option<u32>,
+    error: Option<String>,
+    env_viewed: bool,
 }
 
 impl std::fmt::Debug for View3d {
@@ -380,6 +475,15 @@ impl View3d {
             annotate: false,
             pins: Vec::new(),
             focus_pin: None,
+            sketch: false,
+            sketch_color: 0,
+            strokes: Vec::new(),
+            drawing: Vec::new(),
+            focus_stroke: None,
+            goto_view: None,
+            env_strokes: std::env::var("WORLDCANVAS_SKETCH")
+                .map(|s| parse_env_strokes(&s))
+                .unwrap_or_default(),
             env_pins: std::env::var("WORLDCANVAS_PINS")
                 .map(|s| parse_env_pins(&s))
                 .unwrap_or_default(),
@@ -388,9 +492,24 @@ impl View3d {
             last_view: String::new(),
             auto_send: std::env::var("WORLDCANVAS_PINS_SEND").is_ok_and(|v| v == "1"),
             reference: RefOverlay::new(),
+            loaded: None,
+            capture_clean: false,
+            imagegen: GenPanel {
+                on: std::env::var("WORLDCANVAS_IMAGEGEN").is_ok_and(|v| v == "1"),
+                prompt: std::env::var("WORLDCANVAS_IMAGEGEN_PROMPT").unwrap_or_default(),
+                recent_stale: true,
+                ..GenPanel::default()
+            },
+            history: HistoryPanel {
+                on: std::env::var("WORLDCANVAS_HISTORY").is_ok_and(|v| v == "1"),
+                ..HistoryPanel::default()
+            },
         };
         if !v.env_pins.is_empty() {
             v.annotate = true;
+        }
+        if !v.env_strokes.is_empty() {
+            v.sketch = true;
         }
         v.rescan();
         if let Ok(want) = std::env::var("WORLDCANVAS_SELECT_MODEL") {
@@ -506,13 +625,286 @@ impl View3d {
         f.modified = modified;
         match model3d::load(&f.path) {
             Ok(m) => {
-                f.model = Some(Arc::new(m));
+                let m = Arc::new(m);
+                f.model = Some(m.clone());
                 f.error = None;
                 f.generation = self.next_generation;
                 self.next_generation += 1;
+                if f.path.to_string_lossy().ends_with(".model.ron") {
+                    self.loaded = Some((f.path.clone(), m));
+                }
             }
             Err(e) => f.error = Some(e),
         }
+    }
+
+    /// 방금 새로 읽힌 원본 (변경 기록용) — 한 번만 돌려준다.
+    pub fn take_loaded(&mut self) -> Option<(PathBuf, Arc<Model>)> {
+        self.loaded.take()
+    }
+
+    /// 지금 고른 모델 파일.
+    pub fn selected_path(&self) -> Option<PathBuf> {
+        self.selected
+            .and_then(|i| self.files.get(i))
+            .map(|f| f.path.clone())
+    }
+
+    /// 켜져 있는 레퍼런스 그림.
+    pub fn reference_path(&self) -> Option<PathBuf> {
+        self.reference
+            .on
+            .then(|| self.reference.path.clone())
+            .flatten()
+    }
+
+    /// 되돌리기로 원본을 덮어썼다 — (되돌린 버전) 을 한 번만 돌려준다.
+    pub fn take_restored(&mut self) -> Option<u32> {
+        self.history.restored.take()
+    }
+
+    /// 3D 뷰를 참고 그림으로 쓰는 생성 요청 (프롬프트) — 뷰어가 찍어 [`Self::start_generation`] 으로 넘긴다.
+    pub fn take_gen_shot(&mut self) -> Option<String> {
+        self.imagegen.shot_request.take()
+    }
+
+    /// 생성을 시작한다 (참고 그림은 이미 파일로 있음).
+    pub fn start_generation(&mut self, prompt: &str, input: Option<&Path>) {
+        let g = &mut self.imagegen;
+        let Some(cmd) = crate::imagegen::command() else {
+            g.status = "WORLDCANVAS_IMAGEGEN_CMD 가 없음".into();
+            g.failed = true;
+            return;
+        };
+        let workdir = std::env::current_dir().unwrap_or_default();
+        let out = crate::imagegen::out_path(&self.reference.root, prompt);
+        match crate::imagegen::start(&cmd, &workdir, prompt, input, &out) {
+            Ok(job) => {
+                g.job = Some(job);
+                g.status = "생성 중…".into();
+                g.failed = false;
+            }
+            Err(e) => {
+                g.status = e;
+                g.failed = true;
+            }
+        }
+    }
+
+    /// 생성이 끝났는지 본다 — 성공하면 그 그림을 레퍼런스로 켠다. 진행 중이면 true.
+    pub fn poll_generation(&mut self) -> bool {
+        let Some(job) = &self.imagegen.job else {
+            return false;
+        };
+        let Some(result) = job.poll() else {
+            return true;
+        };
+        let g = &mut self.imagegen;
+        g.job = None;
+        g.recent_stale = true;
+        match result {
+            Ok(path) => {
+                g.status = format!("완료 — {}", path.display());
+                g.failed = false;
+                let r = &mut self.reference;
+                r.rescan();
+                r.select(path);
+                r.on = true;
+            }
+            Err(e) => {
+                g.status = e;
+                g.failed = true;
+            }
+        }
+        false
+    }
+
+    /// 생성기 패널 — 프롬프트, 참고 그림, 실행, 최근 결과.
+    fn gen_panel(&mut self, ui: &mut egui::Ui) {
+        ui.strong("이미지 생성");
+        let cmd = crate::imagegen::command();
+        match &cmd {
+            Some(c) => {
+                let short: String = c.chars().take(48).collect();
+                ui.label(RichText::new(format!("명령: {short}")).small().weak())
+                    .on_hover_text(c);
+            }
+            None => {
+                ui.label(
+                    RichText::new(
+                        "WORLDCANVAS_IMAGEGEN_CMD 를 설정하면 쓸 수 있다.\n\
+                         예: python tools/my_gen.py --prompt-file {prompt_file} --out {out} --input {input}\n\
+                         API 키는 그 명령이 환경 변수에서 읽는다 (뷰어는 저장하지 않는다).",
+                    )
+                    .small()
+                    .color(Color32::from_rgb(0xe0, 0xa0, 0x50)),
+                );
+            }
+        }
+        ui.separator();
+        let g = &mut self.imagegen;
+        ui.add(
+            egui::TextEdit::multiline(&mut g.prompt)
+                .desired_rows(5)
+                .desired_width(f32::INFINITY)
+                .hint_text("만들 그림 — 캐릭터 설명, 옷, 색, 분위기"),
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .small_button("8방향 시트 양식")
+                .on_hover_text("레퍼런스 겹쳐 보기가 칸을 찾을 수 있는 2×4 시트 양식을 앞에 붙인다")
+                .clicked()
+                && !g.prompt.starts_with(crate::imagegen::SHEET_TEMPLATE)
+            {
+                g.prompt = format!("{}{}", crate::imagegen::SHEET_TEMPLATE, g.prompt);
+            }
+        });
+        let has_crop = self.reference.crop.is_some() && self.reference.on;
+        ui.horizontal(|ui| {
+            ui.label("참고 그림");
+            ui.selectable_value(&mut g.input, 0, "없음");
+            ui.selectable_value(&mut g.input, 1, "지금 3D 뷰")
+                .on_hover_text("레퍼런스·핀을 숨긴 지금 3D 뷰를 찍어 넘긴다");
+            ui.add_enabled_ui(has_crop, |ui| {
+                ui.selectable_value(&mut g.input, 2, "레퍼런스 칸")
+                    .on_hover_text("지금 겹쳐 보는 레퍼런스 칸을 넘긴다");
+            });
+        });
+        if g.input == 2 && !has_crop {
+            g.input = 0;
+        }
+        let running = g.job.is_some();
+        let mut go = false;
+        if !g.auto_done
+            && let Ok(mode) = std::env::var("WORLDCANVAS_IMAGEGEN_AUTO")
+            && !g.prompt.trim().is_empty()
+        {
+            g.auto_done = true;
+            g.input = match mode.as_str() {
+                "view" => 1,
+                "ref" if has_crop => 2,
+                _ => 0,
+            };
+            go = true;
+        }
+        ui.horizontal(|ui| {
+            let can = cmd.is_some() && !g.prompt.trim().is_empty() && !running;
+            if ui.add_enabled(can, egui::Button::new("생성")).clicked() {
+                go = true;
+            }
+            if let Some(job) = &g.job {
+                ui.spinner();
+                ui.label(format!("{:.0}초", job.started.elapsed().as_secs_f32()));
+                if ui.small_button("중지").clicked() {
+                    job.stop();
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        });
+        if !g.status.is_empty() {
+            let color = if g.failed {
+                Color32::from_rgb(0xe0, 0x60, 0x50)
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            ui.label(RichText::new(&g.status).small().color(color));
+        }
+        if go {
+            let prompt = g.prompt.trim().to_owned();
+            match g.input {
+                1 => {
+                    g.shot_request = Some(prompt);
+                    g.status = "3D 뷰를 찍는 중…".into();
+                    g.failed = false;
+                }
+                2 => {
+                    let workdir = std::env::current_dir().unwrap_or_default();
+                    let input = workdir
+                        .join(".session")
+                        .join("imagegen")
+                        .join(format!("{}-ref.png", crate::history::now()));
+                    let saved = self.reference.crop.as_ref().and_then(|(_, _, c, _)| {
+                        let _ = std::fs::create_dir_all(input.parent()?);
+                        image::RgbaImage::from_raw(c.w as u32, c.h as u32, c.rgba.clone())?
+                            .save(&input)
+                            .ok()
+                    });
+                    if saved.is_some() {
+                        self.start_generation(&prompt, Some(&input));
+                    } else {
+                        self.start_generation(&prompt, None);
+                    }
+                }
+                _ => self.start_generation(&prompt, None),
+            }
+        }
+        // 최근 결과 — `reference/generated/`.
+        ui.separator();
+        ui.strong("최근 결과");
+        let g = &mut self.imagegen;
+        if g.recent_stale {
+            let dir = self.reference.root.join("generated");
+            let mut files: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")))
+                .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+                .collect();
+            files.sort_by_key(|f| std::cmp::Reverse(f.0));
+            g.recent = files.into_iter().take(12).map(|(_, p)| p).collect();
+            g.recent_stale = false;
+        }
+        let mut pick = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for p in &g.recent {
+                let thumb = g.thumbs.entry(p.clone()).or_insert_with(|| {
+                    let img = image::open(p).ok()?.thumbnail(256, 256).to_rgba8();
+                    let size = [img.width() as usize, img.height() as usize];
+                    Some(ui.ctx().load_texture(
+                        format!("gen_{}", p.display()),
+                        egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
+                        egui::TextureOptions::LINEAR,
+                    ))
+                });
+                ui.horizontal(|ui| {
+                    if let Some(t) = thumb {
+                        let s = t.size_vec2();
+                        ui.add(egui::Image::new((t.id(), egui::vec2(s.x / s.y * 56.0, 56.0))))
+                            .on_hover_ui(|ui| {
+                                ui.add(egui::Image::new((t.id(), s)));
+                            });
+                    }
+                    ui.vertical(|ui| {
+                        let name = p.file_name().unwrap_or_default().to_string_lossy();
+                        ui.label(RichText::new(name).small());
+                        if ui.small_button("레퍼런스로").clicked() {
+                            pick = Some(p.clone());
+                        }
+                    });
+                });
+            }
+            if g.recent.is_empty() {
+                ui.label(RichText::new("아직 없음").weak());
+            }
+        });
+        if let Some(p) = pick {
+            let r = &mut self.reference;
+            r.rescan();
+            r.select(p);
+            r.on = true;
+        }
+    }
+
+    /// 예전 버전을 보는 중인가.
+    pub fn previewing(&self) -> bool {
+        self.history.preview.is_some()
+    }
+
+    /// 기록이 바뀌었다 — 다음 프레임에 목록을 다시 읽는다.
+    pub fn history_changed(&mut self) {
+        self.history.stale = true;
     }
 
     /// 왼쪽 목록. 고르면 true.
@@ -560,11 +952,33 @@ impl View3d {
         if let Some(err) = &f.error {
             ui.colored_label(Color32::from_rgb(0xe0, 0x60, 0x50), format!("오류: {err}"));
         }
-        let Some(model) = f.model.clone() else {
+        let Some(mut model) = f.model.clone() else {
             return;
         };
-        let generation = f.generation;
+        let mut generation = f.generation;
         let path = f.path.clone();
+        // 예전 버전 보기 — 원본 대신 그 버전을 그린다 (파일은 그대로).
+        if self.history.for_path.as_ref() != Some(&path) {
+            self.history.preview = None;
+        }
+        if let Some((v, m, g)) = &self.history.preview {
+            model = m.clone();
+            generation = *g;
+            if !clean {
+                let mut back = false;
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        Color32::from_rgb(0xff, 0xc0, 0x50),
+                        format!("v{v} 보는 중 — 파일은 그대로다"),
+                    );
+                    back = ui.button("현재로 돌아가기").clicked();
+                });
+                if back {
+                    self.history.preview = None;
+                    return;
+                }
+            }
+        }
         if !clean {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
@@ -638,6 +1052,25 @@ impl View3d {
                 ui.separator();
                 ui.toggle_value(&mut self.annotate, "◎ 주석")
                     .on_hover_text("모델 표면을 클릭해 번호 핀과 메모를 남기고, 스크린샷과 함께 대화창으로 보낸다");
+                ui.toggle_value(&mut self.sketch, "〰 스케치")
+                    .on_hover_text("왼쪽 드래그로 뷰 위에 선을 그린다 (회전은 오른쪽·가운데 드래그 이동만). 선이 지나간 부품을 함께 보낸다");
+                if self.sketch {
+                    for (i, (name, color)) in SKETCH_COLORS.iter().enumerate() {
+                        let mut text = RichText::new("●").color(*color);
+                        if self.sketch_color == i {
+                            text = text.strong();
+                        }
+                        if ui.selectable_label(self.sketch_color == i, text).on_hover_text(*name).clicked() {
+                            self.sketch_color = i;
+                        }
+                    }
+                }
+                if path.to_string_lossy().ends_with(".model.ron") {
+                    ui.toggle_value(&mut self.history.on, "⏱ 기록")
+                        .on_hover_text("원본이 바뀔 때마다 남긴 버전 — 점수·요청·썸네일, 예전 버전 보기·되돌리기");
+                }
+                ui.toggle_value(&mut self.imagegen.on, "◆ 생성")
+                    .on_hover_text("정한 명령(WORLDCANVAS_IMAGEGEN_CMD)으로 레퍼런스 그림을 만든다 — 결과는 바로 겹쳐 보기 대상");
             });
         }
         if self.camera.is_none() || self.camera_for.as_ref() != Some(&path) {
@@ -708,17 +1141,61 @@ impl View3d {
                     .default_size(220.0)
                     .show(ui, |ui| self.morph_panel(ui, &model));
             }
-            if self.annotate || self.pins.iter().any(|p| p.path == path) {
+            if self.imagegen.on {
+                egui::Panel::right("imagegen")
+                    .default_size(280.0)
+                    .show(ui, |ui| self.gen_panel(ui));
+            }
+            if self.history.on && path.to_string_lossy().ends_with(".model.ron") {
+                egui::Panel::right("history")
+                    .default_size(260.0)
+                    .show(ui, |ui| self.history_panel(ui, &path));
+            }
+            if self.annotate
+                || self.sketch
+                || self.pins.iter().any(|p| p.path == path)
+                || self.strokes.iter().any(|s| s.path == path)
+            {
                 egui::Panel::right("annotations")
                     .default_size(240.0)
                     .show(ui, |ui| self.pin_panel(ui, &path));
             }
         }
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        if let Some((c, o)) = self.goto_view.take() {
+            self.camera = Some(c);
+            self.ortho = o;
+        }
         let Some(cam) = &mut self.camera else {
             return;
         };
-        if resp.dragged_by(egui::PointerButton::Primary) {
+        // 스케치 — 왼쪽 드래그가 선을 그린다. 다 그리면 아래(자세 계산 뒤)에서 부품을 찾아 획으로 남긴다.
+        let to_rel = |p: Pos2| {
+            Pos2::new(
+                (p.x - rect.left()) / rect.width().max(1.0),
+                (p.y - rect.top()) / rect.height().max(1.0),
+            )
+        };
+        let mut finished_strokes: Vec<(Vec<Pos2>, String)> = std::mem::take(&mut self.env_strokes);
+        if self.sketch {
+            if let Some(p) = resp.interact_pointer_pos()
+                && resp.dragged_by(egui::PointerButton::Primary)
+            {
+                let r = to_rel(p);
+                let far_enough = self.drawing.last().is_none_or(|l| {
+                    ((l.x - r.x) * rect.width()).hypot((l.y - r.y) * rect.height()) > 2.5
+                });
+                if far_enough {
+                    self.drawing.push(r);
+                }
+            }
+            if resp.drag_stopped() && self.drawing.len() >= 2 {
+                finished_strokes.push((std::mem::take(&mut self.drawing), String::new()));
+            } else if resp.drag_stopped() {
+                self.drawing.clear();
+            }
+        }
+        if resp.dragged_by(egui::PointerButton::Primary) && !self.sketch {
             let d = resp.drag_delta();
             cam.yaw -= d.x * 0.01;
             cam.pitch = (cam.pitch + d.y * 0.01).clamp(-1.55, 1.55);
@@ -740,7 +1217,7 @@ impl View3d {
             }
         }
         // 주석 모드에서는 더블클릭이 핀 두 개가 되므로 시점 초기화를 하지 않는다.
-        if resp.double_clicked() && !self.annotate {
+        if resp.double_clicked() && !self.annotate && !self.sketch {
             *cam = Camera::fit(&model);
         }
         let (yaw_deg, pitch_deg) = (cam.yaw.to_degrees(), cam.pitch.to_degrees());
@@ -837,6 +1314,54 @@ impl View3d {
                 self.focus_pin = Some(self.pins.len() - 1);
             }
         }
+        // 다 그린 스케치 — 선을 따라 광선을 쏴 지나간 부품과 시작·끝 표면 점을 찾는다.
+        for (pts, note) in finished_strokes {
+            let Some(camera) = self.camera else { break };
+            let to_abs = |r: Pos2| {
+                Pos2::new(
+                    rect.left() + r.x * rect.width(),
+                    rect.top() + r.y * rect.height(),
+                )
+            };
+            let mut parts: Vec<String> = Vec::new();
+            let mut hits = Vec::new();
+            // 선을 따라 6픽셀마다 (드문드문 찍힌 점 사이도) 광선을 쏜다. 너무 길면 최대 64개.
+            let abs: Vec<Pos2> = pts.iter().map(|r| to_abs(*r)).collect();
+            let mut samples = vec![abs[0]];
+            for w in abs.windows(2) {
+                let n = ((w[1] - w[0]).length() / 6.0).ceil().max(1.0) as usize;
+                for k in 1..=n {
+                    samples.push(w[0] + (w[1] - w[0]) * (k as f32 / n as f32));
+                }
+            }
+            let step = samples.len().div_ceil(64).max(1);
+            for (k, p) in samples.iter().enumerate() {
+                if k % step != 0 && k + 1 != samples.len() {
+                    continue;
+                }
+                let (o, d) = ray(*p);
+                let hit = model.raycast(&pose, &morph, o, d);
+                if let Some(h) = hit {
+                    let (part, _) = model.part_at(h.mesh, h.tri);
+                    if !part.is_empty() && parts.last() != Some(&part) && !parts.contains(&part) {
+                        parts.push(part);
+                    }
+                }
+                hits.push(hit.map(|h| h.pos));
+            }
+            self.strokes.push(Stroke {
+                path: path.clone(),
+                pts,
+                color: self.sketch_color,
+                camera,
+                ortho: self.ortho,
+                parts,
+                start: hits.first().copied().flatten(),
+                end: hits.last().copied().flatten(),
+                note,
+            });
+            self.focus_stroke = Some(self.strokes.len() - 1);
+        }
         for pin in self.pins.iter_mut().filter(|p| p.path == path) {
             if pin.generation != generation {
                 // 원본이 다시 빌드됨 — 같은 이름 부품의 가장 가까운 점으로 옮겨 붙인다.
@@ -899,7 +1424,9 @@ impl View3d {
             generation,
             (yaw_deg, pitch_deg),
         );
-        if self.auto_send && !pin_marks.is_empty() {
+        if self.auto_send
+            && (!pin_marks.is_empty() || self.strokes.iter().any(|s| s.path == path))
+        {
             self.auto_send = false;
             self.request = Some(AnnotationRequest {
                 rect,
@@ -938,7 +1465,8 @@ impl View3d {
             .add(egui_wgpu::Callback::new_paint_callback(rect, paint));
         let painter = ui.painter_at(rect);
         // 레퍼런스 — 칸 네 귀퉁이를 화면 평면 → 화면 좌표로 옮겨 텍스처 사각형으로 그린다.
-        if let Some((tex, corners, alpha)) = ref_quad {
+        let overlays = !self.capture_clean;
+        if let Some((tex, corners, alpha)) = ref_quad.filter(|_| overlays) {
             let proj = |p: Vec3| {
                 let c = view_proj * p.extend(1.0);
                 let n = c.truncate() / c.w.max(1e-6);
@@ -966,7 +1494,7 @@ impl View3d {
             painter.add(egui::Shape::mesh(mesh));
         }
         // 핀 — 번호는 주석 목록·보내는 프롬프트의 번호와 같다.
-        for (i, (p, lost)) in pin_marks.iter().enumerate() {
+        for (i, (p, lost)) in pin_marks.iter().enumerate().filter(|_| overlays) {
             let fill = if *lost {
                 Color32::from_rgb(0x90, 0x90, 0x90)
             } else {
@@ -981,7 +1509,56 @@ impl View3d {
                 Color32::WHITE,
             );
         }
-        if self.annotate && !clean {
+        // 스케치 — 지금 시점에서 그린 획만 (다른 시점에서 그린 것은 목록의 [그 시점으로]).
+        if overlays && let Some(cur) = self.camera {
+            let to_abs = |r: &Pos2| {
+                Pos2::new(
+                    rect.left() + r.x * rect.width(),
+                    rect.top() + r.y * rect.height(),
+                )
+            };
+            let mut n = 0;
+            for s in &self.strokes {
+                if s.path != path {
+                    continue;
+                }
+                let label = stroke_label(n);
+                n += 1;
+                if !same_view(&s.camera, s.ortho, &cur, self.ortho) {
+                    continue;
+                }
+                let color = SKETCH_COLORS[s.color % SKETCH_COLORS.len()].1;
+                let pts: Vec<Pos2> = s.pts.iter().map(to_abs).collect();
+                painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(3.0, color)));
+                if let Some(p0) = pts.first() {
+                    painter.circle(*p0, 8.0, color, egui::Stroke::new(1.5, Color32::WHITE));
+                    painter.text(
+                        *p0,
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(11.0),
+                        Color32::WHITE,
+                    );
+                }
+            }
+            if self.drawing.len() >= 2 {
+                let color = SKETCH_COLORS[self.sketch_color].1;
+                painter.add(egui::Shape::line(
+                    self.drawing.iter().map(to_abs).collect(),
+                    egui::Stroke::new(3.0, color),
+                ));
+            }
+        }
+        if self.sketch && !clean && overlays {
+            painter.text(
+                rect.left_top() + egui::vec2(8.0, if self.annotate { 26.0 } else { 8.0 }),
+                egui::Align2::LEFT_TOP,
+                "스케치 모드 — 왼쪽 드래그로 선을 그린다 (회전은 잠시 멈춤)",
+                egui::FontId::proportional(13.0),
+                SKETCH_COLORS[self.sketch_color].1,
+            );
+        }
+        if self.annotate && !clean && overlays {
             painter.text(
                 rect.left_top() + egui::vec2(8.0, 8.0),
                 egui::Align2::LEFT_TOP,
@@ -989,6 +1566,192 @@ impl View3d {
                 egui::FontId::proportional(13.0),
                 Color32::from_rgb(0xff, 0x9d, 0xb0),
             );
+        }
+    }
+
+    /// 변경 기록 목록 — 최신이 위. 썸네일·점수(앞 버전 대비)·요청, [보기]·[되돌리기].
+    fn history_panel(&mut self, ui: &mut egui::Ui, path: &Path) {
+        use crate::history;
+        let workdir = std::env::current_dir().unwrap_or_default();
+        let dir = history::dir_for(&workdir, path);
+        let h = &mut self.history;
+        if h.stale || h.for_path.as_deref() != Some(path) {
+            if h.for_path.as_deref() != Some(path) {
+                h.thumbs.clear();
+                h.confirm = None;
+            }
+            h.entries = history::load(&dir);
+            h.for_path = Some(path.to_owned());
+            h.stale = false;
+            // 썸네일이 늦게 생길 수 있으니 없는 것은 다시 찾는다.
+            h.thumbs.retain(|_, t| t.is_some());
+        }
+        // WORLDCANVAS_HISTORY_VIEW=3 — 처음 한 번 그 버전을 보기로 연다 (확인용).
+        let mut view = None;
+        if !h.env_viewed
+            && let Some(v) = std::env::var("WORLDCANVAS_HISTORY_VIEW").ok().and_then(|v| v.parse().ok())
+            && h.entries.iter().any(|e| e.v == v)
+        {
+            h.env_viewed = true;
+            view = Some(v);
+        }
+        ui.horizontal(|ui| {
+            ui.strong("변경 기록");
+            ui.label(RichText::new(format!("{}개", h.entries.len())).small().weak());
+        });
+        if let Some(r) = history::reference(&dir) {
+            ui.label(RichText::new(format!("채점: {r}")).small().weak());
+        } else {
+            ui.label(
+                RichText::new("레퍼런스를 켜면 버전마다 실루엣 점수가 붙는다")
+                    .small()
+                    .weak(),
+            );
+        }
+        if let Some(e) = &h.error {
+            ui.colored_label(Color32::from_rgb(0xe0, 0x60, 0x50), e);
+        }
+        ui.separator();
+        let now = history::now();
+        let latest = h.entries.last().map(|e| e.v);
+        let mut restore = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for i in (0..h.entries.len()).rev() {
+                let e = &h.entries[i];
+                let prev = i.checked_sub(1).map(|p| &h.entries[p]);
+                let thumb = h.thumbs.entry(e.v).or_insert_with(|| {
+                    let p = history::thumb_path(&dir, e.v);
+                    let img = image::open(&p).ok()?.to_rgba8();
+                    let size = [img.width() as usize, img.height() as usize];
+                    Some(ui.ctx().load_texture(
+                        format!("hist_{}_{}", p.display(), e.v),
+                        egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
+                        egui::TextureOptions::LINEAR,
+                    ))
+                });
+                let viewing = h.preview.as_ref().is_some_and(|(v, _, _)| *v == e.v);
+                let frame = egui::Frame::new()
+                    .inner_margin(4.0)
+                    .corner_radius(4.0)
+                    .fill(if viewing {
+                        Color32::from_rgba_unmultiplied(0xff, 0xc0, 0x50, 0x30)
+                    } else {
+                        Color32::TRANSPARENT
+                    });
+                frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(t) = thumb {
+                            let s = t.size_vec2();
+                            let h_px = 64.0;
+                            ui.add(egui::Image::new((t.id(), egui::vec2(s.x / s.y * h_px, h_px))))
+                                .on_hover_ui(|ui| {
+                                    ui.add(egui::Image::new((t.id(), s)));
+                                });
+                        }
+                        ui.vertical(|ui| {
+                            let mut title = format!("v{}", e.v);
+                            if Some(e.v) == latest {
+                                title.push_str(" (현재)");
+                            }
+                            ui.horizontal(|ui| {
+                                ui.strong(title);
+                                ui.label(RichText::new(history::ago(e.time, now)).small().weak());
+                            });
+                            if let Some(a) = e.average() {
+                                let mut s = format!("{:.1}%", a * 100.0);
+                                let mut color = ui.visuals().text_color();
+                                if let Some(p) = prev.and_then(history::Entry::average) {
+                                    let d = (a - p) * 100.0;
+                                    s.push_str(&format!(
+                                        " ({}{:.1})",
+                                        if d >= 0.0 { "+" } else { "−" },
+                                        d.abs()
+                                    ));
+                                    if d >= 0.05 {
+                                        color = Color32::from_rgb(0x60, 0xc0, 0x70);
+                                    } else if d <= -0.05 {
+                                        color = Color32::from_rgb(0xe0, 0x70, 0x60);
+                                    }
+                                }
+                                let detail = e
+                                    .scores
+                                    .iter()
+                                    .map(|(n, s)| format!("{n} {:.1}%", s * 100.0))
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                ui.label(RichText::new(s).color(color)).on_hover_text(detail);
+                            }
+                            let mut meta = e.source.clone();
+                            if let Some(first) = e.prompt.lines().find(|l| !l.trim().is_empty()) {
+                                let short: String = first.chars().take(40).collect();
+                                meta = format!("{meta} · {short}");
+                            }
+                            if !meta.is_empty() {
+                                let r = ui.label(RichText::new(meta).small().weak());
+                                if !e.prompt.is_empty() {
+                                    r.on_hover_text(&e.prompt);
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                if Some(e.v) != latest
+                                    && ui.small_button(if viewing { "보는 중" } else { "보기" }).clicked()
+                                {
+                                    view = Some(e.v);
+                                }
+                                if Some(e.v) != latest {
+                                    let label = if h.confirm == Some(e.v) {
+                                        "정말 되돌리기"
+                                    } else {
+                                        "되돌리기"
+                                    };
+                                    if ui
+                                        .small_button(label)
+                                        .on_hover_text("원본 파일을 이 버전 내용으로 덮어쓴다 — 지금 내용도 기록에 남아 있다")
+                                        .clicked()
+                                    {
+                                        if h.confirm == Some(e.v) {
+                                            restore = Some(e.v);
+                                        } else {
+                                            h.confirm = Some(e.v);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    });
+                });
+                ui.separator();
+            }
+            if h.entries.is_empty() {
+                ui.label(RichText::new("아직 기록이 없음 — 원본을 저장하면 생긴다").weak());
+            }
+        });
+        if let Some(v) = view {
+            let text = std::fs::read_to_string(history::snapshot_path(&dir, v));
+            let src_dir = path.parent().unwrap_or(Path::new("."));
+            match text
+                .map_err(|e| e.to_string())
+                .and_then(|t| worldcanvas::mesh3d::build_at(&t, src_dir).map_err(|e| e.to_string()))
+                .and_then(|b| model3d::load_glb(&b.glb))
+            {
+                Ok(m) => {
+                    h.preview = Some((v, Arc::new(m), self.next_generation));
+                    self.next_generation += 1;
+                    h.error = None;
+                }
+                Err(e) => h.error = Some(format!("v{v} 읽기 실패 — {e}")),
+            }
+        }
+        if let Some(v) = restore {
+            match history::restore(&dir, v, path) {
+                Ok(()) => {
+                    h.restored = Some(v);
+                    h.preview = None;
+                    h.confirm = None;
+                    h.error = None;
+                }
+                Err(e) => h.error = Some(format!("되돌리기 실패 — {e}")),
+            }
         }
     }
 
@@ -1223,15 +1986,81 @@ impl View3d {
         if let Some(i) = remove {
             self.pins.remove(i);
         }
+        // 스케치 획 목록.
+        if self.strokes.iter().any(|s| s.path == path) {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong("스케치");
+                ui.label(RichText::new("선 = 이렇게 바꿔").small().weak());
+            });
+            let cur = self.camera;
+            let ortho = self.ortho;
+            let focus = self.focus_stroke.take();
+            let mut remove = None;
+            let mut goto = None;
+            let mut n = 0;
+            for (i, s) in self.strokes.iter_mut().enumerate() {
+                if s.path != path {
+                    continue;
+                }
+                let (cname, color) = SKETCH_COLORS[s.color % SKETCH_COLORS.len()];
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} ●", stroke_label(n))).color(color).strong());
+                    ui.label(RichText::new(cname).small().weak());
+                    if cur.is_some_and(|c| !same_view(&s.camera, s.ortho, &c, ortho))
+                        && ui.small_button("그 시점으로").on_hover_text("이 선을 그린 카메라로 돌아간다").clicked()
+                    {
+                        goto = Some((s.camera, s.ortho));
+                    }
+                    if ui.small_button("지우기").clicked() {
+                        remove = Some(i);
+                    }
+                });
+                n += 1;
+                let parts = if s.parts.is_empty() {
+                    "모델 밖".to_owned()
+                } else {
+                    s.parts.join(" → ")
+                };
+                ui.label(RichText::new(format!("지나간 부품: {parts}")).small().weak());
+                let edit = ui.add(
+                    egui::TextEdit::multiline(&mut s.note)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("이 선으로 무엇을 (예: 앞머리 끝을 이 곡선까지)"),
+                );
+                if focus == Some(i) {
+                    edit.request_focus();
+                }
+                ui.add_space(4.0);
+            }
+            if let Some(i) = remove {
+                self.strokes.remove(i);
+            }
+            if goto.is_some() {
+                self.goto_view = goto;
+            }
+        }
         ui.separator();
-        let count = self.pins.iter().filter(|p| p.path == path).count();
+        let count = self.pins.iter().filter(|p| p.path == path).count()
+            + self.strokes.iter().filter(|s| s.path == path).count();
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(count > 0, egui::Button::new("대화창으로 보내기"))
-                .on_hover_text("핀이 보이는 스크린샷과 핀 목록을 프롬프트 입력창에 붙인다")
+                .on_hover_text("핀·선이 보이는 스크린샷과 목록을 프롬프트 입력창에 붙인다")
                 .clicked()
                 && let Some(rect) = self.last_rect
             {
+                // 선은 그린 시점에서만 보이므로, 지금 시점에서 그린 선이 없으면 첫 선의 시점으로 옮겨 찍는다.
+                let here = self.strokes.iter().filter(|s| s.path == path).any(|s| {
+                    self.camera
+                        .is_some_and(|c| same_view(&s.camera, s.ortho, &c, self.ortho))
+                });
+                if !here
+                    && let Some(s) = self.strokes.iter().find(|s| s.path == path)
+                {
+                    self.goto_view = Some((s.camera, s.ortho));
+                }
                 self.request = Some(AnnotationRequest {
                     rect,
                     model: path.to_owned(),
@@ -1243,6 +2072,7 @@ impl View3d {
                 .clicked()
             {
                 self.pins.retain(|p| p.path != path);
+                self.strokes.retain(|s| s.path != path);
             }
         });
     }
@@ -1283,8 +2113,60 @@ impl View3d {
                 }
             }
         }
+        let strokes: Vec<&Stroke> = self.strokes.iter().filter(|st| st.path == path).collect();
+        if !strokes.is_empty() {
+            s.push_str("스케치 (스크린샷의 글자 붙은 선 — 그린 시점에서만 보인다):\n");
+        }
+        let fmt = |p: Option<Vec3>| {
+            p.map_or_else(
+                || "모델 밖".to_owned(),
+                |p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z),
+            )
+        };
+        for (n, st) in strokes.iter().enumerate() {
+            let (cname, _) = SKETCH_COLORS[st.color % SKETCH_COLORS.len()];
+            let parts = if st.parts.is_empty() {
+                "없음 (모델 밖에 그림)".to_owned()
+            } else {
+                st.parts.join(" → ")
+            };
+            s.push_str(&format!(
+                "{}. {cname} 선 — 시점 yaw {:.0}°, pitch {:.0}° ({}) · 지나간 부품 {parts} · 시작 {} · 끝 {}\n",
+                stroke_label(n),
+                st.camera.yaw.to_degrees(),
+                st.camera.pitch.to_degrees(),
+                if st.ortho { "정사영" } else { "원근" },
+                fmt(st.start),
+                fmt(st.end),
+            ));
+            let note = st.note.trim();
+            if !note.is_empty() {
+                for (k, line) in note.lines().enumerate() {
+                    s.push_str(if k == 0 { "   메모: " } else { "         " });
+                    s.push_str(line);
+                    s.push('\n');
+                }
+            }
+        }
         s
     }
+}
+
+/// `0.4,0.2 0.45,0.25 0.5,0.3:메모;…` → 선마다 (점들, 메모).
+fn parse_env_strokes(s: &str) -> Vec<(Vec<Pos2>, String)> {
+    s.split(';')
+        .filter_map(|item| {
+            let (pts, note) = item.split_once(':').unwrap_or((item, ""));
+            let pts: Vec<Pos2> = pts
+                .split_whitespace()
+                .filter_map(|p| {
+                    let (x, y) = p.split_once(',')?;
+                    Some(Pos2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
+                })
+                .collect();
+            (pts.len() >= 2).then(|| (pts, note.trim().to_owned()))
+        })
+        .collect()
 }
 
 /// `0.5,0.3:메모;0.4,0.6:메모` → [(x비율, y비율, 메모)].

@@ -56,6 +56,16 @@ pub enum Intent {
         skill: SkillId,
         at: Vec2,
     },
+    /// 논타겟 기본 공격 — 대상을 고르지 않고 `toward` 쪽으로 기본 공격을 쓴다.
+    /// 기본 공격이 날아가는 스킬(`projectile_speed`)이면 그쪽으로 곧게 날아가 처음 닿는 적에게,
+    /// 아니면 시전자 앞 부채꼴(사거리 + 몸 반경, [`SWING_ANGLE`](crate::SWING_ANGLE)) 안의 적 모두에게.
+    /// 쿨타임·MP·배움 판정은 [`Cast`](Self::Cast) 와 같다.
+    Swing { unit: Entity, toward: Vec2 },
+    /// 그 칸의 채집물을 캔다 (`crate::gather`) — 손 닿는 거리에서, 다 캘 때까지 제자리에 있어야 한다.
+    Gather {
+        unit: Entity,
+        at: crate::tilemap::TileCoord,
+    },
     /// 땅의 아이템을 줍는다. 줍기 사거리 안이어야 한다 — 다가가는 것은 내는 쪽의 일.
     PickUp { unit: Entity, item: Entity },
     /// 가방 한 칸을 통째로 발밑에 버린다.
@@ -97,6 +107,7 @@ pub enum Intent {
         index: u16,
     },
     /// `npc` 의 제작 표 `craft` 에서 `recipe` 번째 레시피를 `times` 번 만든다 (R4-2).
+    /// `npc` 가 `unit` 자신이면 **손 제작** — NPC 없이 손 제작 표(`SimWorld::set_hand_crafts`)의 것만.
     Craft {
         unit: Entity,
         npc: Entity,
@@ -182,6 +193,8 @@ impl Intent {
             | Self::Climb { unit, .. }
             | Self::Attack { unit, .. }
             | Self::Cast { unit, .. }
+            | Self::Swing { unit, .. }
+            | Self::Gather { unit, .. }
             | Self::PickUp { unit, .. }
             | Self::DropItem { unit, .. }
             | Self::UseItem { unit, .. }
@@ -288,6 +301,10 @@ pub enum Rejection {
     Occupied,
     /// 조합 재료 스킬을 다 갖고 있지 않다.
     MissingSkills,
+    /// 채집물이 아닌 칸 (`crate::gather`).
+    NotGatherable,
+    /// 다 캐서 시든 채집물 — 다시 자랄 때까지.
+    Depleted,
 }
 
 /// tick 동안 일어난 일.
@@ -500,6 +517,26 @@ pub enum Event {
         at: crate::tilemap::TileCoord,
         block: crate::block::BlockId,
     },
+    /// 채집을 시작했다 (`crate::gather`) — 제자리에서 `time_ms` 를 채우면 `Gathered`.
+    GatherStarted {
+        unit: Entity,
+        at: crate::tilemap::TileCoord,
+        block: crate::block::BlockId,
+    },
+    /// 움직이거나 쓰러져 채집을 그만뒀다.
+    GatherInterrupted { unit: Entity },
+    /// 다 캤다 — 얻은 것은 뒤따르는 `GatherGot`.
+    Gathered {
+        unit: Entity,
+        at: crate::tilemap::TileCoord,
+        block: crate::block::BlockId,
+    },
+    /// 채집으로 얻었다 (가방에, 가득 차면 발밑에).
+    GatherGot {
+        unit: Entity,
+        item: crate::item::ItemId,
+        count: u32,
+    },
     /// 날씨가 바뀌었다 (`crate::weather`).
     WeatherChanged { weather: crate::weather::WeatherId },
     /// 스폰 규칙이 유닛을 세웠다 (`crate::spawn`) — 이름·그림을 붙이는 것은 앱의 일.
@@ -666,6 +703,8 @@ fn apply(world: &mut SimWorld, intent: Intent, events: &mut Vec<Event>) -> Resul
             skill,
         } => world.attack(unit, target, skill, events),
         Intent::Cast { unit, skill, at } => world.cast(unit, skill, at, events),
+        Intent::Swing { unit, toward } => world.swing(unit, toward, events),
+        Intent::Gather { unit, at } => world.gather(unit, at, events),
         Intent::PickUp { unit, item } => world.pick_up(unit, item, events),
         Intent::DropItem { unit, bag, slot } => world.drop_item(unit, bag, slot, events),
         Intent::UseItem { unit, slot } => world.use_item(unit, slot, events),

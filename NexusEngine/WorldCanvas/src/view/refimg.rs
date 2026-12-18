@@ -565,6 +565,35 @@ pub fn compare(reference: &Mask, tris: &[[Vec2; 3]]) -> Option<Compare> {
     })
 }
 
+/// 한 방향 비교 결과 — 방향 이름, 비교, 레퍼런스 칸 그림.
+#[derive(Debug)]
+pub struct DirScore {
+    pub name: &'static str,
+    pub cmp: Compare,
+    pub crop: Crop,
+}
+
+/// 모든 방향 비교 (시트면 8방향, 한 장이면 S). 자세는 `idle` 클립 0초 (없으면 기본 자세).
+pub fn score_all(model: &Model, img: &RefImage) -> Vec<DirScore> {
+    let clip = model.clips.iter().position(|c| c.name == "idle");
+    let pose = model.pose(clip, 0.0);
+    let morph = crate::view3d::base_morph(model, &pose);
+    let dirs: Vec<usize> = if img.is_sheet() {
+        (0..8).collect()
+    } else {
+        vec![0]
+    };
+    dirs.into_iter()
+        .filter_map(|d| {
+            let (name, yaw, pitch) = SHEET_DIRS[d];
+            let crop = img.crop(img.cell(d));
+            let mask = silhouette(&crop);
+            let tris = project_model(model, &pose, &morph, yaw, pitch);
+            compare(&mask, &tris).map(|cmp| DirScore { name, cmp, crop })
+        })
+        .collect()
+}
+
 /// 구간 이름 (위에서 `k` 번째, 10등분 기준 대략의 부위).
 pub fn band_label(k: usize) -> &'static str {
     const NAMES: [&str; BANDS] = [

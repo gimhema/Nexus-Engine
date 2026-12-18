@@ -138,6 +138,9 @@ struct RulesFile {
     /// 제작 표 (R4-2).
     #[serde(default)]
     crafts: BTreeMap<u32, CraftFile>,
+    /// NPC 없이 어디서나 쓰는 제작 표 번호 — B 키(HUD 「제작」)로 연다.
+    #[serde(default)]
+    hand_crafts: Vec<u32>,
     /// 텔레포트 목적지 표 (R4-2).
     #[serde(default)]
     teleports: BTreeMap<u32, TeleportFile>,
@@ -1469,6 +1472,8 @@ pub(crate) struct GameData {
     /// 직업 — 번호 순.
     classes: Vec<(ClassId, ClassDef)>,
     class_skills: BTreeMap<ClassId, Vec<SkillId>>,
+    /// 직업의 기본 공격 (적은 직업만).
+    class_basic_attacks: BTreeMap<ClassId, SkillId>,
     /// 직업 `(이름, 설명)` (`display.ron`).
     class_looks: BTreeMap<ClassId, (String, String)>,
     /// 종족 — 번호 순.
@@ -1498,6 +1503,8 @@ pub(crate) struct GameData {
     accessory_names: BTreeMap<u16, String>,
     /// 제작 표 (R4-2).
     crafts: Vec<(CraftId, CraftDef)>,
+    /// NPC 없이 쓰는 제작 표.
+    hand_crafts: Vec<CraftId>,
     /// 텔레포트 표 (R4-2).
     teleports: Vec<(TeleportId, TeleportDef)>,
     /// 다른 레벨로 가는 목적지의 레벨 이름 — `travel` 번호 - 1 이 색인이다 (R4-2).
@@ -2098,6 +2105,9 @@ impl GameData {
                 trigger_file::check_condition(&recipe.requires, 0, &known, &mut err);
             }
         }
+        for id in r.hand_crafts.iter().filter(|c| !r.crafts.contains_key(c)) {
+            errors.push(format!("hand_crafts: 없는 제작 표 {id}"));
+        }
         let uses_default = r.starting_currency > 0
             || r.items.values().any(|i| i.value() > 0)
             || r.actors.values().any(|u| u.bounty > 0);
@@ -2385,6 +2395,11 @@ impl GameData {
                 .filter(|(_, c)| !c.skills.is_empty())
                 .map(|(id, c)| (ClassId(*id), c.skills.iter().map(|s| SkillId(*s)).collect()))
                 .collect(),
+            class_basic_attacks: r
+                .classes
+                .iter()
+                .filter_map(|(id, c)| Some((ClassId(*id), SkillId(c.basic_attack?))))
+                .collect(),
             class_looks: d
                 .classes
                 .iter()
@@ -2481,6 +2496,7 @@ impl GameData {
                 .iter()
                 .map(|(id, c)| (CraftId(*id), trade_file::craft(c, default_currency)))
                 .collect(),
+            hand_crafts: r.hand_crafts.iter().map(|c| CraftId(*c)).collect(),
             teleports: r
                 .teleports
                 .iter()
@@ -2664,6 +2680,7 @@ impl GameData {
         for (id, def) in &self.crafts {
             world.define_craft(*id, def.clone());
         }
+        world.set_hand_crafts(self.hand_crafts.clone());
         for (id, def) in &self.teleports {
             world.define_teleport(*id, def.clone());
         }
@@ -2961,6 +2978,11 @@ impl GameData {
     }
 
     /// 직업의 단축키 스킬. 비어 있으면 액터 타입의 것을 쓴다.
+    /// 직업이 정한 기본 공격 — 없으면 액터 타입의 것을 그대로 쓴다.
+    pub(crate) fn class_basic_attack(&self, id: ClassId) -> Option<SkillId> {
+        self.class_basic_attacks.get(&id).copied()
+    }
+
     pub(crate) fn class_skills(&self, id: ClassId) -> Option<&[SkillId]> {
         self.class_skills.get(&id).map(Vec::as_slice)
     }
