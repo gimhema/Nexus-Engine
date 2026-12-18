@@ -49,4 +49,20 @@
         skill_cell: 24.00,
         buff_cell: 18.00,
     ),
+    // 스킨 (UI 4단계) — 위젯을 색 대신 그림으로. 이름 → 상태별 그림 (normal·hover·press·disabled·selected·fill·frame).
+    // 그림 한 칸 = (image, region: Some((x, y, w, h)), border: 9-slice 가장자리(그림 픽셀), edge: Some(화면 UI 픽셀)).
+    // 위젯은 skin: Some("이름") 으로 고르고, 고르지 않으면 default_skins 의 그 역할(button·bar·cell·panel·row) 스킨.
+    // 위젯 편집기(F7)의 "스킨" 에서 고르고·고치고·내장 생성기나 생성형 이미지 명령(NEXUS_IMAGEGEN_CMD)으로 만든다.
+    skins: {
+        "gold_bar": (normal:Some((image:"assets/ui/skins/gold_bar.png",region:Some((0,0,64,12)),border:4)),fill:Some((image:"assets/ui/skins/gold_bar.png",region:Some((0,12,64,12)))),frame:Some((image:"assets/ui/skins/gold_bar.png",region:Some((0,24,64,12)),border:4)),fill_inset:(1,1,1,1),tint_fill:true),
+        "gold_button": (normal:Some((image:"assets/ui/skins/gold_button.png",region:Some((0,0,48,20)),border:7)),hover:Some((image:"assets/ui/skins/gold_button.png",region:Some((0,20,48,20)),border:7)),press:Some((image:"assets/ui/skins/gold_button.png",region:Some((0,40,48,20)),border:7)),disabled:Some((image:"assets/ui/skins/gold_button.png",region:Some((0,60,48,20)),border:7)),text:Some((0.96,0.92,0.82,1.0)),text_hover:Some((1.0,1.0,1.0,1.0))),
+        "gold_cell": (normal:Some((image:"assets/ui/skins/gold_cell.png",region:Some((0,0,24,24)),border:7)),hover:Some((image:"assets/ui/skins/gold_cell.png",region:Some((0,24,24,24)),border:7)),selected:Some((image:"assets/ui/skins/gold_cell.png",region:Some((0,48,24,24)),border:7))),
+        "gold_row": (hover:Some((image:"assets/ui/skins/gold_row.png",region:Some((0,0,48,16)),border:5)),press:Some((image:"assets/ui/skins/gold_row.png",region:Some((0,16,48,16)),border:5)),selected:Some((image:"assets/ui/skins/gold_row.png",region:Some((0,32,48,16)),border:5))),
+    },
+    default_skins: (
+        button: Some("gold_button"),
+        bar: Some("gold_bar"),
+        cell: Some("gold_cell"),
+        row: Some("gold_row"),
+    ),
 )

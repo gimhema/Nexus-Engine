@@ -346,7 +346,7 @@ impl SimWorld {
             if self.item_def(item).is_none() {
                 continue;
             }
-            let stack = ItemStack { item, count };
+            let stack = ItemStack::new(item, count);
             let e = self.spawn_ground_item(center, stack);
             events.push(Event::ItemSpawned {
                 item: e,

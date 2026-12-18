@@ -485,6 +485,15 @@ pub(crate) struct ThemeFile {
     /// 위젯 색·칸 크기 (UI 1단계) — 적지 않으면 엔진 기본값.
     #[serde(default, skip_serializing_if = "Style::is_default")]
     pub(crate) style: Style,
+    /// 스킨 — 이름 → 상태별 그림 (UI 4단계, `crate::ui_skin`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) skins: BTreeMap<String, crate::ui_skin::Skin>,
+    /// 위젯이 스킨을 고르지 않았을 때 역할마다 쓰는 스킨.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::ui_skin::DefaultSkins::is_default"
+    )]
+    pub(crate) default_skins: crate::ui_skin::DefaultSkins,
 }
 
 /// 시스템 폰트 설정 — 파일을 찾아 글자를 그때그때 구워 쓴다.
@@ -604,6 +613,9 @@ pub(crate) struct Widget {
     /// 이 위젯만의 색 (UI 1단계) — 적은 칸만 테마 `style` 을 덮어쓴다.
     #[serde(default, skip_serializing_if = "WidgetStyle::is_empty")]
     pub(crate) style: WidgetStyle,
+    /// 스킨 이름 (UI 4단계) — 없으면 테마의 그 역할 기본 스킨, `Some("")` 이면 스킨 없이 색만.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) skin: Option<String>,
     /// 자식 — 이 위젯의 사각형이 자식들의 부모 사각형이 된다.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) children: Vec<Widget>,
@@ -619,6 +631,7 @@ impl Widget {
             show: Show::Always,
             kind,
             style: WidgetStyle::default(),
+            skin: None,
             children: Vec::new(),
         }
     }
@@ -1832,6 +1845,32 @@ struct PanelUv {
     image: (f32, f32),
 }
 
+/// 스킨 상태 (UI 4단계).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkinState {
+    Normal,
+    Hover,
+    Press,
+    Selected,
+}
+
+/// 위젯 종류가 스킨을 쓰는 역할 — 없으면 스킨을 쓰지 않는 위젯.
+pub(crate) fn skin_role(kind: &WidgetKind) -> Option<crate::ui_skin::SkinRole> {
+    use crate::ui_skin::SkinRole;
+    match kind {
+        WidgetKind::Button { .. } => Some(SkinRole::Button),
+        WidgetKind::Bar { .. } => Some(SkinRole::Bar),
+        WidgetKind::Panel { frame: true } => Some(SkinRole::Panel),
+        WidgetKind::List { .. } => Some(SkinRole::Row),
+        WidgetKind::Skills
+        | WidgetKind::ItemGrid { .. }
+        | WidgetKind::EquipSlot { .. }
+        | WidgetKind::RecipeIcon
+        | WidgetKind::PickedIcon { .. } => Some(SkinRole::Cell),
+        _ => None,
+    }
+}
+
 /// 화면 사각형 — 왼쪽 위 기준 (UI 좌표 규약).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Rect {
@@ -2212,6 +2251,38 @@ impl Screens {
         if let Some(theme) = self.theme.as_mut() {
             theme.style = style;
         }
+    }
+
+    /// 테마의 스킨 표와 기본 스킨 (UI 4단계).
+    pub(crate) fn skin_set(&self) -> crate::ui_skin::SkinSet {
+        self.theme
+            .as_ref()
+            .map(|t| crate::ui_skin::SkinSet {
+                skins: t.skins.clone(),
+                defaults: t.default_skins.clone(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// 스킨을 바꾼다 (편집기 — 저장은 따로).
+    pub(crate) fn set_skins(&mut self, set: &crate::ui_skin::SkinSet) {
+        if let Some(theme) = self.theme.as_mut()
+            && (theme.skins != set.skins || theme.default_skins != set.defaults)
+        {
+            theme.skins = set.skins.clone();
+            theme.default_skins = set.defaults.clone();
+        }
+    }
+
+    /// 이 위젯이 쓰는 스킨 — 위젯이 고른 것, 아니면 그 역할의 기본 스킨.
+    fn skin_for(&self, w: &Widget) -> Option<&crate::ui_skin::Skin> {
+        let theme = self.theme.as_ref()?;
+        let name = match &w.skin {
+            Some(name) if name.is_empty() => return None,
+            Some(name) => name.as_str(),
+            None => theme.default_skins.get(skin_role(&w.kind)?)?,
+        };
+        theme.skins.get(name)
     }
 
     pub(crate) fn theme(&self) -> Option<&ThemeFile> {
@@ -2664,7 +2735,12 @@ impl Screens {
                         );
                     }
                     WidgetKind::Panel { frame } => {
-                        if *frame {
+                        let skinned = *frame
+                            && self.skin_for(laid.widget).is_some_and(|skin| {
+                                self.skin_state(skin, SkinState::Normal, r, bias(BIAS_BACK), out)
+                            });
+                        if skinned {
+                        } else if *frame {
                             self.nine_slice(
                                 panel,
                                 self.texture,
@@ -2683,18 +2759,23 @@ impl Screens {
                     WidgetKind::Bar { source, color } => {
                         let (value, max) = source.values(values);
                         let fill_color = [color.0, color.1, color.2, 1.0];
-                        rect(r.grow(self.scale()), st.bar_edge, bias(BIAS_EDGE), out);
-                        rect(r, st.bar_back, bias(BIAS_BACK), out);
-                        let t = ratio(value, max);
-                        if t > 0.0 {
-                            rect(r.fraction(t), fill_color, bias(BIAS_FILL), out);
+                        if let Some(skin) = self.skin_for(laid.widget) {
+                            self.skinned_bar(skin, ratio(value, max), fill_color, r, &bias, out);
+                        } else {
+                            rect(r.grow(self.scale()), st.bar_edge, bias(BIAS_EDGE), out);
+                            rect(r, st.bar_back, bias(BIAS_BACK), out);
+                            let t = ratio(value, max);
+                            if t > 0.0 {
+                                rect(r.fraction(t), fill_color, bias(BIAS_FILL), out);
+                            }
                         }
                     }
                     WidgetKind::Items { columns } => {
                         self.items(st, values, *columns, r, &bias, out);
                     }
                     WidgetKind::Skills => {
-                        self.skills(st, values, r, &bias, out);
+                        let skin = self.skin_for(laid.widget);
+                        self.skills(st, skin, values, r, &bias, out);
                     }
                     WidgetKind::Buffs => {
                         self.buffs(st, values, r, &bias, out);
@@ -2705,13 +2786,21 @@ impl Screens {
                         source,
                     } => {
                         let id = laid.widget.id.as_str();
+                        let skin = self.skin_for(laid.widget);
                         let cells = values.grid(*source);
                         let grid = self.grid(cells, *columns, *rows, r);
                         for (slot, cell) in &grid.cells {
                             let name = format!("{id}#{slot}");
-                            let lit = hover == Some(name.as_str()) || cells.selected == Some(*slot);
+                            let state = if cells.selected == Some(*slot) {
+                                SkinState::Selected
+                            } else if hover == Some(name.as_str()) {
+                                SkinState::Hover
+                            } else {
+                                SkinState::Normal
+                            };
+                            let lit = state != SkinState::Normal;
                             let item = cells.cells[*slot].as_ref();
-                            self.item_cell(st, item, *cell, lit, &bias, out);
+                            self.item_cell(st, skin, state, item, *cell, &bias, out);
                             if lit && let Some(item) = item {
                                 tip = Some((item.name.clone(), *cell));
                             }
@@ -2735,7 +2824,13 @@ impl Screens {
                         let entry = values.equipped.iter().find(|e| e.pos == pos);
                         let item = entry.and_then(|e| e.item.as_ref());
                         let lit = hover == Some(laid.widget.id.as_str());
-                        self.item_cell(st, item, r, lit, &bias, out);
+                        let skin = self.skin_for(laid.widget);
+                        let state = if lit {
+                            SkinState::Hover
+                        } else {
+                            SkinState::Normal
+                        };
+                        self.item_cell(st, skin, state, item, r, &bias, out);
                         if let Some(item) = item {
                             if lit {
                                 tip = Some((item.name.clone(), r));
@@ -2765,12 +2860,14 @@ impl Screens {
                     }
                     WidgetKind::RecipeIcon => {
                         let output = values.recipe.as_ref().map(|v| &v.output);
-                        self.item_cell(st, output, r, false, &bias, out);
+                        let skin = self.skin_for(laid.widget);
+                        self.item_cell(st, skin, SkinState::Normal, output, r, &bias, out);
                     }
                     WidgetKind::PickedIcon { source } => {
                         let cells = values.grid(*source);
                         let picked = cells.selected.and_then(|i| cells.cells.get(i)?.as_ref());
-                        self.item_cell(st, picked, r, false, &bias, out);
+                        let skin = self.skin_for(laid.widget);
+                        self.item_cell(st, skin, SkinState::Normal, picked, r, &bias, out);
                     }
                     WidgetKind::Minimap { range } => {
                         self.minimap(st, values, *range, r, &bias, out);
@@ -2784,23 +2881,58 @@ impl Screens {
                     }
                     WidgetKind::Button { label, .. } => {
                         let id = laid.widget.id.as_str();
-                        let back = if pressed == Some(id) {
-                            st.button_press
-                        } else if hover == Some(id) {
-                            st.button_hover
-                        } else {
-                            st.button_back
-                        };
-                        rect(r.grow(self.scale()), st.button_edge, bias(BIAS_EDGE), out);
-                        rect(r, back, bias(BIAS_BACK), out);
-                        let color = if hover == Some(id) {
-                            st.text
-                        } else {
-                            st.text_dim
-                        };
-                        let (tw, th) = self.text_size(label);
-                        let at = Rect::new(r.x + (r.w - tw) * 0.5, r.y + (r.h - th) * 0.5, tw, th);
-                        self.text(label, at, color, bias(BIAS_TEXT), out);
+                        let mut skinned_button = false;
+                        if let Some(skin) = self.skin_for(laid.widget) {
+                            let state = if pressed == Some(id) {
+                                SkinState::Press
+                            } else if hover == Some(id) {
+                                SkinState::Hover
+                            } else {
+                                SkinState::Normal
+                            };
+                            if self.skin_state(skin, state, r, bias(BIAS_BACK), out) {
+                                let color = if state == SkinState::Normal {
+                                    skin.text.unwrap_or(st.text_dim)
+                                } else {
+                                    skin.text_hover.or(skin.text).unwrap_or(st.text)
+                                };
+                                let (tw, th) = self.text_size(label);
+                                // 눌리면 글자가 한 픽셀 내려간다
+                                let dy = if state == SkinState::Press {
+                                    self.scale()
+                                } else {
+                                    0.0
+                                };
+                                let at = Rect::new(
+                                    r.x + (r.w - tw) * 0.5,
+                                    r.y + (r.h - th) * 0.5 + dy,
+                                    tw,
+                                    th,
+                                );
+                                self.text(label, at, color, bias(BIAS_TEXT), out);
+                                skinned_button = true;
+                            }
+                        }
+                        if !skinned_button {
+                            let back = if pressed == Some(id) {
+                                st.button_press
+                            } else if hover == Some(id) {
+                                st.button_hover
+                            } else {
+                                st.button_back
+                            };
+                            rect(r.grow(self.scale()), st.button_edge, bias(BIAS_EDGE), out);
+                            rect(r, back, bias(BIAS_BACK), out);
+                            let color = if hover == Some(id) {
+                                st.text
+                            } else {
+                                st.text_dim
+                            };
+                            let (tw, th) = self.text_size(label);
+                            let at =
+                                Rect::new(r.x + (r.w - tw) * 0.5, r.y + (r.h - th) * 0.5, tw, th);
+                            self.text(label, at, color, bias(BIAS_TEXT), out);
+                        }
                     }
                     WidgetKind::Image {
                         path,
@@ -2829,7 +2961,24 @@ impl Screens {
                             let name = format!("{id}#{i}");
                             let lit = enabled && hover == Some(name.as_str());
                             let row = &rows[i];
-                            if lit {
+                            let row_skin = self.skin_for(laid.widget);
+                            let row_state = if lit && pressed == Some(name.as_str()) {
+                                Some(SkinState::Press)
+                            } else if lit {
+                                Some(SkinState::Hover)
+                            } else if row.selected {
+                                Some(SkinState::Selected)
+                            } else {
+                                None
+                            };
+                            let skinned = match (row_skin, row_state) {
+                                (Some(skin), Some(state)) => {
+                                    self.row_skin(skin, state, cell, bias(BIAS_BACK), out)
+                                }
+                                _ => false,
+                            };
+                            if skinned {
+                            } else if lit {
                                 let back = if pressed == Some(name.as_str()) {
                                     st.button_press
                                 } else {
@@ -2856,7 +3005,15 @@ impl Screens {
                                     side,
                                     side,
                                 );
-                                self.item_cell(st, Some(icon), at, false, &bias, out);
+                                self.item_cell(
+                                    st,
+                                    None,
+                                    SkinState::Normal,
+                                    Some(icon),
+                                    at,
+                                    &bias,
+                                    out,
+                                );
                                 pad += side + 4.0 * self.scale();
                             }
                             let y = cell.y + (cell.h - th) * 0.5;
@@ -2896,7 +3053,11 @@ impl Screens {
         // 아이템 이름 풍선 — 칸 오른쪽 아래에, 화면 밖으로 나가면 왼쪽·위로.
         if let Some((name, at)) = tip {
             let s = self.scale();
-            let (tw, th) = self.text_size(&name);
+            // 여러 줄 — 장비 이름 아래 효과 줄 (`nexus_sim::gear`)
+            let lines: Vec<&str> = name.lines().collect();
+            let sizes: Vec<(f32, f32)> = lines.iter().map(|l| self.text_size(l)).collect();
+            let tw = sizes.iter().map(|s| s.0).fold(0.0, f32::max);
+            let th: f32 = sizes.iter().map(|s| s.1).sum();
             let pad = 4.0 * s;
             let (w, h) = (tw + pad * 2.0, th + pad * 2.0);
             let mut x = at.x + at.w * 0.6;
@@ -2911,13 +3072,23 @@ impl Screens {
             let bias = |slot: f32| (base + slot) * DEPTH_LAYER;
             rect(r.grow(s), base_style.button_edge, bias(BIAS_EDGE), out);
             rect(r, base_style.tooltip_back, bias(BIAS_BACK), out);
-            self.text(
-                &name,
-                Rect::new(x + pad, y + pad, tw, th),
-                base_style.text,
-                bias(BIAS_TEXT),
-                out,
-            );
+            let mut ly = y + pad;
+            for (i, (line, (lw, lh))) in lines.iter().zip(&sizes).enumerate() {
+                // 첫 줄(이름) 아래 효과 줄은 금빛
+                let color = if i == 0 {
+                    base_style.text
+                } else {
+                    [1.0, 0.82, 0.35, 1.0]
+                };
+                self.text(
+                    line,
+                    Rect::new(x + pad, ly, *lw, *lh),
+                    color,
+                    bias(BIAS_TEXT),
+                    out,
+                );
+                ly += lh;
+            }
         }
 
         out.push(RenderCommand::SetSpace(Space::World));
@@ -2948,25 +3119,37 @@ impl Screens {
     }
 
     /// 아이템 칸 하나 — 바탕·테두리, 아이콘(없으면 색 네모), 겹친 개수. 빈 칸이면 바탕만.
+    #[allow(clippy::too_many_arguments)]
     fn item_cell(
         &self,
         st: &Style,
+        skin: Option<&crate::ui_skin::Skin>,
+        state: SkinState,
         item: Option<&ItemCell>,
         r: Rect,
-        lit: bool,
         bias: &dyn Fn(f32) -> f32,
         out: &mut Vec<RenderCommand>,
     ) {
         let s = self.scale();
-        let edge = if lit { st.button_edge } else { st.cell_edge };
-        rect(r, edge, bias(BIAS_EDGE), out);
+        let lit = state != SkinState::Normal;
+        let skinned = skin.is_some_and(|skin| {
+            let drawn = self.skin_state(skin, state, r, bias(BIAS_BACK), out);
+            if drawn && let Some(frame) = &skin.frame {
+                self.skin_image(frame, [1.0; 4], r, bias(BIAS_SHADE), out);
+            }
+            drawn
+        });
         let inner = r.grow(-s);
-        rect(
-            inner,
-            if lit { st.button_hover } else { st.slot_back },
-            bias(BIAS_BACK),
-            out,
-        );
+        if !skinned {
+            let edge = if lit { st.button_edge } else { st.cell_edge };
+            rect(r, edge, bias(BIAS_EDGE), out);
+            rect(
+                inner,
+                if lit { st.button_hover } else { st.slot_back },
+                bias(BIAS_BACK),
+                out,
+            );
+        }
         let Some(item) = item else { return };
         let art = inner.grow(-(inner.w * 0.12).max(s).floor());
         let drawn = item
@@ -3174,6 +3357,7 @@ impl Screens {
     fn skills(
         &self,
         st: &Style,
+        skin: Option<&crate::ui_skin::Skin>,
         values: &Values,
         r: Rect,
         bias: &dyn Fn(f32) -> f32,
@@ -3183,7 +3367,24 @@ impl Screens {
         let (cell, gap) = (r.h, 3.0 * s);
         for (i, slot) in values.skills.iter().enumerate() {
             let cell_rect = Rect::new(r.x + i as f32 * (cell + gap), r.y, cell, cell);
-            rect(cell_rect, st.slot_back, bias(BIAS_BACK), out);
+            let skinned = skin.is_some_and(|skin| {
+                let drawn =
+                    self.skin_state(skin, SkinState::Normal, cell_rect, bias(BIAS_BACK), out);
+                if drawn && let Some(frame) = &skin.frame {
+                    // 쿨타임 그늘 위·숫자 아래
+                    self.skin_image(
+                        frame,
+                        [1.0; 4],
+                        cell_rect,
+                        bias(BIAS_SHADE) + DEPTH_LAYER * 0.2,
+                        out,
+                    );
+                }
+                drawn
+            });
+            if !skinned {
+                rect(cell_rect, st.slot_back, bias(BIAS_BACK), out);
+            }
             let inner = cell_rect.grow(-2.0 * s);
             let fill = if slot.usable {
                 st.skill_fill
@@ -3228,6 +3429,11 @@ impl Screens {
     /// (텍스처 해제 API 가 없다) — 그림 파일을 바꿨으면 다시 시작한다.
     pub(crate) fn ensure_images(&mut self, renderer: &mut dyn Renderer) -> Vec<String> {
         let mut wanted: BTreeSet<String> = self.icon_paths.clone();
+        if let Some(theme) = &self.theme {
+            for skin in theme.skins.values() {
+                wanted.extend(skin.images().map(str::to_owned));
+            }
+        }
         for screen in self.screens.values() {
             let mut stack: Vec<&Widget> = screen.widgets.iter().collect();
             while let Some(w) = stack.pop() {
@@ -3269,6 +3475,182 @@ impl Screens {
             Some(Ok((_, size))) => *size,
             _ => (32, 32),
         }
+    }
+
+    /// 스킨 그림 한 칸을 사각형에 (UI 4단계) — 그림이 아직 없으면 `false` (부르는 쪽이 색으로 대신한다).
+    fn skin_image(
+        &self,
+        img: &crate::ui_skin::SkinImage,
+        tint: [f32; 4],
+        r: Rect,
+        bias: f32,
+        out: &mut Vec<RenderCommand>,
+    ) -> bool {
+        let Some(Ok((texture, size))) = self.images.get(&img.image) else {
+            return false;
+        };
+        let (x, y, w, h) = img.region.unwrap_or((0, 0, size.0, size.1));
+        if x + w > size.0 || y + h > size.1 || w == 0 || h == 0 {
+            return false;
+        }
+        if img.border > 0 && img.border * 2 < w.min(h) {
+            let p = PanelUv {
+                rect: (x as f32, y as f32, w as f32, h as f32),
+                border: img.border as f32,
+                image: (size.0 as f32, size.1 as f32),
+            };
+            let b = img.edge.unwrap_or(img.border) as f32 * self.scale();
+            self.nine_slice_edge(p, b, *texture, tint, r, bias, out);
+        } else {
+            out.push(RenderCommand::DrawRect {
+                center: r.center(),
+                size: r.size(),
+                rotation: 0.0,
+                z: 0.0,
+                depth_bias: bias,
+                color: tint,
+                uv: UvRect::from_pixels(x, y, w, h, *size),
+                texture: *texture,
+            });
+        }
+        true
+    }
+
+    /// 스킨 그림을 왼쪽부터 `t` 만큼만 (막대 채움) — 그림도 같은 비율로 자른다.
+    fn skin_image_cropped(
+        &self,
+        img: &crate::ui_skin::SkinImage,
+        t: f32,
+        tint: [f32; 4],
+        r: Rect,
+        bias: f32,
+        out: &mut Vec<RenderCommand>,
+    ) -> bool {
+        let Some(Ok((texture, size))) = self.images.get(&img.image) else {
+            return false;
+        };
+        let (x, y, w, h) = img.region.unwrap_or((0, 0, size.0, size.1));
+        if x + w > size.0 || y + h > size.1 || w == 0 || h == 0 {
+            return false;
+        }
+        let t = t.clamp(0.0, 1.0);
+        if t <= 0.0 {
+            return true;
+        }
+        let shown = r.fraction(t);
+        let (iw, ih) = (size.0 as f32, size.1 as f32);
+        out.push(RenderCommand::DrawRect {
+            center: shown.center(),
+            size: shown.size(),
+            rotation: 0.0,
+            z: 0.0,
+            depth_bias: bias,
+            color: tint,
+            uv: UvRect {
+                min: Vec2::new(x as f32 / iw, y as f32 / ih),
+                max: Vec2::new((x as f32 + w as f32 * t) / iw, (y + h) as f32 / ih),
+            },
+            texture: *texture,
+        });
+        true
+    }
+
+    /// 상태 그림 — 그 상태 그림이 없으면 `normal` 로 대신한다 (마우스 올림은 밝게 덮고, 눌림은 어둡게 곱한다).
+    /// 아무것도 못 그렸으면 `false`.
+    #[allow(clippy::too_many_arguments)]
+    fn skin_state(
+        &self,
+        skin: &crate::ui_skin::Skin,
+        state: SkinState,
+        r: Rect,
+        bias: f32,
+        out: &mut Vec<RenderCommand>,
+    ) -> bool {
+        let own = match state {
+            SkinState::Normal => skin.normal.as_ref(),
+            SkinState::Hover => skin.hover.as_ref(),
+            SkinState::Press => skin.press.as_ref(),
+            SkinState::Selected => skin.selected.as_ref(),
+        };
+        if let Some(img) = own {
+            return self.skin_image(img, [1.0; 4], r, bias, out);
+        }
+        let Some(normal) = skin.normal.as_ref() else {
+            return false;
+        };
+        match state {
+            SkinState::Press => self.skin_image(normal, [0.72, 0.72, 0.72, 1.0], r, bias, out),
+            SkinState::Hover | SkinState::Selected => {
+                let drawn = self.skin_image(normal, [1.0; 4], r, bias, out);
+                if drawn {
+                    let glow = if state == SkinState::Hover {
+                        [1.0, 1.0, 1.0, 0.14]
+                    } else {
+                        [1.0, 0.85, 0.35, 0.22]
+                    };
+                    rect(r.grow(-self.scale()), glow, bias + DEPTH_LAYER * 0.25, out);
+                }
+                drawn
+            }
+            SkinState::Normal => self.skin_image(normal, [1.0; 4], r, bias, out),
+        }
+    }
+
+    /// 스킨 막대 — 빈 바탕(`normal`), 값만큼 자른 채움(`fill`, 안쪽 여백 `fill_inset`), 덮는 테두리(`frame`).
+    /// 채움 그림이 없으면 막대 색 사각형으로 채운다.
+    fn skinned_bar(
+        &self,
+        skin: &crate::ui_skin::Skin,
+        t: f32,
+        color: [f32; 4],
+        r: Rect,
+        bias: &dyn Fn(f32) -> f32,
+        out: &mut Vec<RenderCommand>,
+    ) {
+        let s = self.scale();
+        if let Some(back) = &skin.normal {
+            self.skin_image(back, [1.0; 4], r, bias(BIAS_BACK), out);
+        }
+        let (l, tp, rt, b) = skin.fill_inset;
+        let inner = Rect::new(
+            r.x + l as f32 * s,
+            r.y + tp as f32 * s,
+            (r.w - (l + rt) as f32 * s).max(0.0),
+            (r.h - (tp + b) as f32 * s).max(0.0),
+        );
+        let tint = if skin.tint_fill { color } else { [1.0; 4] };
+        let drawn = skin
+            .fill
+            .as_ref()
+            .is_some_and(|f| self.skin_image_cropped(f, t, tint, inner, bias(BIAS_FILL), out));
+        if !drawn && t > 0.0 {
+            rect(inner.fraction(t), color, bias(BIAS_FILL), out);
+        }
+        if let Some(frame) = &skin.frame {
+            self.skin_image(frame, [1.0; 4], r, bias(BIAS_SHADE), out);
+        }
+    }
+
+    /// 목록 줄 바탕 — 줄 스킨에 그 상태 그림이 있을 때만 (없는 상태는 `hover` 로 대신한다).
+    fn row_skin(
+        &self,
+        skin: &crate::ui_skin::Skin,
+        state: SkinState,
+        r: Rect,
+        bias: f32,
+        out: &mut Vec<RenderCommand>,
+    ) -> bool {
+        let img = match state {
+            SkinState::Press => skin.press.as_ref().or(skin.hover.as_ref()),
+            SkinState::Selected => skin.selected.as_ref().or(skin.hover.as_ref()),
+            _ => skin.hover.as_ref(),
+        };
+        let tint = if state == SkinState::Press && skin.press.is_none() {
+            [0.75, 0.75, 0.75, 1.0]
+        } else {
+            [1.0; 4]
+        };
+        img.is_some_and(|img| self.skin_image(img, tint, r, bias, out))
     }
 
     /// 그림 위젯 하나 — 늘여 그리거나(`border == 0`) 9-slice 로.
@@ -3324,8 +3706,24 @@ impl Screens {
         bias: f32,
         out: &mut Vec<RenderCommand>,
     ) {
+        self.nine_slice_edge(p, p.border * self.scale(), texture, color, r, bias, out);
+    }
+
+    /// [`nine_slice`](Self::nine_slice) — 가장자리를 화면에 `b` 픽셀로 (그림 픽셀과 다를 때).
+    #[allow(clippy::too_many_arguments)]
+    fn nine_slice_edge(
+        &self,
+        p: PanelUv,
+        b: f32,
+        texture: TextureId,
+        color: [f32; 4],
+        r: Rect,
+        bias: f32,
+        out: &mut Vec<RenderCommand>,
+    ) {
         let (x, y, w, h) = (r.x, r.y, r.w, r.h);
-        let b = p.border * self.scale();
+        // 위젯이 가장자리 둘보다 작으면 가장자리를 줄인다 (모서리가 겹쳐 뒤집히지 않게)
+        let b = b.min(w * 0.5).min(h * 0.5).max(0.0);
         let (px, py, pw, ph) = p.rect;
         let bs = p.border;
         // (화면 조각, 그림 조각) 을 가로·세로로 셋씩.

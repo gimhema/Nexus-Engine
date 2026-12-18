@@ -140,6 +140,10 @@
         3002: (name: "화염구 마도서", color: (0.95, 0.40, 0.20), icon: Some((image: "assets/icons/items.png", region: Some((256, 256, 64, 64))))),
         4001: (name: "흙 블록", color: (0.55, 0.38, 0.22), icon: Some((image: "assets/icons/items.png", region: Some((320, 256, 64, 64))))),
         4002: (name: "나무 판자", color: (0.78, 0.58, 0.34), icon: Some((image: "assets/icons/items.png", region: Some((0, 320, 64, 64))))),
+        930: (name: "강화석", color: (0.55, 0.75, 0.95), icon: Some((image: "assets/icons/items_craft.png", region: Some((192, 64, 64, 64))))),
+        931: (name: "불꽃 주문서", color: (1.0, 0.45, 0.20), icon: Some((image: "assets/icons/items_craft.png", region: Some((256, 64, 64, 64))))),
+        932: (name: "서리 주문서", color: (0.50, 0.85, 1.0), icon: Some((image: "assets/icons/items_craft.png", region: Some((320, 64, 64, 64))))),
+        933: (name: "생명 주문서", color: (0.45, 0.92, 0.50), icon: Some((image: "assets/icons/items_craft.png", region: Some((0, 128, 64, 64))))),
         910: (name: "돌 조각", color: (0.6, 0.6, 0.62), icon: Some((image: "assets/icons/items.png", region: Some((64, 320, 64, 64))))),
         920: (name: "통나무", color: (0.55, 0.38, 0.20), icon: Some((image: "assets/icons/items.png", region: Some((128, 320, 64, 64))))),
         921: (name: "풀", color: (0.40, 0.70, 0.30), icon: Some((image: "assets/icons/items.png", region: Some((192, 320, 64, 64))))),
@@ -151,10 +155,10 @@
         506: (name: "신속의 영약", color: (0.45, 0.95, 0.72)),
         507: (name: "힘의 물약", color: (0.95, 0.45, 0.20)),
         508: (name: "재생 물약", color: (0.42, 0.90, 0.48)),
-        911: (name: "늑대 송곳니", color: (0.85, 0.92, 0.98)),
-        912: (name: "불꽃 잔재", color: (1.0, 0.50, 0.18)),
-        913: (name: "낡은 뼈", color: (0.88, 0.84, 0.74)),
-        914: (name: "이끼 핵", color: (0.42, 0.68, 0.36)),
+        911: (name: "늑대 송곳니", color: (0.85, 0.92, 0.98), icon: Some((image: "assets/icons/items_craft.png", region: Some((64, 128, 64, 64))))),
+        912: (name: "불꽃 잔재", color: (1.0, 0.50, 0.18), icon: Some((image: "assets/icons/items_craft.png", region: Some((128, 128, 64, 64))))),
+        913: (name: "낡은 뼈", color: (0.88, 0.84, 0.74), icon: Some((image: "assets/icons/items_craft.png", region: Some((192, 128, 64, 64))))),
+        914: (name: "이끼 핵", color: (0.42, 0.68, 0.36), icon: Some((image: "assets/icons/items_craft.png", region: Some((256, 128, 64, 64))))),
         2601: (name: "나무 목걸이", color: (0.68, 0.48, 0.28)),
         2602: (name: "서리 수정 목걸이", color: (0.55, 0.85, 1.0)),
         2603: (name: "송곳니 반지", color: (0.92, 0.88, 0.78)),
@@ -166,6 +170,22 @@
         3005: (name: "충격 강타 비급", color: (0.95, 0.55, 0.22)),
         3006: (name: "전투 함성 교본", color: (0.90, 0.30, 0.25)),
         3007: (name: "바람 칼날 비급", color: (0.50, 0.90, 1.0)),
+        3008: (name: "십자 베기 비급", color: (1.0, 0.62, 0.35)),
+        3009: (name: "여명의 등불 교본", color: (1.0, 0.86, 0.45)),
+        3010: (name: "낙뢰 마도서", color: (0.50, 0.82, 1.0)),
+        3011: (name: "침묵의 낙인 마도서", color: (0.72, 0.42, 0.98)),
+        3012: (name: "별빛 관통 비급", color: (0.65, 0.92, 1.0)),
+        3013: (name: "서리 화살비 비급", color: (0.55, 0.88, 1.0)),
+        // 추가 제작 재료·소비·장비 (아이콘: items_craft.png)
+        510: (name: "열매 주스", color: (0.85, 0.30, 0.62), icon: Some((image: "assets/icons/items_craft.png", region: Some((256, 0, 64, 64))))),
+        511: (name: "집중의 비약", color: (0.38, 0.88, 1.0), icon: Some((image: "assets/icons/items_craft.png", region: Some((320, 0, 64, 64))))),
+        924: (name: "철광석", color: (0.62, 0.68, 0.76), icon: Some((image: "assets/icons/items_craft.png", region: Some((0, 0, 64, 64))))),
+        925: (name: "야생 열매", color: (0.90, 0.25, 0.45), icon: Some((image: "assets/icons/items_craft.png", region: Some((64, 0, 64, 64))))),
+        926: (name: "송진", color: (0.92, 0.68, 0.22), icon: Some((image: "assets/icons/items_craft.png", region: Some((128, 0, 64, 64))))),
+        927: (name: "철 주괴", color: (0.78, 0.84, 0.90), icon: Some((image: "assets/icons/items_craft.png", region: Some((192, 0, 64, 64))))),
+        1205: (name: "사냥꾼 활", color: (0.68, 0.48, 0.28), parts: [(sheet: "assets/models/starters/human_m/weapon_bow.glb", race: Some(1)), (sheet: "assets/models/starters/troll/weapon_bow.glb", race: Some(3)), (sheet: "assets/models/starters/dragonkin/weapon_bow.glb", race: Some(4))], icon: Some((image: "assets/icons/items_craft.png", region: Some((0, 64, 64, 64))))),
+        1206: (name: "서리 지팡이", color: (0.48, 0.85, 1.0), parts: [(sheet: "assets/models/starters/human_m/weapon_frost_staff.glb", race: Some(1)), (sheet: "assets/models/starters/troll/weapon_frost_staff.glb", race: Some(3)), (sheet: "assets/models/starters/dragonkin/weapon_frost_staff.glb", race: Some(4))], icon: Some((image: "assets/icons/items_craft.png", region: Some((64, 64, 64, 64))))),
+        1207: (name: "철 도끼", color: (0.72, 0.78, 0.86), parts: [(sheet: "assets/models/starters/human_m/weapon_axe.glb", race: Some(1)), (sheet: "assets/models/starters/troll/weapon_axe.glb", race: Some(3)), (sheet: "assets/models/starters/dragonkin/weapon_axe.glb", race: Some(4))], icon: Some((image: "assets/icons/items_craft.png", region: Some((128, 64, 64, 64))))),
     },
 
     // 낮과 밤 — 색은 sRGB (0~1). 한낮에는 조명을 켜지 않는다(그림 색 그대로). 해 질 녘·새벽 twilight_hours 동안
@@ -184,6 +204,13 @@
     // 소리 (T8) — 받아 둔 파일을 sound 블록에 적는다. 일 이름과 형식은 apps/world-editor/src/sound.rs 모듈 문서,
     // 레벨 배경음악은 레벨 파일의 bgm.
 
+    // 인챈트 이름 — 장비 이름 뒤에 [불꽃] 처럼 붙는다. 번호는 rules.ron 의 enchants.
+    enchants: {
+        1: (name: "불꽃"),
+        2: (name: "서리"),
+        3: (name: "생명"),
+    },
+
     buffs: {
         1: (name: "독", color: (0.45, 0.7, 0.25), aura_fx: Some(20)),
         2: (name: "수호", color: (0.3, 0.5, 0.85), aura_fx: Some(7)),
@@ -193,6 +220,7 @@
         6: (name: "분노", color: (0.98, 0.42, 0.22), aura_fx: Some(29)),
         7: (name: "집중", color: (0.45, 0.88, 1.0), aura_fx: Some(28)),
         8: (name: "기절", color: (1.0, 0.88, 0.25), aura_fx: Some(34)),
+        9: (name: "침묵", color: (0.72, 0.42, 0.98), aura_fx: Some(43)),
     },
 
     // 이펙트 (FX) — 캔버스가 구운 플립북(WorldCanvas fx/<이름>.fx.json → tools/build_effects.mjs)을 띄우는 법.
@@ -235,6 +263,16 @@
         32: (sheet: "assets/fx/wind_blade.sheet.ron", size: 0.9, place: Stand, mount: Body, color: (0.45, 0.95, 0.3), light: Some((color: (0.42, 0.9, 0.25), radius: 2.0, intensity: 0.8))),
         33: (sheet: "assets/fx/mend.sheet.ron", size: 1.2, place: Stand, mount: Feet, lift: 0.7, color: (0.5, 1.0, 0.6), light: Some((color: (0.45, 0.95, 0.55), radius: 2.0, intensity: 0.6))),
         34: (sheet: "assets/fx/hit_spark.sheet.ron", size: 1.05, place: Top, mount: Head, color: (1.0, 0.9, 0.25), light: Some((color: (1.0, 0.88, 0.25), radius: 2.0, intensity: 0.9))),
+        35: (sheet: "assets/fx/cross_slash.sheet.ron", size: 1.65, place: Top, mount: Body, follow: true, light: Some((color: (1.0, 0.68, 0.4), radius: 3.2, intensity: 1.5))),
+        36: (sheet: "assets/fx/lantern_flare.sheet.ron", size: 6.4, place: Ground, fit_area: true, light: Some((color: (1.0, 0.88, 0.52), radius: 5.5, intensity: 2.2))),
+        37: (sheet: "assets/fx/lightning.sheet.ron", size: 2.4, place: Top, mount: Feet, lift: 0.9, light: Some((color: (0.6, 0.88, 1.0), radius: 5.0, intensity: 2.4))),
+        38: (sheet: "assets/fx/silence_seal.sheet.ron", size: 4.0, place: Ground, fit_area: true, light: Some((color: (0.7, 0.4, 1.0), radius: 3.2, intensity: 1.3))),
+        39: (sheet: "assets/fx/pierce_shot.sheet.ron", size: 1.35, place: Stand, mount: Body, light: Some((color: (0.55, 0.88, 1.0), radius: 3.0, intensity: 1.3))),
+        40: (sheet: "assets/fx/arrow_rain.sheet.ron", size: 3.4, place: Top, mount: Feet, lift: 0.9, light: Some((color: (0.55, 0.88, 1.0), radius: 4.2, intensity: 1.4))),
+        41: (sheet: "assets/fx/arcane_bolt.sheet.ron", size: 0.78, place: Stand, mount: Body, light: Some((color: (0.65, 0.45, 1.0), radius: 2.4, intensity: 1.1, flicker: 0.15))),
+        42: (sheet: "assets/fx/arrow_shot.sheet.ron", size: 0.85, place: Stand, blend: Alpha, mount: Body),
+        43: (sheet: "assets/fx/guard_aura.sheet.ron", size: 1.25, place: Ground, color: (0.72, 0.42, 0.98), light: Some((color: (0.68, 0.38, 0.95), radius: 2.0, intensity: 0.6))),
+        44: (sheet: "assets/fx/hit_spark.sheet.ron", size: 0.9, place: Top, mount: Body, color: (0.78, 0.52, 1.0), light: Some((color: (0.7, 0.45, 1.0), radius: 2.0, intensity: 1.0))),
     },
 
     // 스킬 이름 · 스킬창 설명(description) · 아이콘(icon — 아이템 아이콘과 같은 모양, 없으면 쓰는 방식 색 네모).
@@ -264,9 +302,15 @@
         23: (name: "충격 강타", description: "전방의 적들을 힘껏 후려쳐 잠시 기절시킨다.", cast_fx: Some(2), hit_fx: Some(15)),
         24: (name: "전투 함성", description: "우렁찬 함성으로 12초 동안 위력을 끌어올린다.", cast_fx: Some(29)),
         25: (name: "서리 폭풍", description: "서리 화살과 화염구를 엮은 기술 — 고른 지점에 얼음 폭풍을 일으켜 둔화시킨다.", area_fx: Some(30), hit_fx: Some(24)),
-        27: (name: "마력 탄", description: "마법사 기본 공격 — 커서 쪽으로 마력 덩어리를 쏜다.", projectile_fx: Some(22), hit_fx: Some(11)),
-        28: (name: "화살", description: "궁수 기본 공격 — 커서 쪽으로 화살을 쏜다.", projectile_fx: Some(32), hit_fx: Some(1)),
+        27: (name: "마력 탄", description: "마법사 기본 공격 — 커서 쪽으로 마력 덩어리를 쏜다.", projectile_fx: Some(41), hit_fx: Some(44)),
+        28: (name: "화살", description: "궁수 기본 공격 — 커서 쪽으로 화살을 쏜다.", projectile_fx: Some(42), hit_fx: Some(1)),
         26: (name: "맹독 돌풍", description: "돌풍 베기와 독화살을 엮은 기술 — 전방에 독기 어린 돌풍을 몰아친다.", cast_fx: Some(31), hit_fx: Some(19)),
+        29: (name: "십자 베기", description: "전방을 엇갈리게 두 번 크게 베어 강한 피해를 준다.", cast_fx: Some(35), hit_fx: Some(15)),
+        30: (name: "여명의 등불", description: "주변 3.2m 에 따뜻한 빛을 퍼뜨려 적을 물리치고 자신을 회복한다.", area_fx: Some(36), hit_fx: Some(1)),
+        31: (name: "낙뢰", description: "고른 지점에 벼락을 내려쳐 강한 피해와 함께 잠시 기절시킨다.", area_fx: Some(37), hit_fx: Some(21)),
+        32: (name: "침묵의 낙인", description: "고른 지점에 보라빛 마법진을 새겨 적을 침묵시킨다.", area_fx: Some(38), hit_fx: Some(44)),
+        33: (name: "별빛 관통", description: "눈부신 빛을 두른 사격을 멀리 곧게 날려 적을 꿰뚫는다.", projectile_fx: Some(39), hit_fx: Some(21)),
+        34: (name: "서리 화살비", description: "고른 지점에 차가운 화살비를 쏟아 주변 적들을 둔화시킨다.", area_fx: Some(40), hit_fx: Some(24)),
     },
 
     // 진영의 표시 이름. 번호는 rules.ron 의 진영 번호(서버 EFactionId 번호 공간)와 같다.

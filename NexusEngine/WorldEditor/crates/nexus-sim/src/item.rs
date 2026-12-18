@@ -116,11 +116,49 @@ impl ItemDef {
     }
 }
 
+/// 인챈트 번호 — 서버와 같은 ID 공간 (`crate::gear`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct EnchantId(pub u16);
+
+/// 아이템 한 개(한 칸)만의 상태 — **장비 인스턴스** (`crate::gear`). 번호가 같은 장비라도 강화 수치·인챈트가 다를 수 있다.
+///
+/// 기본값(강화 0·인챈트 없음)이 "평범한 아이템" 이고, 평범한 것끼리만 한 칸에 겹친다.
+/// 칸을 옮길 때(장착·벗기·창고·땅)는 [`ItemStack`] 통째로 옮기므로 이 값이 따라간다.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct ItemExtra {
+    /// 강화 수치 (+0, +1, …).
+    pub enhance: u8,
+    /// 붙은 인챈트 — 하나만. 새로 바르면 덮어쓴다.
+    pub enchant: Option<EnchantId>,
+}
+
+impl ItemExtra {
+    /// 강화도 인챈트도 없다.
+    #[must_use]
+    pub fn is_plain(self) -> bool {
+        self == Self::default()
+    }
+}
+
 /// 한 칸에 든 것.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ItemStack {
     pub item: ItemId,
     pub count: u32,
+    /// 이 칸만의 상태 (강화·인챈트) — 평범하면 기본값.
+    pub extra: ItemExtra,
+}
+
+impl ItemStack {
+    /// 평범한 아이템 `count` 개.
+    #[must_use]
+    pub fn new(item: ItemId, count: u32) -> Self {
+        Self {
+            item,
+            count,
+            extra: ItemExtra::default(),
+        }
+    }
 }
 
 /// 가방 종류. 서버는 종류마다 가방을 따로 둔다.
@@ -169,7 +207,7 @@ impl Bag {
     pub(crate) fn fits(&self, item: ItemId, count: u32, limit: u32) -> bool {
         let room_in_stacks: u64 = self
             .iter()
-            .filter(|(_, s)| s.item == item)
+            .filter(|(_, s)| s.item == item && s.extra.is_plain())
             .map(|(_, s)| u64::from(limit.saturating_sub(s.count)))
             .sum();
         let empty = (BAG_SLOTS - self.iter().count()) as u64;
@@ -182,7 +220,7 @@ impl Bag {
             if count == 0 {
                 return;
             }
-            if s.item == item && s.count < limit {
+            if s.item == item && s.extra.is_plain() && s.count < limit {
                 let moved = (limit - s.count).min(count);
                 s.count += moved;
                 count -= moved;
@@ -191,8 +229,49 @@ impl Bag {
         while count > 0 {
             let moved = count.min(limit);
             let at = self.first_empty().expect("fits() 를 먼저 확인해야 한다");
-            self.put(at, Some(ItemStack { item, count: moved }));
+            self.put(at, Some(ItemStack::new(item, moved)));
             count -= moved;
+        }
+    }
+
+    /// 한 칸을 통째로 앞쪽 빈칸에 — 강화·인챈트가 붙은 장비를 옮길 때. 빈칸이 없으면 `false`.
+    pub(crate) fn add_stack(&mut self, stack: ItemStack) -> bool {
+        let Some(at) = self.first_empty() else {
+            return false;
+        };
+        self.put(at, Some(stack));
+        true
+    }
+
+    /// `like` 와 같은 것 `count` 개를 넣을 수 있나 — 평범하면 겹쳐 세고, 강화·인챈트가 있으면 빈칸 하나.
+    #[must_use]
+    pub(crate) fn fits_like(&self, like: ItemStack, count: u32, limit: u32) -> bool {
+        if like.extra.is_plain() {
+            self.fits(like.item, count, limit)
+        } else {
+            self.has_room()
+        }
+    }
+
+    /// `like` 와 같은 것 `count` 개를 넣는다 — 상태(강화·인챈트)를 지킨다. [`fits_like`](Self::fits_like) 를 먼저.
+    pub(crate) fn add_like(&mut self, like: ItemStack, count: u32, limit: u32) {
+        if like.extra.is_plain() {
+            self.add(like.item, count, limit);
+        } else {
+            self.add_stack(ItemStack { count, ..like });
+        }
+    }
+
+    /// 빈칸이 하나라도 있나.
+    #[must_use]
+    pub(crate) fn has_room(&self) -> bool {
+        self.first_empty().is_some()
+    }
+
+    /// 칸의 강화·인챈트를 바꾼다 (`crate::gear`).
+    pub(crate) fn set_extra(&mut self, slot: usize, extra: ItemExtra) {
+        if let Some(Some(s)) = self.slots.get_mut(slot) {
+            s.extra = extra;
         }
     }
 
@@ -234,6 +313,28 @@ impl Bag {
         count - left
     }
 
+    /// 평범한(강화·인챈트 없는) 것만 `count` 개까지 뺀다 — 재료로 쓸 때. 뺀 개수를 돌려준다.
+    pub(crate) fn remove_plain(&mut self, item: ItemId, count: u32) -> u32 {
+        let mut left = count;
+        for slot in self.slots.iter_mut().rev() {
+            if left == 0 {
+                break;
+            }
+            if let Some(s) = slot
+                .as_mut()
+                .filter(|s| s.item == item && s.extra.is_plain())
+            {
+                let n = s.count.min(left);
+                s.count -= n;
+                left -= n;
+                if s.count == 0 {
+                    *slot = None;
+                }
+            }
+        }
+        count - left
+    }
+
     pub(crate) fn take_one(&mut self, slot: usize) {
         if let Some(Some(s)) = self.slots.get_mut(slot) {
             s.count -= 1;
@@ -249,8 +350,8 @@ impl Bag {
 pub struct Inventory {
     pub(crate) consumables: Bag,
     pub(crate) equipment: Bag,
-    /// 장착 칸 → 아이템. 칸 수가 데이터로 바뀌므로 고정 배열이 아니다.
-    pub(crate) equipped: std::collections::BTreeMap<EquipPos, ItemId>,
+    /// 장착 칸 → 아이템과 그 상태(강화·인챈트). 칸 수가 데이터로 바뀌므로 고정 배열이 아니다.
+    pub(crate) equipped: std::collections::BTreeMap<EquipPos, (ItemId, ItemExtra)>,
 }
 
 impl Inventory {
@@ -272,19 +373,37 @@ impl Inventory {
     /// `pos` 에 장착한 아이템. 자리 종류만 주면 그 첫 칸이다.
     #[must_use]
     pub fn equipped(&self, pos: impl Into<EquipPos>) -> Option<ItemId> {
-        self.equipped.get(&pos.into()).copied()
+        self.equipped.get(&pos.into()).map(|(i, _)| *i)
+    }
+
+    /// `pos` 에 장착한 장비의 강화·인챈트.
+    #[must_use]
+    pub fn equipped_extra(&self, pos: impl Into<EquipPos>) -> Option<ItemExtra> {
+        self.equipped.get(&pos.into()).map(|(_, x)| *x)
     }
 
     /// 장착한 것 전부 `(칸, 아이템)`, 칸 순서.
     pub fn worn(&self) -> impl Iterator<Item = (EquipPos, ItemId)> + '_ {
-        self.equipped.iter().map(|(p, i)| (*p, *i))
+        self.equipped.iter().map(|(p, (i, _))| (*p, *i))
     }
 
-    pub(crate) fn set_equipped(&mut self, pos: EquipPos, item: Option<ItemId>) {
+    /// 장착한 것 전부 `(칸, 아이템, 강화·인챈트)`, 칸 순서.
+    pub fn worn_gear(&self) -> impl Iterator<Item = (EquipPos, ItemId, ItemExtra)> + '_ {
+        self.equipped.iter().map(|(p, (i, x))| (*p, *i, *x))
+    }
+
+    pub(crate) fn set_equipped(&mut self, pos: EquipPos, item: Option<(ItemId, ItemExtra)>) {
         match item {
             Some(item) => self.equipped.insert(pos, item),
             None => self.equipped.remove(&pos),
         };
+    }
+
+    /// 장착 칸의 강화·인챈트를 바꾼다.
+    pub(crate) fn set_equipped_extra(&mut self, pos: EquipPos, extra: ItemExtra) {
+        if let Some((_, x)) = self.equipped.get_mut(&pos) {
+            *x = extra;
+        }
     }
 }
 
@@ -311,27 +430,9 @@ mod tests {
         bag.add(HERB, 1, 10);
         bag.add(POTION, 5, 10);
         // 7 + 5 = 12 → 앞 더미를 10 까지 채우고 남은 2 는 다음 빈칸(2번).
-        assert_eq!(
-            bag.get(0),
-            Some(ItemStack {
-                item: POTION,
-                count: 10
-            })
-        );
-        assert_eq!(
-            bag.get(1),
-            Some(ItemStack {
-                item: HERB,
-                count: 1
-            })
-        );
-        assert_eq!(
-            bag.get(2),
-            Some(ItemStack {
-                item: POTION,
-                count: 2
-            })
-        );
+        assert_eq!(bag.get(0), Some(ItemStack::new(POTION, 10)));
+        assert_eq!(bag.get(1), Some(ItemStack::new(HERB, 1)));
+        assert_eq!(bag.get(2), Some(ItemStack::new(POTION, 2)));
         assert_eq!(bag.count_of(POTION), 12);
     }
 
@@ -510,13 +611,7 @@ mod flow_tests {
         assert_eq!(drops.len(), 1, "확률 0 줄은 나오지 않는다: {events:?}");
         let jelly = auth.world().ground_item(drops[0]).copied().unwrap();
         assert_eq!(jelly.pos, corpse_at);
-        assert_eq!(
-            jelly.stack,
-            ItemStack {
-                item: JELLY,
-                count: 3
-            }
-        );
+        assert_eq!(jelly.stack, ItemStack::new(JELLY, 3));
         // 드롭은 사망 뒤에 온다.
         let died_at = events
             .iter()
@@ -558,13 +653,7 @@ mod flow_tests {
     fn pick_up_needs_to_be_close() {
         let mut w = world();
         let h = w.spawn_unit(Vec2::new(1.5, 1.5), 0.0, hero());
-        let far = w.spawn_ground_item(
-            Vec2::new(5.5, 1.5),
-            ItemStack {
-                item: POTION,
-                count: 1,
-            },
-        );
+        let far = w.spawn_ground_item(Vec2::new(5.5, 1.5), ItemStack::new(POTION, 1));
         let mut auth = LocalAuthority::new(w);
         let events = submit(&mut auth, Intent::PickUp { unit: h, item: far });
         assert_eq!(rejected(&events), Some(Rejection::OutOfRange));
@@ -581,13 +670,7 @@ mod flow_tests {
         // 소모품 가방 120칸을 다른 아이템으로 채우고, 물약 한 칸만 9/10 으로 둔다.
         assert!(w.give_item(h, JELLY, 99 * (BAG_SLOTS as u32 - 1)));
         assert!(w.give_item(h, POTION, 9));
-        let pile = w.spawn_ground_item(
-            Vec2::new(1.5, 1.5),
-            ItemStack {
-                item: POTION,
-                count: 2,
-            },
-        );
+        let pile = w.spawn_ground_item(Vec2::new(1.5, 1.5), ItemStack::new(POTION, 2));
         let mut auth = LocalAuthority::new(w);
         let events = submit(
             &mut auth,
@@ -975,13 +1058,7 @@ mod flow_tests {
     fn ground_items_and_units_share_handles_without_mixing() {
         let mut w = world();
         let h = w.spawn_unit(Vec2::ZERO, 0.0, hero());
-        let g = w.spawn_ground_item(
-            Vec2::ZERO,
-            ItemStack {
-                item: POTION,
-                count: 1,
-            },
-        );
+        let g = w.spawn_ground_item(Vec2::ZERO, ItemStack::new(POTION, 1));
         assert_ne!(h, g);
         assert!(w.unit(g).is_none(), "아이템 핸들로 유닛이 조회됐다");
         assert!(w.ground_item(h).is_none(), "유닛 핸들로 아이템이 조회됐다");
@@ -994,10 +1071,7 @@ mod flow_tests {
         let mut auth = LocalAuthority::new(world());
         auth.world_mut()
             .set_ground_item_lifetime(Some(Duration::from_secs(1)));
-        let stack = ItemStack {
-            item: POTION,
-            count: 1,
-        };
+        let stack = ItemStack::new(POTION, 1);
         let g = auth.world_mut().spawn_ground_item(Vec2::ZERO, stack);
         let mut gone_at = None;
         for n in 1..=40 {
@@ -1026,13 +1100,9 @@ mod flow_tests {
         // 0 은 "사라지지 않음" 과 같다.
         auth.world_mut()
             .set_ground_item_lifetime(Some(Duration::ZERO));
-        let g = auth.world_mut().spawn_ground_item(
-            Vec2::ZERO,
-            ItemStack {
-                item: POTION,
-                count: 1,
-            },
-        );
+        let g = auth
+            .world_mut()
+            .spawn_ground_item(Vec2::ZERO, ItemStack::new(POTION, 1));
         for _ in 0..200 {
             auth.tick(DT);
         }

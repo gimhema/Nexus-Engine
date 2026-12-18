@@ -585,6 +585,9 @@ fn services_form(ui: &mut egui::Ui, services: &mut Vec<crate::trade_file::Servic
                 ServiceFile::Storage => {
                     ui.label("창고");
                 }
+                ServiceFile::Enhance => {
+                    ui.label("장비 강화");
+                }
                 ServiceFile::Quest(id) => {
                     ui.label("퀘스트 #");
                     ui.add(egui::DragValue::new(id).range(1..=99_999));
@@ -607,6 +610,7 @@ fn services_form(ui: &mut egui::Ui, services: &mut Vec<crate::trade_file::Servic
             ("텔레포트", ServiceFile::Teleport(1)),
             ("창고", ServiceFile::Storage),
             ("퀘스트", ServiceFile::Quest(1)),
+            ("강화", ServiceFile::Enhance),
         ] {
             if ui.small_button(label).clicked() {
                 services.push(s);

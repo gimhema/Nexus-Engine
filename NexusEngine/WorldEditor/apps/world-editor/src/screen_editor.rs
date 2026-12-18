@@ -35,6 +35,7 @@ use crate::screen::{
     Action, Anchor, BarSource, GridSource, Rect, ScreenFile, Screens, Show, SlotName, Style,
     Values, Widget, WidgetKind,
 };
+use crate::ui_skin::{GenJob, GenSpec, Shape, Skin, SkinImage, SkinRole, SkinSet};
 
 /// 되돌리기 기록 상한 — 존 편집(256)보다 짧게. 화면은 위젯 몇십 개뿐이다.
 /// "+ 그림" 의 처음 경로 — 자리표시다. 엔진은 그림을 품지 않으므로 프로젝트의 그림으로 바꿔 쓴다.
@@ -80,10 +81,23 @@ pub(crate) struct ScreenEditor {
     saved_scale: u32,
     /// 고른 위젯의 이름.
     selected: Option<String>,
-    history: Vec<(ScreenFile, u32, Style)>,
+    history: Vec<(ScreenFile, u32, Style, SkinSet)>,
     /// 테마의 위젯 색·칸 크기 (UI 1단계) — 편집 중 / 마지막 저장.
     style: Style,
     saved_style: Style,
+    /// 테마의 스킨 표 (UI 4단계) — 편집 중 / 마지막 저장.
+    skins: SkinSet,
+    saved_skins: SkinSet,
+    /// 스킨 창에서 고른 스킨.
+    skin_pick: Option<String>,
+    /// 내장 생성기 양식.
+    gen_name: String,
+    gen_spec: GenSpec,
+    /// 생성형 이미지 양식과 돌고 있는 명령.
+    ai_prompt: String,
+    ai_name: String,
+    ai_role: Option<SkinRole>,
+    job: Option<GenJob>,
     drag: Option<Drag>,
     status: Option<(bool, String)>,
     new_widget: String,
@@ -113,6 +127,8 @@ impl ScreenEditor {
         self.saved_scale = self.scale;
         self.style = screens.style();
         self.saved_style = self.style;
+        self.skins = screens.skin_set();
+        self.saved_skins = self.skins.clone();
         if self.screen.is_none() {
             let id = screens
                 .ids()
@@ -168,7 +184,9 @@ impl ScreenEditor {
     pub(crate) fn is_dirty(&self) -> bool {
         self.screen != self.saved
             || (self.screen.is_some()
-                && (self.scale != self.saved_scale || self.style != self.saved_style))
+                && (self.scale != self.saved_scale
+                    || self.style != self.saved_style
+                    || self.skins != self.saved_skins))
     }
 
     /// 마지막 알림 — 상태 바가 가져간다.
@@ -234,6 +252,7 @@ impl ScreenEditor {
         }
         screens.set_scale(self.scale);
         screens.set_style(self.style);
+        screens.set_skins(&self.skins);
     }
 
     /// 화면의 포인터. **처리했으면 `true`** — 그러면 클릭이 게임 명령·버튼으로 가지 않는다.
@@ -342,9 +361,15 @@ impl ScreenEditor {
                     .max_height(200.0)
                     .show(ui, |ui| self.tree(ui));
                 ui.separator();
-                self.properties(ui);
-                ui.separator();
-                self.footer(ui);
+                // 속성·테마·스킨이 길어 창 안에서 스크롤한다
+                egui::ScrollArea::vertical()
+                    .id_salt("widget_props")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        self.properties(ui);
+                        ui.separator();
+                        self.footer(ui);
+                    });
             });
         self.open = open;
     }
@@ -562,6 +587,31 @@ impl ScreenEditor {
             });
             ui.weak("앵커 기준점에서 오른쪽·아래가 + 입니다 (UI 픽셀).");
 
+            // 스킨 (UI 4단계) — 그림으로 입히기
+            if let Some(role) = crate::screen::skin_role(&w.kind) {
+                let default = self.skins.defaults.get(role).map(str::to_owned);
+                let shown = match &w.skin {
+                    None => format!(
+                        "테마 기본 ({})",
+                        default.as_deref().unwrap_or("없음 — 색만")
+                    ),
+                    Some(s) if s.is_empty() => String::from("없음 — 색만"),
+                    Some(s) => s.clone(),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(format!("스킨 · {}", role.label()));
+                    egui::ComboBox::from_id_salt(("widget_skin", w.id.clone()))
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut w.skin, None, "테마 기본");
+                            ui.selectable_value(&mut w.skin, Some(String::new()), "없음 — 색만");
+                            for name in self.skins.skins.keys() {
+                                ui.selectable_value(&mut w.skin, Some(name.clone()), name);
+                            }
+                        });
+                });
+            }
+
             // 이 위젯만의 색 (UI 1단계) — 켠 칸만 테마 색 대신
             let theme = self.style;
             egui::CollapsingHeader::new("색 덮어쓰기 (이 위젯만)")
@@ -658,7 +708,8 @@ impl ScreenEditor {
         } else if let Some(parent) = reparent {
             self.reparent(&id, parent.as_deref());
         } else if self.screen.as_ref() != Some(&before) {
-            self.history.push((before, self.scale, self.style));
+            self.history
+                .push((before, self.scale, self.style, self.skins.clone()));
             self.trim_history();
         }
 
@@ -709,9 +760,291 @@ impl ScreenEditor {
         if self.style != before
             && let Some(screen) = self.screen.clone()
         {
-            self.history.push((screen, self.scale, before));
+            self.history
+                .push((screen, self.scale, before, self.skins.clone()));
             self.trim_history();
         }
+    }
+
+    /// 스킨 (UI 4단계) — 역할별 기본 스킨, 스킨 고치기, 그림 만들기(내장 생성기 · 생성형 이미지 명령).
+    /// 값이 바뀐 프레임마다 되돌리기 한 스텝.
+    fn theme_skins(&mut self, ui: &mut egui::Ui) {
+        let before = self.skins.clone();
+        let screen_before = self.screen.clone();
+        self.poll_job(ui);
+        egui::CollapsingHeader::new("스킨 — 버튼·막대·칸·창을 그림으로 (모든 화면)")
+            .id_salt("theme_skins")
+            .show(ui, |ui| {
+                ui.weak("위젯이 스킨을 고르지 않으면 역할마다 아래 기본 스킨을 쓴다. 빠진 상태 그림(마우스 올림·눌림)은 기본 그림을 밝게·어둡게 해서 대신한다.");
+                egui::Grid::new("default_skins").num_columns(2).show(ui, |ui| {
+                    let names: Vec<String> = self.skins.skins.keys().cloned().collect();
+                    for role in SkinRole::ALL {
+                        ui.label(role.label());
+                        let slot = self.skins.defaults.slot_mut(role);
+                        egui::ComboBox::from_id_salt(("default_skin", role))
+                            .selected_text(slot.clone().unwrap_or_else(|| String::from("없음 — 색만")))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(slot, None, "없음 — 색만");
+                                for n in &names {
+                                    ui.selectable_value(slot, Some(n.clone()), n);
+                                }
+                            });
+                        ui.end_row();
+                    }
+                });
+                ui.separator();
+                self.skin_list(ui);
+                ui.separator();
+                self.skin_generator(ui);
+                ui.separator();
+                self.skin_ai(ui);
+            });
+        // 스킨을 만들며 고른 위젯에 입혔으면 그 화면 변경도 같은 한 스텝으로 되돌린다
+        if (self.skins != before || self.screen != screen_before)
+            && let Some(screen) = screen_before
+        {
+            self.history.push((screen, self.scale, self.style, before));
+            self.trim_history();
+        }
+    }
+
+    /// 스킨 목록과 고른 스킨의 칸들.
+    fn skin_list(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("스킨");
+            for name in self.skins.skins.keys() {
+                let on = self.skin_pick.as_deref() == Some(name.as_str());
+                if ui.selectable_label(on, name).clicked() {
+                    self.skin_pick = Some(name.clone());
+                }
+            }
+            if self.skins.skins.is_empty() {
+                ui.weak("아직 없음 — 아래에서 만든다");
+            }
+        });
+        let Some(name) = self.skin_pick.clone() else {
+            return;
+        };
+        let images = self.images.clone();
+        let mut delete = false;
+        let mut copy = false;
+        if let Some(skin) = self.skins.skins.get_mut(&name) {
+            ui.horizontal(|ui| {
+                ui.strong(&name);
+                copy = ui.small_button("복제").clicked();
+                delete = ui.small_button("삭제").clicked();
+            });
+            egui::Grid::new(("skin_slots", name.clone()))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for (label, slot) in [
+                        ("기본 (normal)", &mut skin.normal),
+                        ("마우스 올림 (hover)", &mut skin.hover),
+                        ("눌림 (press)", &mut skin.press),
+                        ("못 누름 (disabled)", &mut skin.disabled),
+                        ("고름 (selected)", &mut skin.selected),
+                        ("막대 채움 (fill)", &mut skin.fill),
+                        ("덮는 테두리 (frame)", &mut skin.frame),
+                    ] {
+                        ui.label(label);
+                        skin_image_fields(ui, (&name, label), slot, &images);
+                        ui.end_row();
+                    }
+                    ui.label("글자 색");
+                    opt_color(ui, &mut skin.text);
+                    ui.end_row();
+                    ui.label("글자 색 (올림)");
+                    opt_color(ui, &mut skin.text_hover);
+                    ui.end_row();
+                    ui.label("채움 여백 (왼·위·오른·아래)");
+                    ui.horizontal(|ui| {
+                        let i = &mut skin.fill_inset;
+                        for v in [&mut i.0, &mut i.1, &mut i.2, &mut i.3] {
+                            ui.add(egui::DragValue::new(v).range(0..=64));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("채움에 막대 색 곱하기");
+                    ui.checkbox(&mut skin.tint_fill, "흰 채움 하나를 여러 막대가 같이 쓸 때");
+                    ui.end_row();
+                });
+        }
+        if copy && let Some(skin) = self.skins.skins.get(&name).cloned() {
+            let new = unique_name(&self.skins, &format!("{name}_copy"));
+            self.skins.skins.insert(new.clone(), skin);
+            self.skin_pick = Some(new);
+        }
+        if delete {
+            self.skins.skins.remove(&name);
+            for role in SkinRole::ALL {
+                let slot = self.skins.defaults.slot_mut(role);
+                if slot.as_deref() == Some(name.as_str()) {
+                    *slot = None;
+                }
+            }
+            self.skin_pick = None;
+        }
+    }
+
+    /// 내장 생성기 — 모양·색을 골라 그 역할의 상태 그림을 그리고 스킨을 만든다.
+    fn skin_generator(&mut self, ui: &mut egui::Ui) {
+        ui.strong("그림 만들기 — 내장 생성기");
+        let spec = &mut self.gen_spec;
+        egui::Grid::new("skin_gen").num_columns(2).show(ui, |ui| {
+            ui.label("이름");
+            ui.text_edit_singleline(&mut self.gen_name);
+            ui.end_row();
+            ui.label("역할");
+            role_combo(ui, "gen_role", &mut spec.role);
+            ui.end_row();
+            ui.label("모양");
+            egui::ComboBox::from_id_salt("gen_shape")
+                .selected_text(spec.shape.label())
+                .show_ui(ui, |ui| {
+                    for s in Shape::ALL {
+                        ui.selectable_value(&mut spec.shape, s, s.label());
+                    }
+                });
+            ui.end_row();
+            for (label, c) in [
+                ("바탕색", &mut spec.base),
+                ("테두리색", &mut spec.edge),
+                ("강조색 (채움·장식)", &mut spec.accent),
+            ] {
+                ui.label(label);
+                let mut v = [c[0], c[1], c[2], 1.0];
+                color_edit(ui, &mut v);
+                *c = [v[0], v[1], v[2]];
+                ui.end_row();
+            }
+            ui.label("광택");
+            ui.checkbox(&mut spec.gloss, "위쪽 반에 유리 광택");
+            ui.end_row();
+        });
+        if ui.button("만들기 — 고른 위젯에 바로 입힌다").clicked() {
+            let base = if self.gen_name.trim().is_empty() {
+                format!("{:?}", self.gen_spec.role).to_lowercase()
+            } else {
+                self.gen_name.trim().to_owned()
+            };
+            let name = unique_name(&self.skins, &base);
+            let path = crate::ui_skin::fresh_path("assets/ui/skins", &name);
+            match crate::ui_skin::generate(&self.gen_spec, &path)
+                .and_then(|(png, skin)| crate::ui_skin::write_image(&path, &png).map(|()| skin))
+            {
+                Ok(skin) => {
+                    let role = self.gen_spec.role;
+                    self.add_skin(name, skin, role, &path);
+                }
+                Err(e) => self.status = Some((true, format!("그림을 만들지 못했습니다 — {e}"))),
+            }
+        }
+    }
+
+    /// 생성형 이미지 — 프롬프트를 사용자가 정한 명령에 넘겨 그림 한 장을 받고, 그것으로 스킨을 만든다.
+    fn skin_ai(&mut self, ui: &mut egui::Ui) {
+        ui.strong("그림 만들기 — 생성형 이미지");
+        let Some(cmd) = crate::ui_skin::imagegen_command() else {
+            ui.weak("명령이 없습니다 — 환경 변수 NEXUS_IMAGEGEN_CMD (또는 WORLDCANVAS_IMAGEGEN_CMD)에 생성 명령을 적고 에디터를 다시 켠다. {prompt_file} = 프롬프트 파일, {out} = 써야 할 PNG. API 키는 그 명령이 읽는다.");
+            return;
+        };
+        let role = self.ai_role.get_or_insert(SkinRole::Button);
+        egui::Grid::new("skin_ai").num_columns(2).show(ui, |ui| {
+            ui.label("이름");
+            ui.text_edit_singleline(&mut self.ai_name);
+            ui.end_row();
+            ui.label("역할");
+            role_combo(ui, "ai_role", role);
+            ui.end_row();
+            ui.label("프롬프트");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.ai_prompt)
+                    .desired_rows(3)
+                    .hint_text("예: 금테를 두른 붉은 가죽 판타지 버튼"),
+            );
+            ui.end_row();
+        });
+        ui.weak(
+            "역할에 맞는 꼬리말(9-slice 로 늘리기 좋은 그림, 글자 없음)이 프롬프트 뒤에 붙는다.",
+        );
+        let running = self.job.is_some();
+        if running {
+            let secs = self
+                .job
+                .as_ref()
+                .map_or(0, |j| j.started.elapsed().as_secs());
+            ui.label(format!("생성 중… {secs}초"));
+        }
+        if ui
+            .add_enabled(
+                !running && !self.ai_prompt.trim().is_empty(),
+                egui::Button::new("생성"),
+            )
+            .clicked()
+        {
+            let role = self.ai_role.unwrap_or(SkinRole::Button);
+            let base = if self.ai_name.trim().is_empty() {
+                String::from("gen")
+            } else {
+                self.ai_name.trim().to_owned()
+            };
+            let name = unique_name(&self.skins, &base);
+            let out = crate::ui_skin::fresh_path("assets/ui/generated", &name);
+            match GenJob::start(&cmd, self.ai_prompt.trim(), role, &name, out) {
+                Ok(job) => self.job = Some(job),
+                Err(e) => self.status = Some((true, format!("생성을 시작하지 못했습니다 — {e}"))),
+            }
+        }
+    }
+
+    /// 돌고 있는 생성 명령이 끝났나 — 끝났으면 그 그림으로 스킨을 만든다.
+    fn poll_job(&mut self, ui: &egui::Ui) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let Some(result) = job.poll() else {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        };
+        let job = self.job.take().expect("위에서 확인");
+        match result.and_then(|()| {
+            let bytes = std::fs::read(&job.out).map_err(|e| e.to_string())?;
+            let img = nexus_assets::Image::decode_png(&bytes).map_err(|e| e.to_string())?;
+            Ok((img.width(), img.height()))
+        }) {
+            Ok(size) => {
+                let skin = crate::ui_skin::skin_from_picture(job.role, &job.out, size);
+                self.add_skin(job.name.clone(), skin, job.role, &job.out);
+            }
+            Err(e) => self.status = Some((true, format!("생성 실패 — {e}"))),
+        }
+    }
+
+    /// 만든 스킨을 표에 넣고 고른다. 고른 위젯이 그 역할이면 바로 입힌다(되돌리기 한 스텝).
+    fn add_skin(&mut self, name: String, skin: Skin, role: SkinRole, path: &str) {
+        self.skins.skins.insert(name.clone(), skin);
+        self.skin_pick = Some(name.clone());
+        let mut applied = false;
+        if let Some(id) = self.selected.clone()
+            && let Some(screen) = self.screen.as_mut()
+            && let Some(w) = find_mut(&mut screen.widgets, &id)
+            && crate::screen::skin_role(&w.kind) == Some(role)
+        {
+            w.skin = Some(name.clone());
+            applied = true;
+        }
+        self.images.push(path.to_owned());
+        self.status = Some((
+            false,
+            if applied {
+                format!(
+                    "스킨 '{name}' — {path} 를 만들어 고른 위젯에 입혔습니다 (저장하면 테마에 남는다)"
+                )
+            } else {
+                format!("스킨 '{name}' — {path} 를 만들었습니다. 위젯의 「스킨」에서 고른다")
+            },
+        ));
     }
 
     fn footer(&mut self, ui: &mut egui::Ui) {
@@ -728,10 +1061,12 @@ impl ScreenEditor {
         if self.scale != before_scale
             && let Some(screen) = self.screen.clone()
         {
-            self.history.push((screen, before_scale, self.style));
+            self.history
+                .push((screen, before_scale, self.style, self.skins.clone()));
             self.trim_history();
         }
         self.theme_style(ui);
+        self.theme_skins(ui);
 
         ui.horizontal(|ui| {
             let label = if self.is_dirty() {
@@ -745,11 +1080,12 @@ impl ScreenEditor {
             if ui
                 .add_enabled(!self.history.is_empty(), egui::Button::new("되돌리기"))
                 .clicked()
-                && let Some((screen, scale, style)) = self.history.pop()
+                && let Some((screen, scale, style, skins)) = self.history.pop()
             {
                 self.screen = Some(screen);
                 self.scale = scale;
                 self.style = style;
+                self.skins = skins;
             }
             if ui
                 .add_enabled(self.is_dirty(), egui::Button::new("원래대로"))
@@ -759,6 +1095,7 @@ impl ScreenEditor {
                 self.screen = self.saved.clone();
                 self.scale = self.saved_scale;
                 self.style = self.saved_style;
+                self.skins = self.saved_skins.clone();
             }
         });
 
@@ -920,12 +1257,16 @@ impl ScreenEditor {
         self.saved = Some(screen);
         self.saved_scale = self.scale;
         self.saved_style = self.style;
+        self.saved_skins = self.skins.clone();
         self.status = Some((false, format!("{} 저장{scale_note}", path.display())));
     }
 
     /// 테마의 `scale` 줄과 `style` 블록만 갈아 끼운다 — 주석을 지키려고 (화면 파일과 규칙이 다르다).
     fn save_theme(&self) -> Result<(), String> {
-        if self.scale == self.saved_scale && self.style == self.saved_style {
+        if self.scale == self.saved_scale
+            && self.style == self.saved_style
+            && self.skins == self.saved_skins
+        {
             return Ok(());
         }
         let path = Path::new(crate::screen::THEME_PATH);
@@ -934,6 +1275,9 @@ impl ScreenEditor {
         if self.style != self.saved_style {
             text = crate::screen::patch_style(&text, &self.style)?;
         }
+        if self.skins != self.saved_skins {
+            text = crate::ui_skin::patch_skins(&text, &self.skins)?;
+        }
         Screens::read_theme(&text)?;
         write(path, &text)
     }
@@ -941,7 +1285,8 @@ impl ScreenEditor {
     /// 지금 상태를 되돌리기 기록에 넣는다 (바꾸기 **전에** 부른다).
     fn remember(&mut self) {
         if let Some(screen) = self.screen.clone() {
-            self.history.push((screen, self.scale, self.style));
+            self.history
+                .push((screen, self.scale, self.style, self.skins.clone()));
             self.trim_history();
         }
     }
@@ -1540,6 +1885,111 @@ fn value_picker(ui: &mut egui::Ui, format: &mut String) {
 }
 
 /// 색 하나 고르기 — 파일 값이 sRGB 0~1 이라 egui 의 sRGB 바이트 단추로 정확히 오간다.
+/// 스킨 그림 한 칸 — 켜기·그림 고르기·영역·9-slice 가장자리·화면 가장자리.
+fn skin_image_fields(
+    ui: &mut egui::Ui,
+    id: (&str, &str),
+    slot: &mut Option<SkinImage>,
+    images: &[String],
+) {
+    ui.vertical(|ui| {
+        let mut on = slot.is_some();
+        if ui.checkbox(&mut on, "쓰기").changed() {
+            *slot = on.then(|| SkinImage {
+                image: images.first().cloned().unwrap_or_default(),
+                region: None,
+                border: 0,
+                edge: None,
+            });
+        }
+        let Some(img) = slot.as_mut() else {
+            return;
+        };
+        egui::ComboBox::from_id_salt(("skin_img", id.0, id.1))
+            .selected_text(img.image.clone())
+            .width(220.0)
+            .show_ui(ui, |ui| {
+                for p in images {
+                    ui.selectable_value(&mut img.image, p.clone(), p);
+                }
+            });
+        ui.horizontal(|ui| {
+            let mut has = img.region.is_some();
+            if ui.checkbox(&mut has, "영역").changed() {
+                img.region = has.then_some((0, 0, 32, 32));
+            }
+            if let Some(r) = img.region.as_mut() {
+                for v in [&mut r.0, &mut r.1, &mut r.2, &mut r.3] {
+                    ui.add(egui::DragValue::new(v).range(0..=4096));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("가장자리");
+            ui.add(egui::DragValue::new(&mut img.border).range(0..=512));
+            let mut has = img.edge.is_some();
+            if ui.checkbox(&mut has, "화면에서").changed() {
+                img.edge = has.then_some(img.border.clamp(1, 16));
+            }
+            if let Some(e) = img.edge.as_mut() {
+                ui.add(egui::DragValue::new(e).range(1..=64));
+            }
+        });
+    });
+}
+
+/// 켜고 끄는 색.
+fn opt_color(ui: &mut egui::Ui, v: &mut Option<[f32; 4]>) {
+    ui.horizontal(|ui| {
+        let mut on = v.is_some();
+        if ui.checkbox(&mut on, "").changed() {
+            *v = on.then_some([1.0; 4]);
+        }
+        match v {
+            Some(c) => color_edit(ui, c),
+            None => {
+                ui.weak("테마");
+            }
+        }
+    });
+}
+
+fn role_combo(ui: &mut egui::Ui, id: &str, role: &mut SkinRole) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(role.label())
+        .show_ui(ui, |ui| {
+            for r in SkinRole::ALL {
+                ui.selectable_value(role, r, r.label());
+            }
+        });
+}
+
+/// 겹치지 않는 스킨 이름 — `gold`, `gold_2`, …
+fn unique_name(set: &SkinSet, base: &str) -> String {
+    let base: String = base
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let base = if base.is_empty() {
+        String::from("skin")
+    } else {
+        base
+    };
+    if !set.skins.contains_key(&base) {
+        return base;
+    }
+    (2..)
+        .map(|n| format!("{base}_{n}"))
+        .find(|n| !set.skins.contains_key(n))
+        .unwrap_or(base)
+}
+
 fn color_edit(ui: &mut egui::Ui, v: &mut [f32; 4]) {
     let to = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut bytes = [to(v[0]), to(v[1]), to(v[2]), to(v[3])];
@@ -1620,10 +2070,44 @@ mod tests {
         assert_eq!(w.pos, (4, -8));
         assert!(ed.is_dirty(), "저장 안 됨 표시");
 
-        let (screen, scale, _) = ed.history.pop().unwrap();
+        let (screen, scale, _, _) = ed.history.pop().unwrap();
         ed.screen = Some(screen);
         ed.scale = scale;
         assert!(!ed.is_dirty(), "되돌리면 저장 상태와 같아진다");
+    }
+
+    /// 스킨을 만들면 표에 들어가고, 고른 위젯이 그 역할이면 바로 입혀진다. 저장 안 됨으로 표시된다.
+    #[test]
+    fn a_made_skin_is_added_and_put_on_the_selected_widget() {
+        let mut button = Widget::new(
+            "ok",
+            WidgetKind::Button {
+                label: String::from("확인"),
+                action: Action::None,
+            },
+        );
+        button.size = Some((40, 16));
+        let mut ed = editor(vec![bar("hp"), button]);
+        ed.select("ok");
+        let (_, skin) =
+            crate::ui_skin::generate(&GenSpec::default(), "assets/ui/skins/t.png").unwrap();
+        ed.add_skin(
+            String::from("gold"),
+            skin,
+            SkinRole::Button,
+            "assets/ui/skins/t.png",
+        );
+        assert!(ed.skins.skins.contains_key("gold"));
+        let w = find(&ed.screen.as_ref().unwrap().widgets, "ok").unwrap();
+        assert_eq!(w.skin.as_deref(), Some("gold"));
+        assert!(ed.is_dirty());
+        // 막대 위젯은 버튼 스킨을 받지 않는다
+        ed.select("hp");
+        let (_, s2) = crate::ui_skin::generate(&GenSpec::default(), "b.png").unwrap();
+        ed.add_skin(String::from("gold_2"), s2, SkinRole::Button, "b.png");
+        let hp = find(&ed.screen.as_ref().unwrap().widgets, "hp").unwrap();
+        assert_eq!(hp.skin, None);
+        assert_eq!(unique_name(&ed.skins, "gold"), "gold_3");
     }
 
     #[test]

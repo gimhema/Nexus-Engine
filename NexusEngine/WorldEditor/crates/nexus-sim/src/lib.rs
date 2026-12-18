@@ -21,6 +21,7 @@ mod dungeon;
 mod faction;
 mod fusion;
 mod gather;
+mod gear;
 mod item;
 mod loot;
 mod platformer;
@@ -51,9 +52,12 @@ pub use dungeon::{ClearDef, SurvivalDef};
 pub use faction::{FactionId, FactionTable, Relation};
 pub use fusion::{FusionDef, FusionId};
 pub use gather::GatherDef;
+pub use gear::{
+    EnchantDef, EnhanceDef, EnhanceFail, EnhanceOutcome, EnhanceStep, GearPower, GearRef, Proc,
+};
 pub use item::{
-    AccessoryKind, BAG_SLOTS, Bag, BagKind, EquipPos, EquipSlot, GroundItem, Inventory, ItemDef,
-    ItemId, ItemKind, ItemStack,
+    AccessoryKind, BAG_SLOTS, Bag, BagKind, EnchantId, EquipPos, EquipSlot, GroundItem, Inventory,
+    ItemDef, ItemExtra, ItemId, ItemKind, ItemStack,
 };
 pub use loot::{LootEntry, LootTableId};
 pub use platformer::Platformer;

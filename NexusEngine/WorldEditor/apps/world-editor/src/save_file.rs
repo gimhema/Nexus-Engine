@@ -65,6 +65,8 @@ pub(crate) struct SaveData {
     pub(crate) bags: Vec<(u16, ItemId, u32)>,
     /// 장착한 장비. 자리는 아이템 정의에서 나오므로 아이템 번호만 적는다.
     pub(crate) equipped: Vec<ItemId>,
+    /// 장비 한 개만의 상태 (강화·인챈트, `nexus_sim::gear`) — 어느 칸의 것인지와 함께. 평범한 것은 적지 않는다.
+    pub(crate) gear: Vec<(GearSlot, nexus_sim::ItemExtra)>,
     /// 캐릭터 범위 진행 플래그 (R1) — 번호 순, 0 은 없다.
     pub(crate) flags: Vec<(FlagId, i32)>,
     /// 월드 범위 진행 플래그 (R1). 싱글에서는 캐릭터와 같은 파일에 둔다 — MMO 에서는 서버 몫이다.
@@ -85,6 +87,14 @@ pub(crate) struct SaveData {
     pub(crate) terrain: BTreeMap<String, TerrainDiff>,
     /// 생성 월드 (`worldgen`) — 놓인 슬롯·월드·난수 상태. 생성 월드 레벨에서는 **명시적으로 저장할 때만** 저장한다.
     pub(crate) world: Option<crate::worldgen::WorldSave>,
+}
+
+/// 장비 상태가 붙은 칸 — 장비 가방 칸 · 창고 칸 · `equipped` 의 몇 번째.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum GearSlot {
+    Bag(u16),
+    Storage(u16),
+    Worn(u16),
 }
 
 /// 한 존의 지형 차분 — 그 존의 **플레이용 맵** 좌표로 적는다. 맵의 원점·칸 크기를 함께 적어 두어,
@@ -236,6 +246,9 @@ struct SaveFile {
     bags: Vec<SlotFile>,
     #[serde(default)]
     equipped: Vec<u32>,
+    /// 장비 상태 `[(at: Bag(3), enhance: 2, enchant: Some(1))]`. 없는 예전 파일도 읽힌다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gear: Vec<GearSaveFile>,
     /// 캐릭터 플래그 `번호: 값`. 없는 예전 파일도 읽힌다 (전부 0).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     flags: BTreeMap<u32, i32>,
@@ -289,6 +302,16 @@ struct QuestSaveFile {
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GearSaveFile {
+    at: GearSlot,
+    #[serde(default)]
+    enhance: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enchant: Option<u16>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SlotFile {
     slot: u16,
     item: u32,
@@ -327,6 +350,15 @@ pub(crate) fn to_ron(save: &SaveData) -> String {
             })
             .collect(),
         equipped: save.equipped.iter().map(|i| i.0).collect(),
+        gear: save
+            .gear
+            .iter()
+            .map(|(at, x)| GearSaveFile {
+                at: *at,
+                enhance: x.enhance,
+                enchant: x.enchant.map(|e| e.0),
+            })
+            .collect(),
         flags: save.flags.iter().map(|(f, v)| (f.0, *v)).collect(),
         world_flags: save.world_flags.iter().map(|(f, v)| (f.0, *v)).collect(),
         wallet: save
@@ -459,6 +491,19 @@ pub(crate) fn from_ron(text: &str) -> Result<SaveData, String> {
             .map(|s| (s.slot, ItemId(s.item), s.count))
             .collect(),
         equipped: file.equipped.iter().map(|&i| ItemId(i)).collect(),
+        gear: file
+            .gear
+            .iter()
+            .map(|g| {
+                (
+                    g.at,
+                    nexus_sim::ItemExtra {
+                        enhance: g.enhance,
+                        enchant: g.enchant.map(nexus_sim::EnchantId),
+                    },
+                )
+            })
+            .collect(),
         // 0 은 "없음" 과 같다 — 손으로 적은 0 은 버린다.
         flags: flag_list(&file.flags),
         world_flags: flag_list(&file.world_flags),
@@ -583,6 +628,13 @@ mod tests {
             storage: vec![(4, ItemId(909), 30)],
             quests: vec![(QuestId(1), Some((0, vec![2])), 0), (QuestId(2), None, 3)],
             traits: vec![(TraitId(1), TraitState { level: 2, exp: 7 })],
+            gear: vec![(
+                GearSlot::Worn(0),
+                nexus_sim::ItemExtra {
+                    enhance: 3,
+                    enchant: Some(nexus_sim::EnchantId(1)),
+                },
+            )],
             terrain: BTreeMap::from([(
                 String::from("zones/village.zone.ron"),
                 TerrainDiff {

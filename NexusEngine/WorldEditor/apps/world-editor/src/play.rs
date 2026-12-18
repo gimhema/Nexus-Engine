@@ -176,6 +176,8 @@ pub(crate) enum TradeAction {
     /// 퀘스트 받기·보고 (R5).
     AcceptQuest(QuestId),
     TurnInQuest(QuestId),
+    /// 장비 강화 (`nexus_sim::gear`).
+    Enhance(nexus_sim::GearRef),
     Close,
 }
 
@@ -192,6 +194,8 @@ pub(crate) enum NpcPage {
     Teleport(TeleportId),
     Deposit,
     Withdraw,
+    /// 장비 강화.
+    Enhance,
 }
 
 impl NpcPage {
@@ -205,6 +209,7 @@ impl NpcPage {
             Self::Teleport(_) => "이동",
             Self::Deposit => "창고에 맡기기",
             Self::Withdraw => "창고에서 찾기",
+            Self::Enhance => "장비 강화",
         }
     }
 }
@@ -256,6 +261,19 @@ pub(crate) struct TradeView {
     pub(crate) storage: Option<StorageView>,
     /// 이 NPC 의 퀘스트 (R5).
     pub(crate) quests: Vec<QuestOffer>,
+    /// 강화 기능이 있으면 — 강화할 수 있는 장비 줄.
+    pub(crate) enhance: Option<Vec<EnhanceRow>>,
+}
+
+/// 강화 쪽의 장비 한 줄.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EnhanceRow {
+    pub(crate) at: nexus_sim::GearRef,
+    /// `+2 숏소드 [불꽃] (장착)`.
+    pub(crate) name: String,
+    /// `→ +3 · 70% · 강화석 1 · 50골드` / `최대`.
+    pub(crate) next: String,
+    pub(crate) ok: bool,
 }
 
 /// NPC 창의 퀘스트 한 줄 (R5).
@@ -426,6 +444,9 @@ fn npc_rows(view: &TradeView, page: NpcPage) -> Vec<NpcRow> {
                 out.push(go("창고에 맡기기", NpcPage::Deposit));
                 out.push(go("창고에서 찾기", NpcPage::Withdraw));
             }
+            if view.enhance.is_some() {
+                out.push(go("장비 강화", NpcPage::Enhance));
+            }
             for (i, label) in &view.services {
                 out.push(row(
                     label.clone(),
@@ -563,6 +584,19 @@ fn npc_rows(view: &TradeView, page: NpcPage) -> Vec<NpcRow> {
                 )
             })
             .collect(),
+        NpcPage::Enhance => view
+            .enhance
+            .iter()
+            .flatten()
+            .map(|r| {
+                row(
+                    r.name.clone(),
+                    r.next.clone(),
+                    r.ok,
+                    NpcAct::Trade(TradeAction::Enhance(r.at)),
+                )
+            })
+            .collect(),
     }
 }
 
@@ -676,6 +710,8 @@ pub(crate) struct PlaySession {
     craft_pick: usize,
     /// 손 제작 창이 열려 있으면 그 표 — NPC 없이 B 키(HUD 「제작」)로 연다.
     hand_craft: Option<CraftId>,
+    /// 인챈트 주문서를 골랐다 — 다음에 누르는 장비(장비 가방 칸·장비 칸)에 바른다. 소모품 가방 칸 번호.
+    pending_enchant: Option<u16>,
     /// 다른 레벨로 가는 텔레포트 요청 `(레벨, 도착 위치)` (R4-2) — 에디터가 꺼내 레벨을 연다.
     travel: Option<(String, Vec2)>,
     /// 포털이 가는 레벨 — `PORTAL_TRAVEL_BASE + 색인` 이 `travel` 번호다 (R6).
@@ -984,6 +1020,7 @@ impl PlaySession {
             trait_scroll: 0,
             craft_pick: 0,
             hand_craft: None,
+            pending_enchant: None,
             travel: None,
             portal_levels,
             scripted_revive,
@@ -1497,6 +1534,7 @@ impl PlaySession {
         let mut teleports = Vec::new();
         let mut storage = None;
         let mut quests = Vec::new();
+        let mut enhance = None;
         for (i, service) in world.services_of(npc).iter().enumerate() {
             let index = u16::try_from(i).unwrap_or(u16::MAX);
             match *service {
@@ -1622,6 +1660,7 @@ impl PlaySession {
                         can_accept: world.can_start_quest(self.player, quest),
                     });
                 }
+                Service::Enhance => enhance = Some(self.enhance_rows()),
                 Service::Storage => {
                     let carried = [BagKind::Consumable, BagKind::Equipment]
                         .into_iter()
@@ -1667,7 +1706,61 @@ impl PlaySession {
             teleports,
             storage,
             quests,
+            enhance,
         })
+    }
+
+    /// 강화 쪽 — 장착한 것 먼저, 그다음 장비 가방. 다음 단계의 확률·재료·값과 지금 할 수 있나.
+    fn enhance_rows(&self) -> Vec<EnhanceRow> {
+        use nexus_sim::GearRef;
+        let world = self.world();
+        let Some(me) = world.unit(self.player) else {
+            return Vec::new();
+        };
+        let inv = me.inventory();
+        let worn = inv
+            .worn_gear()
+            .map(|(pos, item, x)| (GearRef::Worn(pos), item, x, " (장착)"));
+        let bag = inv
+            .bag(BagKind::Equipment)
+            .iter()
+            .filter_map(|(i, s)| Some((GearRef::Bag(u16::try_from(i).ok()?), s.item, s.extra, "")));
+        worn.chain(bag)
+            .map(|(at, item, extra, tag)| {
+                let name = format!("{}{tag}", self.data.gear_name(item, extra));
+                let step = world
+                    .enhance_def()
+                    .and_then(|e| e.steps.get(usize::from(extra.enhance)));
+                let Some(step) = step else {
+                    return EnhanceRow {
+                        at,
+                        name,
+                        next: String::from("최대"),
+                        ok: false,
+                    };
+                };
+                let mut parts = vec![
+                    format!("→ +{}", extra.enhance + 1),
+                    format!("{}%", step.chance_per_mille / 10),
+                ];
+                let mut ok = true;
+                for &(m, n) in &step.materials {
+                    let have = self.carried(m);
+                    ok &= have >= n;
+                    parts.push(format!("{} {n}", self.data.item_name(m)));
+                }
+                if let Some(p) = step.price {
+                    ok &= me.wallet().get(p.currency) >= u64::from(p.amount);
+                    parts.push(self.data.price_text(p));
+                }
+                EnhanceRow {
+                    at,
+                    name,
+                    next: parts.join(" · "),
+                    ok,
+                }
+            })
+            .collect()
     }
 
     /// 퀘스트 목록 (R5) — 진행 중(보고 가능 포함)인 것만, 번호 순.
@@ -1823,6 +1916,7 @@ impl PlaySession {
             },
             TradeAction::AcceptQuest(quest) => Intent::AcceptQuest { unit, npc, quest },
             TradeAction::TurnInQuest(quest) => Intent::TurnInQuest { unit, npc, quest },
+            TradeAction::Enhance(target) => Intent::Enhance { unit, npc, target },
         };
         self.auth.submit(intent);
     }
@@ -1899,7 +1993,7 @@ impl PlaySession {
 
     /// 겨누기를 그만둔다 — 그만둘 것이 있었으면 `true` (Esc 가 먼저 이것을 본다).
     pub(crate) fn cancel_aim(&mut self) -> bool {
-        self.aiming.take().is_some()
+        self.aiming.take().is_some() || self.pending_enchant.take().is_some()
     }
 
     /// 겨눈 곳 — 지점 스킬이면 사거리 안으로 당긴다 (사거리 밖을 눌러도 끝에서 발동).
@@ -2299,6 +2393,31 @@ impl PlaySession {
     }
 
     /// 지금 상태를 저장 데이터로 (P3). `zone` 은 편집기가 열어 둔 존 파일이다.
+    /// 강화·인챈트가 붙은 칸 — 저장 파일의 `gear`.
+    fn gear_save(&self) -> Vec<(crate::save_file::GearSlot, nexus_sim::ItemExtra)> {
+        use crate::save_file::GearSlot;
+        let Some(u) = self.world().unit(self.player) else {
+            return Vec::new();
+        };
+        let inv = u.inventory();
+        let bag = inv
+            .bag(BagKind::Equipment)
+            .iter()
+            .filter(|(_, s)| !s.extra.is_plain())
+            .map(|(i, s)| (GearSlot::Bag(i as u16), s.extra));
+        let stored = u
+            .storage()
+            .iter()
+            .filter(|(_, s)| !s.extra.is_plain())
+            .map(|(i, s)| (GearSlot::Storage(i as u16), s.extra));
+        let worn = inv
+            .worn_gear()
+            .enumerate()
+            .filter(|(_, (_, _, x))| !x.is_plain())
+            .map(|(i, (_, _, x))| (GearSlot::Worn(i as u16), x));
+        bag.chain(stored).chain(worn).collect()
+    }
+
     pub(crate) fn save_data(&self, zone: String) -> SaveData {
         // 지형 — 다른 존의 차분은 그대로, 이 존의 것만 지금 맵으로 갈아 끼운다.
         let mut terrain = self.terrain.clone();
@@ -2344,6 +2463,7 @@ impl PlaySession {
             equipped: inventory
                 .map(|i| i.worn().map(|(_, item)| item).collect())
                 .unwrap_or_default(),
+            gear: self.gear_save(),
             class: u.and_then(|u| u.def().class),
             race: self.race,
             faction: self.faction,
@@ -2805,6 +2925,26 @@ impl PlaySession {
     // ── 인벤토리 칸 창 · 장비창 ─────────────────────────────────────────────
 
     /// 아이템 칸 하나에 그릴 것 — 이름·색·아이콘·개수.
+    /// 가방·장비 칸 — 강화·인챈트가 붙었으면 이름에 `+2 … [불꽃]` 과 효과 줄.
+    fn gear_cell(&self, s: ItemStack) -> crate::screen::ItemCell {
+        let mut cell = self.item_cell(s.item, s.count);
+        let mut lines = vec![self.data.gear_name(s.item, s.extra)];
+        let (a, d) = self.world().enhance_bonus(s.item, s.extra.enhance);
+        if a > 0 || d > 0 {
+            let mut parts = Vec::new();
+            if a > 0 {
+                parts.push(format!("공격 +{a}"));
+            }
+            if d > 0 {
+                parts.push(format!("방어 +{d}"));
+            }
+            lines.push(format!("강화: {}", parts.join(" · ")));
+        }
+        lines.extend(self.data.gear_lines(s.item, s.extra));
+        cell.name = lines.join("\n");
+        cell
+    }
+
     fn item_cell(&self, item: ItemId, count: u32) -> crate::screen::ItemCell {
         crate::screen::ItemCell {
             name: self.data.item_name(item),
@@ -2829,10 +2969,7 @@ impl PlaySession {
             scroll: self.bag_scroll,
             selected: None,
             cells: (0..nexus_sim::BAG_SLOTS)
-                .map(|i| {
-                    bag.and_then(|b| b.get(i))
-                        .map(|s| self.item_cell(s.item, s.count))
-                })
+                .map(|i| bag.and_then(|b| b.get(i)).map(|s| self.gear_cell(s)))
                 .collect(),
         }
     }
@@ -2879,9 +3016,15 @@ impl PlaySession {
             .map(|pos| crate::screen::EquipValue {
                 pos,
                 label: self.slot_label(pos),
-                item: me
-                    .and_then(|u| u.inventory().equipped(pos))
-                    .map(|i| self.item_cell(i, 1)),
+                item: me.and_then(|u| {
+                    let item = u.inventory().equipped(pos)?;
+                    let extra = u.inventory().equipped_extra(pos).unwrap_or_default();
+                    Some(self.gear_cell(ItemStack {
+                        item,
+                        count: 1,
+                        extra,
+                    }))
+                }),
             })
             .collect()
     }
@@ -3457,6 +3600,38 @@ impl PlaySession {
     /// 인벤토리 패널 조작.
     pub(crate) fn inventory(&mut self, action: InventoryAction) {
         let unit = self.player;
+        // 인챈트 — 주문서를 골라 두었으면 다음에 누른 장비에 바른다 (`nexus_sim::gear`)
+        if let Some(scroll) = self.pending_enchant.take() {
+            let target = match action {
+                InventoryAction::Equip(slot) => Some(nexus_sim::GearRef::Bag(slot)),
+                InventoryAction::Unequip(pos) => Some(nexus_sim::GearRef::Worn(pos)),
+                InventoryAction::Use(_) => None,
+            };
+            if let Some(target) = target {
+                self.auth.submit(Intent::Enchant {
+                    unit,
+                    scroll,
+                    target,
+                });
+                return;
+            }
+            self.note(String::from("인챈트를 그만뒀다"));
+        }
+        if let InventoryAction::Use(slot) = action
+            && let Some(s) = self.world().unit(unit).and_then(|u| {
+                u.inventory()
+                    .bag(BagKind::Consumable)
+                    .get(usize::from(slot))
+            })
+            && let Some(enchant) = self.world().enchant_of_scroll(s.item)
+        {
+            self.pending_enchant = Some(slot);
+            self.note(format!(
+                "{} — 바를 장비를 누르세요 (장비 가방 칸·장비 칸, Esc 취소)",
+                self.data.enchant_name(enchant)
+            ));
+            return;
+        }
         self.auth.submit(match action {
             InventoryAction::Use(slot) => Intent::UseItem { unit, slot },
             InventoryAction::Equip(slot) => Intent::Equip { unit, slot },
@@ -3971,6 +4146,38 @@ impl PlaySession {
             }
             Event::Interacted { unit, npc } if unit == self.player => {
                 format!("{} 에게 말을 걸었다", self.name(npc))
+            }
+            Event::Enhanced {
+                unit,
+                item,
+                level,
+                outcome,
+            } if unit == self.player => {
+                let name = self.data.item_name(item);
+                match outcome {
+                    nexus_sim::EnhanceOutcome::Success => format!("강화 성공! {name} +{level}"),
+                    nexus_sim::EnhanceOutcome::Kept => {
+                        format!("강화 실패 — {name} +{level} 그대로")
+                    }
+                    nexus_sim::EnhanceOutcome::Dropped => {
+                        format!("강화 실패 — {name} 이(가) +{level} 로 내려갔다")
+                    }
+                    nexus_sim::EnhanceOutcome::Destroyed => {
+                        format!("강화 실패 — {name} 이(가) 부서졌다")
+                    }
+                }
+            }
+            Event::Enchanted {
+                unit,
+                item,
+                enchant,
+            } if unit == self.player => format!(
+                "인챈트 — {} 에 {} 이(가) 깃들었다",
+                self.data.item_name(item),
+                self.data.enchant_name(enchant)
+            ),
+            Event::GearProc { unit, item, .. } if unit == self.player => {
+                format!("{} 의 힘이 발동했다", self.data.item_name(item))
             }
             Event::Crafted { unit, item, count } if unit == self.player => {
                 format!("만들었다: {} ×{count}", self.data.item_name(item))
@@ -5031,6 +5238,8 @@ mod text {
             Rejection::QuestNotReady => "아직 보고할 수 없습니다",
             Rejection::NotBreakable => "부술 수 없는 칸입니다",
             Rejection::NotGatherable => "캘 것이 없는 칸입니다",
+            Rejection::MaxEnhance => "더 강화할 수 없습니다",
+            Rejection::NotEnchantable => "그 장비에는 바를 수 없는 인챈트입니다",
             Rejection::Depleted => "다 캐 갔다 — 다시 자랄 때까지 기다려야 한다",
             Rejection::NotBuilt => "자연 지형은 부술 수 없습니다",
             Rejection::Occupied => "그 칸은 비어 있지 않습니다",
@@ -5049,18 +5258,40 @@ fn restore(world: &mut SimWorld, player: Entity, save: &SaveData) {
     for &(id, state) in &save.traits {
         world.set_trait(player, id, state);
     }
+    use crate::save_file::GearSlot;
+    let extra_of = |at: GearSlot| {
+        save.gear
+            .iter()
+            .find(|(g, _)| *g == at)
+            .map(|(_, x)| *x)
+            .unwrap_or_default()
+    };
     for &(slot, item, count) in &save.bags {
-        world.place_item(player, slot, ItemStack { item, count });
+        // 강화·인챈트는 장비 가방 칸에만 붙는다
+        let extra = match world.item_def(item).map(nexus_sim::ItemDef::bag) {
+            Some(BagKind::Equipment) => extra_of(GearSlot::Bag(slot)),
+            _ => nexus_sim::ItemExtra::default(),
+        };
+        world.place_item(player, slot, ItemStack { item, count, extra });
     }
-    for &item in &save.equipped {
+    for (i, &item) in save.equipped.iter().enumerate() {
+        let extra = extra_of(GearSlot::Worn(u16::try_from(i).unwrap_or(u16::MAX)));
         // 장신구 칸을 줄였으면 남는 것은 장비 가방으로 — 이어 하기에서 아이템을 잃지 않게.
-        if !world.force_equip(player, item) {
+        if !world.force_equip_gear(player, item, extra) {
             let free = world.unit(player).and_then(|u| {
                 (0..nexus_sim::BAG_SLOTS)
                     .find(|&i| u.inventory().bag(BagKind::Equipment).get(i).is_none())
             });
             if let Some(slot) = free.and_then(|i| u16::try_from(i).ok()) {
-                world.place_item(player, slot, ItemStack { item, count: 1 });
+                world.place_item(
+                    player,
+                    slot,
+                    ItemStack {
+                        item,
+                        count: 1,
+                        extra,
+                    },
+                );
             }
         }
     }
@@ -5084,7 +5315,8 @@ fn restore(world: &mut SimWorld, player: Entity, save: &SaveData) {
     }
     // 창고 (R4-2) — 칸 번호 그대로.
     for &(slot, item, count) in &save.storage {
-        world.place_in_storage(player, slot, ItemStack { item, count });
+        let extra = extra_of(GearSlot::Storage(slot));
+        world.place_in_storage(player, slot, ItemStack { item, count, extra });
     }
     // 지갑 (R4) — 재화가 생기기 전의 저장이면 시작 재화를 그대로 둔다.
     if let Some(wallet) = &save.wallet {
@@ -7034,6 +7266,125 @@ mod tests {
             }
         }
         panic!("{name} 에게 닿지 못했다: {:?}", s.log);
+    }
+
+    /// 장비 강화 — 대장장이 메뉴의 「장비 강화」에서 장착한 숏소드를 +1 (강화석 1 · 30 골드, 반드시 성공).
+    /// 강화 수치는 칸에 붙어 공격력에 더해지고, 저장했다 이어 해도 남는다.
+    #[test]
+    fn the_blacksmith_enhances_worn_gear_and_it_survives_a_save() {
+        let mut s = village();
+        let me = s.player();
+        assert!(s.auth.world_mut().give_item(me, ItemId(1101), 1));
+        assert!(s.auth.world_mut().give_item(me, ItemId(930), 3));
+        s.auth
+            .world_mut()
+            .set_currency(me, nexus_sim::CurrencyId(1), 500);
+        let slot = s
+            .world()
+            .unit(me)
+            .unwrap()
+            .inventory()
+            .bag(BagKind::Equipment)
+            .iter()
+            .find(|(_, st)| st.item == ItemId(1101))
+            .map(|(i, _)| i as u16)
+            .unwrap();
+        s.inventory(InventoryAction::Equip(slot));
+        s.tick(DT, None);
+        let before = s.world().unit(me).unwrap().attack();
+        talk_to(&mut s, "대장장이");
+        let menu = s.npc_screen().unwrap();
+        let i = menu
+            .rows
+            .iter()
+            .position(|r| r.text == "장비 강화")
+            .unwrap();
+        s.npc_pick(i);
+        let rows = s.npc_screen().unwrap().rows;
+        let sword = rows
+            .iter()
+            .position(|r| r.text == "숏소드 (장착)")
+            .unwrap_or_else(|| panic!("{rows:?}"));
+        assert!(
+            rows[sword].right.starts_with("→ +1 · 100%"),
+            "{:?}",
+            rows[sword]
+        );
+        s.npc_pick(sword);
+        s.tick(DT, None);
+        assert!(s.log().any(|l| l == "강화 성공! 숏소드 +1"), "{:?}", s.log);
+        assert_eq!(s.world().unit(me).unwrap().attack(), before + 3);
+        let rows = s.npc_screen().unwrap().rows;
+        assert!(
+            rows.iter().any(|r| r.text == "+1 숏소드 (장착)"),
+            "{rows:?}"
+        );
+        // 저장 → 이어 하기 — +1 이 남는다
+        let save = s.save_data(String::from("zones/village.zone.ron"));
+        assert_eq!(save.gear.len(), 1, "{:?}", save.gear);
+        let text = crate::save_file::to_ron(&save);
+        let back = crate::save_file::from_ron(&text).unwrap();
+        let again = new_game(None, Some(back));
+        let u = again.world().unit(again.player()).unwrap();
+        assert_eq!(
+            u.inventory()
+                .equipped_extra(nexus_sim::EquipSlot::Weapon)
+                .map(|x| x.enhance),
+            Some(1)
+        );
+    }
+
+    /// 인챈트 — 불꽃 주문서를 누르고 장비 가방의 숏소드를 누르면 [불꽃] 이 붙는다. 칸 이름에 효과 줄.
+    #[test]
+    fn an_enchant_scroll_is_used_by_picking_the_gear_next() {
+        let mut s = new_game(None, None);
+        let me = s.player();
+        assert!(s.auth.world_mut().give_item(me, ItemId(931), 1));
+        assert!(s.auth.world_mut().give_item(me, ItemId(1101), 1));
+        let find = |s: &PlaySession, bag: BagKind, item: u32| {
+            s.world()
+                .unit(me)
+                .unwrap()
+                .inventory()
+                .bag(bag)
+                .iter()
+                .find(|(_, st)| st.item == ItemId(item))
+                .map(|(i, _)| i as u16)
+                .unwrap()
+        };
+        let scroll = find(&s, BagKind::Consumable, 931);
+        s.inventory(InventoryAction::Use(scroll));
+        assert!(
+            s.log()
+                .any(|l| l.starts_with("불꽃 — 바를 장비를 누르세요")),
+            "{:?}",
+            s.log
+        );
+        let sword = find(&s, BagKind::Equipment, 1101);
+        s.inventory(InventoryAction::Equip(sword));
+        s.tick(DT, None);
+        assert!(
+            s.log().any(|l| l.contains("불꽃 이(가) 깃들었다")),
+            "{:?}",
+            s.log
+        );
+        let st = s
+            .world()
+            .unit(me)
+            .unwrap()
+            .inventory()
+            .bag(BagKind::Equipment)
+            .get(usize::from(sword))
+            .unwrap();
+        assert_eq!(st.extra.enchant, Some(nexus_sim::EnchantId(1)));
+        let cell = s.gear_cell(st);
+        assert!(cell.name.starts_with("숏소드 [불꽃]\n"), "{}", cell.name);
+        assert!(cell.name.contains("불꽃: 공격 +3"), "{}", cell.name);
+        assert!(
+            cell.name.contains("적중 시 15% — 추가 피해 80%"),
+            "{}",
+            cell.name
+        );
     }
 
     /// 제작 창 — NPC 메뉴에서 제작을 고르면 열리고, 레시피를 골라 재료를 보고 만든다.

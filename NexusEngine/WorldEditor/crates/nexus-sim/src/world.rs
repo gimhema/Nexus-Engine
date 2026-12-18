@@ -82,6 +82,8 @@ pub struct SimWorld {
     pub(crate) blocks: crate::block::Blocks,
     /// 채집 — 캐는 중인 일과 캔 칸 (`crate::gather`).
     pub(crate) harvests: crate::gather::Harvests,
+    /// 장비 — 고유효과·인챈트·강화 표 (`crate::gear`).
+    pub(crate) gear: crate::gear::Gear,
     /// NPC 없이 어디서나 쓰는 제작 표 — `Intent::Craft` 의 `npc` 가 자기 자신일 때.
     hand_crafts: Vec<CraftId>,
     /// 날씨·바이옴 (`crate::weather`).
@@ -166,6 +168,7 @@ impl SimWorld {
             rng: Rng::new(0),
             blocks: crate::block::Blocks::default(),
             harvests: crate::gather::Harvests::default(),
+            gear: crate::gear::Gear::default(),
             hand_crafts: Vec::new(),
             weathers: HashMap::new(),
             biomes: HashMap::new(),
@@ -794,7 +797,7 @@ impl SimWorld {
     }
 
     /// 두 가방을 합친 개수.
-    fn carried(u: &Unit, item: ItemId) -> u32 {
+    pub(crate) fn carried(u: &Unit, item: ItemId) -> u32 {
         u.inventory.bag(BagKind::Consumable).count_of(item)
             + u.inventory.bag(BagKind::Equipment).count_of(item)
     }
@@ -946,7 +949,7 @@ impl SimWorld {
             .ok_or(Rejection::EmptySlot)?;
         let def = *self.items.get(&stack.item).ok_or(Rejection::UnknownItem)?;
         let count = count.clamp(1, stack.count);
-        if !u.storage.fits(stack.item, count, def.stack_limit()) {
+        if !u.storage.fits_like(stack, count, def.stack_limit()) {
             return Err(Rejection::InventoryFull);
         }
         if let Some(u) = self.unit_mut(unit) {
@@ -954,11 +957,11 @@ impl SimWorld {
             u.inventory.bag_mut(bag).put(
                 usize::from(slot),
                 (left > 0).then_some(ItemStack {
-                    item: stack.item,
                     count: left,
+                    ..stack
                 }),
             );
-            u.storage.add(stack.item, count, def.stack_limit());
+            u.storage.add_like(stack, count, def.stack_limit());
         }
         events.push(Event::Deposited {
             unit,
@@ -990,7 +993,7 @@ impl SimWorld {
         if !u
             .inventory
             .bag(def.bag())
-            .fits(stack.item, count, def.stack_limit())
+            .fits_like(stack, count, def.stack_limit())
         {
             return Err(Rejection::InventoryFull);
         }
@@ -999,13 +1002,13 @@ impl SimWorld {
             u.storage.put(
                 usize::from(slot),
                 (left > 0).then_some(ItemStack {
-                    item: stack.item,
                     count: left,
+                    ..stack
                 }),
             );
             u.inventory
                 .bag_mut(def.bag())
-                .add(stack.item, count, def.stack_limit());
+                .add_like(stack, count, def.stack_limit());
         }
         events.push(Event::Withdrew {
             unit,
@@ -1138,7 +1141,7 @@ impl SimWorld {
     }
 
     /// 지갑에서 빼고 이벤트를 낸다 — 모자라면 아무것도 빼지 않고 `false`.
-    fn pay_out(
+    pub(crate) fn pay_out(
         &mut self,
         unit: Entity,
         currency: CurrencyId,
@@ -1163,7 +1166,7 @@ impl SimWorld {
     }
 
     /// `unit` 이 `npc` 와 거래할 수 있는가 — 둘 다 있고, 살아 있고, 거리 안이고, 적대가 아니다.
-    fn near_npc(&self, unit: Entity, npc: Entity) -> Result<(), Rejection> {
+    pub(crate) fn near_npc(&self, unit: Entity, npc: Entity) -> Result<(), Rejection> {
         let u = self.living(unit)?;
         let n = self.unit(npc).ok_or(Rejection::UnknownEntity)?;
         if !n.is_alive() {
@@ -1273,8 +1276,8 @@ impl SimWorld {
             u.inventory.bag_mut(bag).put(
                 usize::from(slot),
                 (left > 0).then_some(ItemStack {
-                    item: stack.item,
                     count: left,
+                    ..stack
                 }),
             );
         }
@@ -1306,7 +1309,8 @@ impl SimWorld {
             | Service::Craft(_)
             | Service::Teleport(_)
             | Service::Storage
-            | Service::Quest(_) => Err(Rejection::NoService),
+            | Service::Quest(_)
+            | Service::Enhance => Err(Rejection::NoService),
             Service::Heal { price } => {
                 let cost = u64::from(price.amount);
                 if !self.pay_out(unit, price.currency, cost, events) {
@@ -1844,6 +1848,16 @@ impl SimWorld {
     /// 장비를 가방을 거치지 않고 바로 **빈 칸에** 장착한다 (설정 작업).
     /// 장비가 아니거나 그 종류의 빈 칸이 없으면 `false` — 부른 쪽이 가방에 넣을지 정한다.
     pub fn force_equip(&mut self, unit: Entity, item: ItemId) -> bool {
+        self.force_equip_gear(unit, item, crate::item::ItemExtra::default())
+    }
+
+    /// [`force_equip`](Self::force_equip) 에 장비 상태(강화·인챈트)까지 — 저장을 되살릴 때.
+    pub fn force_equip_gear(
+        &mut self,
+        unit: Entity,
+        item: ItemId,
+        extra: crate::item::ItemExtra,
+    ) -> bool {
         let Some(def) = self.items.get(&item).copied() else {
             return false;
         };
@@ -1862,7 +1876,7 @@ impl SimWorld {
         let Some(u) = self.unit_mut(unit) else {
             return false;
         };
-        u.inventory.set_equipped(pos, Some(item));
+        u.inventory.set_equipped(pos, Some((item, extra)));
         self.refresh_stats(unit);
         true
     }
@@ -2605,7 +2619,7 @@ impl SimWorld {
     }
 
     /// 스킬 효과 하나를 들어가게 한다 (K1) — 판정을 마친 뒤에. 투사체는 닿을 때 부른다.
-    fn apply_skill_effect(
+    pub(crate) fn apply_skill_effect(
         &mut self,
         attacker: Entity,
         target: Entity,
@@ -2673,6 +2687,8 @@ impl SimWorld {
                 target: attacker,
             });
         }
+        // 장비의 발동 효과 (`crate::gear`)
+        self.run_procs(attacker, target, skill, events);
     }
 
     /// HP 가 0 이 된 유닛의 죽음 — 피해든 독이든 여기를 지난다. 죽은 쪽이 받는 보상은 `alive` 검사에 걸린다.
@@ -2751,7 +2767,7 @@ impl SimWorld {
             return;
         };
         for (item, count) in loot::roll(entries, &mut self.rng) {
-            let stack = ItemStack { item, count };
+            let stack = ItemStack::new(item, count);
             let spawned = self.spawn_ground_item(at, stack);
             events.push(Event::ItemSpawned {
                 item: spawned,
@@ -2764,7 +2780,7 @@ impl SimWorld {
     // ── 아이템 Intent ────────────────────────────────────────────────────────
 
     /// 살아 있는 유닛을 찾는다 — 아이템 Intent 공통 전제.
-    fn living(&self, unit: Entity) -> Result<&Unit, Rejection> {
+    pub(crate) fn living(&self, unit: Entity) -> Result<&Unit, Rejection> {
         let u = self.unit(unit).ok_or(Rejection::UnknownEntity)?;
         if u.is_alive() {
             Ok(u)
@@ -2789,15 +2805,15 @@ impl SimWorld {
             return Err(Rejection::OutOfRange);
         }
         let bag = u.inventory.bag(def.bag());
-        if !bag.fits(ground.stack.item, ground.stack.count, def.stack_limit()) {
+        if !bag.fits_like(ground.stack, ground.stack.count, def.stack_limit()) {
             // 일부만 줍지 않는다 — 땅의 더미가 쪼개지면 서버와 맞추기 어렵다.
             return Err(Rejection::InventoryFull);
         }
 
         self.despawn(item);
         let u = self.unit_mut(unit).ok_or(Rejection::UnknownEntity)?;
-        u.inventory.bag_mut(def.bag()).add(
-            ground.stack.item,
+        u.inventory.bag_mut(def.bag()).add_like(
+            ground.stack,
             ground.stack.count,
             def.stack_limit(),
         );
@@ -2926,11 +2942,17 @@ impl SimWorld {
             .place_for(&u.inventory, place)
             .ok_or(Rejection::NoEquipSlot)?;
         let u = self.unit_mut(unit).ok_or(Rejection::UnknownEntity)?;
-        let previous = u.inventory.equipped(place);
-        u.inventory.set_equipped(place, Some(stack.item));
+        let previous = u.inventory.equipped.get(&place).copied();
         u.inventory
-            .equipment
-            .put(bag_slot, previous.map(|item| ItemStack { item, count: 1 }));
+            .set_equipped(place, Some((stack.item, stack.extra)));
+        u.inventory.equipment.put(
+            bag_slot,
+            previous.map(|(item, extra)| ItemStack {
+                item,
+                count: 1,
+                extra,
+            }),
+        );
         self.refresh_stats(unit);
         events.push(Event::EquipmentChanged { unit, slot: place });
         Ok(())
@@ -2944,14 +2966,22 @@ impl SimWorld {
         events: &mut Vec<Event>,
     ) -> Result<(), Rejection> {
         let u = self.living(unit)?;
-        let item = u.inventory.equipped(place).ok_or(Rejection::EmptySlot)?;
-        if !u.inventory.equipment.fits(item, 1, 1) {
+        let (item, extra) = *u
+            .inventory
+            .equipped
+            .get(&place)
+            .ok_or(Rejection::EmptySlot)?;
+        if !u.inventory.equipment.has_room() {
             return Err(Rejection::InventoryFull);
         }
 
         let u = self.unit_mut(unit).ok_or(Rejection::UnknownEntity)?;
         u.inventory.set_equipped(place, None);
-        u.inventory.equipment.add(item, 1, 1);
+        u.inventory.equipment.add_stack(ItemStack {
+            item,
+            count: 1,
+            extra,
+        });
         self.refresh_stats(unit);
         events.push(Event::EquipmentChanged { unit, slot: place });
         Ok(())
@@ -2960,7 +2990,7 @@ impl SimWorld {
     /// 장착 장비의 수치 합을 유닛에 다시 적는다. 전투는 매번 정의를 찾지 않고 이 값을 쓴다.
     /// 장비 합계와 (직업이 있으면) 스탯 시트를 다시 계산한다 — 스폰·레벨·장착이 바뀔 때.
     /// 현재 HP·MP 는 건드리지 않는다 (상한을 넘으면 부른 쪽이 자른다).
-    fn refresh_stats(&mut self, unit: Entity) {
+    pub(crate) fn refresh_stats(&mut self, unit: Entity) {
         let Some(u) = self.unit(unit) else { return };
         let mut equip = EquipTotals::default();
         for (_, item) in u.inventory.worn() {
@@ -2979,6 +3009,21 @@ impl SimWorld {
                 }
                 equip.stats[stat] = equip.stats[stat].saturating_add(add);
             }
+        }
+        // 강화·고유효과·인챈트 (`crate::gear`)
+        let worn: Vec<_> = u
+            .inventory
+            .worn_gear()
+            .map(|(_, item, extra)| (item, extra))
+            .collect();
+        let gear = self.gear_totals(&worn);
+        equip.attack = equip.attack.saturating_add(gear.attack);
+        equip.defense = equip.defense.saturating_add(gear.defense);
+        for &(stat, add) in &gear.stats {
+            if equip.stats.len() <= stat {
+                equip.stats.resize(stat + 1, 0);
+            }
+            equip.stats[stat] = equip.stats[stat].saturating_add(add);
         }
         // 종족 보너스 — 장비가 더하는 기본 스탯과 같은 자리에 더한다 (레벨에 따라 늘지 않는다).
         if let Some(race) = u.def.race.and_then(|r| self.races.get(&r)) {
@@ -3000,6 +3045,7 @@ impl SimWorld {
             u.bonus_attack = equip.attack;
             u.bonus_defense = equip.defense;
             u.sheet = sheet;
+            u.gear_bonus = gear.bonus;
         }
     }
 
@@ -3291,7 +3337,7 @@ impl SimWorld {
                 let Some(u) = self.unit_mut(subject).filter(|_| count > 0) else {
                     return;
                 };
-                let stack = ItemStack { item, count };
+                let stack = ItemStack::new(item, count);
                 let bag = u.inventory.bag_mut(def.bag());
                 if bag.fits(item, count, def.stack_limit()) {
                     bag.add(item, count, def.stack_limit());

@@ -208,6 +208,8 @@ pub struct Unit {
         std::collections::BTreeMap<crate::traits::TraitId, crate::traits::TraitState>,
     /// 특성 레벨이 더하는 파생값 합계 — 특성 레벨이 바뀔 때 다시 계산한다.
     pub(crate) trait_bonus: crate::traits::TraitBonus,
+    /// 장착한 장비의 고유효과·인챈트가 파생값에 바로 더하는 것 (`crate::gear`).
+    pub(crate) gear_bonus: crate::traits::TraitBonus,
 }
 
 impl Unit {
@@ -245,6 +247,7 @@ impl Unit {
             spawned_by: None,
             traits: std::collections::BTreeMap::new(),
             trait_bonus: crate::traits::TraitBonus::default(),
+            gear_bonus: crate::traits::TraitBonus::default(),
         }
     }
 
@@ -343,7 +346,7 @@ impl Unit {
             .buffs
             .iter()
             .fold(100_i32, |sum, b| sum.saturating_add(b.def.move_pct))
-            .saturating_add(self.trait_bonus.move_pct);
+            .saturating_add(self.extra_bonus().move_pct);
         self.def.move_speed * pct.max(0) as f32 / 100.0
     }
 
@@ -405,6 +408,11 @@ impl Unit {
         self.spawn_pos
     }
 
+    /// 특성 + 장비 고유효과·인챈트가 파생값에 바로 더하는 것.
+    fn extra_bonus(&self) -> crate::traits::TraitBonus {
+        self.trait_bonus.plus(self.gear_bonus)
+    }
+
     /// 레벨 성장 + 장비가 더해진 공격력 — 전투는 이 값을 쓴다.
     #[must_use]
     pub fn attack(&self) -> u32 {
@@ -417,7 +425,7 @@ impl Unit {
             },
             |s| s.derived.attack,
         );
-        self.buffed(base, |b| b.attack, self.trait_bonus.attack)
+        self.buffed(base, |b| b.attack, self.extra_bonus().attack)
     }
 
     /// 레벨 성장이 반영된 최대 HP. **`def().max_hp` 대신 이것을 쓴다.**
@@ -431,7 +439,7 @@ impl Unit {
             },
             |s| s.derived.max_hp,
         );
-        self.buffed(base, |b| b.max_hp, self.trait_bonus.max_hp)
+        self.buffed(base, |b| b.max_hp, self.extra_bonus().max_hp)
             .max(1)
     }
 
@@ -451,7 +459,7 @@ impl Unit {
             },
             |s| s.derived.max_mp,
         );
-        self.buffed(base, |b| b.max_mp, self.trait_bonus.max_mp)
+        self.buffed(base, |b| b.max_mp, self.extra_bonus().max_mp)
     }
 
     /// 상한이 줄었으면 현재 HP·MP 를 맞춘다 (R2b). 죽은 유닛을 살리지 않는다.
@@ -507,7 +515,7 @@ impl Unit {
             },
             |s| s.derived.defense,
         );
-        self.buffed(base, |b| b.defense, self.trait_bonus.defense)
+        self.buffed(base, |b| b.defense, self.extra_bonus().defense)
     }
 
     #[must_use]

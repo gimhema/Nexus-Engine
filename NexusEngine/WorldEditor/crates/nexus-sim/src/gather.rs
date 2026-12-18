@@ -230,7 +230,7 @@ impl SimWorld {
             if !self.give_item(unit, item, count) {
                 // 가방이 차면 발밑에
                 let pos = self.unit(unit).map_or(Vec2::ZERO, crate::Unit::pos);
-                let stack = ItemStack { item, count };
+                let stack = ItemStack::new(item, count);
                 let e = self.spawn_ground_item(pos, stack);
                 events.push(Event::ItemSpawned {
                     item: e,

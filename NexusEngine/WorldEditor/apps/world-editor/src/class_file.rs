@@ -285,6 +285,11 @@ pub(crate) fn build(
 }
 
 /// 장비 하나의 규칙. 스탯 이름을 번호로 바꾼다 (모르는 이름은 검증이 이미 막았다).
+/// 기본 스탯 이름의 번호 (`stats.base` 의 순서).
+pub(crate) fn stat_index(stats: Option<&StatsFile>, name: &str) -> Option<usize> {
+    stats.and_then(|s| s.base.iter().position(|b| b == name))
+}
+
 pub(crate) fn equip_rules(stats: Option<&StatsFile>, e: &EquipRef<'_>) -> EquipRules {
     let index = |name: &str| stats.and_then(|s| s.base.iter().position(|b| b == name));
     EquipRules {

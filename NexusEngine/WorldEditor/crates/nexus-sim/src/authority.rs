@@ -61,6 +61,18 @@ pub enum Intent {
     /// 아니면 시전자 앞 부채꼴(사거리 + 몸 반경, [`SWING_ANGLE`](crate::SWING_ANGLE)) 안의 적 모두에게.
     /// 쿨타임·MP·배움 판정은 [`Cast`](Self::Cast) 와 같다.
     Swing { unit: Entity, toward: Vec2 },
+    /// `npc` 에게 장비를 강화받는다 (`crate::gear`) — 기능 `Service::Enhance`.
+    Enhance {
+        unit: Entity,
+        npc: Entity,
+        target: crate::gear::GearRef,
+    },
+    /// 소모품 가방 `scroll` 칸의 인챈트 주문서를 장비에 바른다 (`crate::gear`). NPC 가 필요 없다.
+    Enchant {
+        unit: Entity,
+        scroll: u16,
+        target: crate::gear::GearRef,
+    },
     /// 그 칸의 채집물을 캔다 (`crate::gather`) — 손 닿는 거리에서, 다 캘 때까지 제자리에 있어야 한다.
     Gather {
         unit: Entity,
@@ -195,6 +207,8 @@ impl Intent {
             | Self::Cast { unit, .. }
             | Self::Swing { unit, .. }
             | Self::Gather { unit, .. }
+            | Self::Enhance { unit, .. }
+            | Self::Enchant { unit, .. }
             | Self::PickUp { unit, .. }
             | Self::DropItem { unit, .. }
             | Self::UseItem { unit, .. }
@@ -305,6 +319,10 @@ pub enum Rejection {
     NotGatherable,
     /// 다 캐서 시든 채집물 — 다시 자랄 때까지.
     Depleted,
+    /// 더 강화할 수 없다 — 강화 표의 마지막 단계 (`crate::gear`).
+    MaxEnhance,
+    /// 그 장비 자리에는 바를 수 없는 인챈트.
+    NotEnchantable,
 }
 
 /// tick 동안 일어난 일.
@@ -531,6 +549,25 @@ pub enum Event {
         at: crate::tilemap::TileCoord,
         block: crate::block::BlockId,
     },
+    /// 강화했다 (`crate::gear`) — 결과와 그 뒤의 강화 수치 (부서졌으면 0).
+    Enhanced {
+        unit: Entity,
+        item: crate::item::ItemId,
+        level: u8,
+        outcome: crate::gear::EnhanceOutcome,
+    },
+    /// 인챈트를 발랐다.
+    Enchanted {
+        unit: Entity,
+        item: crate::item::ItemId,
+        enchant: crate::item::EnchantId,
+    },
+    /// 장비의 발동 효과가 터졌다 — `target` 에게 (자신일 수도).
+    GearProc {
+        unit: Entity,
+        item: crate::item::ItemId,
+        target: Entity,
+    },
     /// 채집으로 얻었다 (가방에, 가득 차면 발밑에).
     GatherGot {
         unit: Entity,
@@ -705,6 +742,12 @@ fn apply(world: &mut SimWorld, intent: Intent, events: &mut Vec<Event>) -> Resul
         Intent::Cast { unit, skill, at } => world.cast(unit, skill, at, events),
         Intent::Swing { unit, toward } => world.swing(unit, toward, events),
         Intent::Gather { unit, at } => world.gather(unit, at, events),
+        Intent::Enhance { unit, npc, target } => world.enhance(unit, npc, target, events),
+        Intent::Enchant {
+            unit,
+            scroll,
+            target,
+        } => world.enchant(unit, scroll, target, events),
         Intent::PickUp { unit, item } => world.pick_up(unit, item, events),
         Intent::DropItem { unit, bag, slot } => world.drop_item(unit, bag, slot, events),
         Intent::UseItem { unit, slot } => world.use_item(unit, slot, events),

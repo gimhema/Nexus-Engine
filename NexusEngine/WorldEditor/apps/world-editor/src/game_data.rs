@@ -141,6 +141,12 @@ struct RulesFile {
     /// NPC 없이 어디서나 쓰는 제작 표 번호 — B 키(HUD 「제작」)로 연다.
     #[serde(default)]
     hand_crafts: Vec<u32>,
+    /// 인챈트 표 (`nexus_sim::gear`) — 이름은 `display.ron` 의 `enchants`.
+    #[serde(default)]
+    enchants: BTreeMap<u16, EnchantFile>,
+    /// 강화 표 — 강화 NPC(기능 `Enhance`)가 쓴다. 없으면 강화가 없다.
+    #[serde(default)]
+    enhance: Option<EnhanceFile>,
     /// 텔레포트 목적지 표 (R4-2).
     #[serde(default)]
     teleports: BTreeMap<u32, TeleportFile>,
@@ -452,6 +458,180 @@ enum AffectsFile {
     Caster,
 }
 
+/// 장비가 주는 힘 — 아이템 고유효과·인챈트 공통 (`nexus_sim::GearPower`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PowerFile {
+    /// 장비 합계에 더하는 공격·방어 (직업 수식의 `equip_attack`·`equip_defense`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    attack: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    defense: u32,
+    /// 기본 스탯 보너스 `{"str": 2}`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    stats: BTreeMap<String, i64>,
+    /// 파생값에 바로 더하는 것.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    max_hp: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    max_mp: i32,
+    /// 이동 속도 (%p).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    move_pct: i32,
+    /// 적중 시 발동 — `(chance: 150, effect: Damage(to: Enemies, power: 1500))` (천분율).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    procs: Vec<ProcFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ProcFile {
+    /// 천분율.
+    chance: u32,
+    effect: EffectFile,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_i32(n: &i32) -> bool {
+    *n == 0
+}
+
+impl PowerFile {
+    fn to_sim(&self, stat_index: &dyn Fn(&str) -> Option<usize>) -> nexus_sim::GearPower {
+        nexus_sim::GearPower {
+            attack: self.attack,
+            defense: self.defense,
+            stats: self
+                .stats
+                .iter()
+                .filter_map(|(k, v)| Some((stat_index(k)?, *v)))
+                .collect(),
+            bonus: nexus_sim::TraitBonus {
+                max_hp: self.max_hp,
+                max_mp: self.max_mp,
+                move_pct: self.move_pct,
+                ..nexus_sim::TraitBonus::default()
+            },
+            procs: self
+                .procs
+                .iter()
+                .map(|p| nexus_sim::Proc {
+                    chance_per_mille: p.chance.min(1000),
+                    effect: p.effect.to_sim(),
+                })
+                .collect(),
+        }
+    }
+
+    /// 사람이 읽는 한 줄씩 — 장비 정보 글.
+    fn describe(&self, buff_name: &dyn Fn(u32) -> String) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.attack > 0 {
+            out.push(format!("공격 +{}", self.attack));
+        }
+        if self.defense > 0 {
+            out.push(format!("방어 +{}", self.defense));
+        }
+        for (k, v) in &self.stats {
+            out.push(format!("{k} {v:+}"));
+        }
+        if self.max_hp != 0 {
+            out.push(format!("최대 HP {:+}", self.max_hp));
+        }
+        if self.max_mp != 0 {
+            out.push(format!("최대 MP {:+}", self.max_mp));
+        }
+        if self.move_pct != 0 {
+            out.push(format!("이동 속도 {:+}%", self.move_pct));
+        }
+        for p in &self.procs {
+            let what = match &p.effect {
+                EffectFile::Damage { power, .. } => {
+                    format!("추가 피해 {}%", power.base(1000) / 10)
+                }
+                EffectFile::Heal { amount, .. } => format!("HP {} 회복", amount.base(1)),
+                EffectFile::Buff { id, .. } => buff_name(*id),
+            };
+            out.push(format!("적중 시 {}% — {what}", p.chance / 10));
+        }
+        out
+    }
+}
+
+impl EffectFile {
+    fn to_sim(&self) -> nexus_sim::SkillEffect {
+        match self {
+            Self::Damage { to, power } => nexus_sim::SkillEffect {
+                to: (*to).into(),
+                kind: nexus_sim::EffectKind::Damage {
+                    power_per_mille: power.base(1000),
+                },
+            },
+            Self::Heal { to, amount } => nexus_sim::SkillEffect {
+                to: (*to).into(),
+                kind: nexus_sim::EffectKind::Heal {
+                    amount: amount.base(1),
+                },
+            },
+            Self::Buff { to, id } => nexus_sim::SkillEffect {
+                to: (*to).into(),
+                kind: nexus_sim::EffectKind::Buff(BuffId(*id)),
+            },
+        }
+    }
+}
+
+/// 인챈트 (`nexus_sim::EnchantDef`) — 이름은 `display.ron` 의 `enchants`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnchantFile {
+    /// 바르는 주문서 아이템 (소모품 가방의 재료).
+    scroll: Option<u32>,
+    /// 바를 수 있는 장비 자리 — 비우면 어디든.
+    #[serde(default)]
+    slots: Vec<SlotFile>,
+    power: PowerFile,
+}
+
+/// 강화 표 (`nexus_sim::EnhanceDef`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnhanceFile {
+    #[serde(default)]
+    attack_per_level: u32,
+    #[serde(default)]
+    defense_per_level: u32,
+    /// `steps[N]` = +N → +N+1.
+    steps: Vec<EnhanceStepFile>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnhanceStepFile {
+    /// 성공 확률 (천분율).
+    chance: u32,
+    /// 기본 재화 값. 0 이면 무료.
+    #[serde(default)]
+    price: u32,
+    #[serde(default)]
+    materials: Vec<(u32, u32)>,
+    #[serde(default)]
+    fail: EnhanceFailFile,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+enum EnhanceFailFile {
+    #[default]
+    Keep,
+    Down,
+    Destroy,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 enum EffectFile {
@@ -723,6 +903,9 @@ enum ItemFile {
         /// 입을 수 있는 직업 (R2). 비우면 누구나.
         #[serde(default)]
         classes: Vec<u32>,
+        /// 고유효과 (`nexus_sim::gear`) — 장착하면 더하는 힘과 적중 시 발동.
+        #[serde(default)]
+        power: Option<PowerFile>,
     },
     /// 쓰면 `skill` 을 배운다 / 한 레벨 올린다 (R3). 소모품 가방에 들어간다.
     SkillBook {
@@ -1037,6 +1220,9 @@ struct DisplayFile {
     /// 재화 이름 (R4) — `{1: (name: "골드")}`. 번호는 `rules.ron` 의 `currencies`.
     #[serde(default)]
     currencies: BTreeMap<u32, SkillLookFile>,
+    /// 인챈트 이름 — `{1: (name: "불꽃")}`. 번호는 `rules.ron` 의 `enchants`.
+    #[serde(default)]
+    enchants: BTreeMap<u16, SkillLookFile>,
     /// 텔레포트 목적지 이름 (R4-2) — `{1: ["광장", "샘플 존"]}`, `rules.ron` 의 목적지 순서대로.
     #[serde(default)]
     teleports: BTreeMap<u32, Vec<String>>,
@@ -1482,6 +1668,13 @@ pub(crate) struct GameData {
     stat_names: BTreeMap<String, String>,
     /// 장비의 스탯 보너스·직업 제한 — 둘 다 없는 장비는 빠진다.
     equip_rules: Vec<(ItemId, EquipRules)>,
+    /// 장비 고유효과·인챈트·강화 (`nexus_sim::gear`).
+    item_powers: Vec<(ItemId, nexus_sim::GearPower)>,
+    enchants: Vec<(nexus_sim::EnchantId, nexus_sim::EnchantDef)>,
+    enhance: Option<nexus_sim::EnhanceDef>,
+    /// 장비 정보 글 — 고유효과·인챈트의 효과 줄.
+    power_lines: BTreeMap<u32, Vec<String>>,
+    enchant_looks: BTreeMap<u16, (String, Vec<String>)>,
     /// 스킬 부착 규칙·레벨 수식 (R3) — 특별한 것이 없는 스킬은 빠진다.
     skill_rules: Vec<(SkillId, SkillRules)>,
     /// 경험치 곡선 (R3). `None` 이면 기본 곡선.
@@ -2191,6 +2384,14 @@ impl GameData {
             }
         }
 
+        // 장비 (`nexus_sim::gear`) — 스탯 이름 → 번호, 버프 번호 → 이름(정보 글).
+        let stat_index = |name: &str| class_file::stat_index(r.stats_block(), name);
+        let buff_label = |id: u32| {
+            d.buffs
+                .get(&id)
+                .map_or_else(|| format!("버프 #{id}"), |b| format!("{} 걸기", b.name))
+        };
+
         Ok(Self {
             seed: r.seed,
             relations: r
@@ -2567,6 +2768,69 @@ impl GameData {
                 .filter(|e| !e.stats.is_empty() || !e.classes.is_empty())
                 .map(|e| (ItemId(e.item), class_file::equip_rules(r.stats_block(), e)))
                 .collect(),
+            item_powers: r
+                .items
+                .iter()
+                .filter_map(|(id, i)| match i {
+                    ItemFile::Equipment { power: Some(p), .. } => {
+                        Some((ItemId(*id), p.to_sim(&stat_index)))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            enchants: r
+                .enchants
+                .iter()
+                .map(|(id, e)| {
+                    (
+                        nexus_sim::EnchantId(*id),
+                        nexus_sim::EnchantDef {
+                            scroll: e.scroll.map(ItemId),
+                            slots: e.slots.iter().map(|s| (*s).into()).collect(),
+                            power: e.power.to_sim(&stat_index),
+                        },
+                    )
+                })
+                .collect(),
+            enhance: r.enhance.as_ref().map(|e| nexus_sim::EnhanceDef {
+                attack_per_level: e.attack_per_level,
+                defense_per_level: e.defense_per_level,
+                steps: e
+                    .steps
+                    .iter()
+                    .map(|s| nexus_sim::EnhanceStep {
+                        chance_per_mille: s.chance.min(1000),
+                        price: (s.price > 0).then(|| trade_file::price(default_currency, s.price)),
+                        materials: s.materials.iter().map(|&(i, n)| (ItemId(i), n)).collect(),
+                        fail: match s.fail {
+                            EnhanceFailFile::Keep => nexus_sim::EnhanceFail::Keep,
+                            EnhanceFailFile::Down => nexus_sim::EnhanceFail::Down,
+                            EnhanceFailFile::Destroy => nexus_sim::EnhanceFail::Destroy,
+                        },
+                    })
+                    .collect(),
+            }),
+            power_lines: r
+                .items
+                .iter()
+                .filter_map(|(id, i)| match i {
+                    ItemFile::Equipment { power: Some(p), .. } => {
+                        Some((*id, p.describe(&buff_label)))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            enchant_looks: r
+                .enchants
+                .iter()
+                .map(|(id, e)| {
+                    let name = d
+                        .enchants
+                        .get(id)
+                        .map_or_else(|| format!("인챈트 #{id}"), |l| l.name.clone());
+                    (*id, (name, e.power.describe(&buff_label)))
+                })
+                .collect(),
         })
     }
 
@@ -2662,6 +2926,13 @@ impl GameData {
         for (id, rules) in &self.equip_rules {
             world.define_equip_rules(*id, rules.clone());
         }
+        for (id, p) in &self.item_powers {
+            world.define_item_power(*id, p.clone());
+        }
+        for (id, e) in &self.enchants {
+            world.define_enchant(*id, e.clone());
+        }
+        world.set_enhance(self.enhance.clone());
         for (id, rules) in &self.skill_rules {
             world.define_skill_rules(*id, rules.clone());
         }
@@ -3189,6 +3460,37 @@ impl GameData {
     }
 
     /// 아이템 이름. 표시 파일에 없으면 번호로.
+    /// 장비 한 개의 이름 — `+2 숏소드 [불꽃]`. 평범하면 아이템 이름 그대로.
+    pub(crate) fn gear_name(&self, id: ItemId, extra: nexus_sim::ItemExtra) -> String {
+        let mut name = self.item_name(id);
+        if extra.enhance > 0 {
+            name = format!("+{} {name}", extra.enhance);
+        }
+        if let Some(e) = extra.enchant {
+            name = format!("{name} [{}]", self.enchant_name(e));
+        }
+        name
+    }
+
+    pub(crate) fn enchant_name(&self, id: nexus_sim::EnchantId) -> String {
+        self.enchant_looks
+            .get(&id.0)
+            .map_or_else(|| format!("인챈트 #{}", id.0), |l| l.0.clone())
+    }
+
+    /// 장비 정보 글 — 고유효과와 인챈트의 효과 줄.
+    pub(crate) fn gear_lines(&self, id: ItemId, extra: nexus_sim::ItemExtra) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .power_lines
+            .get(&id.0)
+            .map(|l| l.iter().map(|s| format!("고유: {s}")).collect())
+            .unwrap_or_default();
+        if let Some(e) = extra.enchant.and_then(|e| self.enchant_looks.get(&e.0)) {
+            out.extend(e.1.iter().map(|s| format!("{}: {s}", e.0)));
+        }
+        out
+    }
+
     pub(crate) fn item_name(&self, id: ItemId) -> String {
         self.looks
             .get(&id.0)
@@ -3814,6 +4116,8 @@ pub(crate) struct EquipBonusForm {
     pub(crate) stats: Vec<(String, i64)>,
     /// 비우면 누구나.
     pub(crate) classes: Vec<u32>,
+    /// 고유효과 (`power`) — 편집기가 고치지 않고 RON 그대로 지킨다.
+    pub(crate) power: Option<String>,
 }
 
 impl EquipBonusForm {
@@ -3831,6 +4135,9 @@ impl EquipBonusForm {
         if !self.classes.is_empty() {
             let list: Vec<String> = self.classes.iter().map(u32::to_string).collect();
             tail.push_str(&format!(", classes: [{}]", list.join(", ")));
+        }
+        if let Some(p) = &self.power {
+            tail.push_str(&format!(", power: Some({p})"));
         }
         tail
     }
@@ -4417,6 +4724,7 @@ pub(crate) fn table_forms(rules: &str, display: &str) -> Result<TableForms, Stri
                     defense,
                     ref stats,
                     ref classes,
+                    ref power,
                     ..
                 } => ItemKindForm::Equipment {
                     slot: slot.into(),
@@ -4425,6 +4733,7 @@ pub(crate) fn table_forms(rules: &str, display: &str) -> Result<TableForms, Stri
                     bonus: EquipBonusForm {
                         stats: stats.iter().map(|(k, v)| (k.clone(), *v)).collect(),
                         classes: classes.clone(),
+                        power: power.as_ref().map(ron_text),
                     },
                 },
                 ItemFile::SkillBook {
@@ -5208,7 +5517,7 @@ mod tests {
     #[test]
     fn a_new_shape_skill_reads_and_survives_the_table_editor() {
         let entry = r#"
-        30: (range: 8.0, cooldown_ms: 6000, mp_cost: 20, aim: Caster, cast_ms: 300,
+        90: (range: 8.0, cooldown_ms: 6000, mp_cost: 20, aim: Caster, cast_ms: 300,
              area: Cone(radius: 3.0, angle: 90.0),
              effects: [Damage(to: Enemies, power: "1200 + int * 10"), Buff(to: Enemies, id: 1), Heal(to: Caster, amount: 15)],
              tags: ["fire", "aoe"]),
@@ -5222,7 +5531,7 @@ mod tests {
         let def = data
             .skills
             .iter()
-            .find(|(id, _)| *id == SkillId(30))
+            .find(|(id, _)| *id == SkillId(90))
             .unwrap()
             .1
             .clone();
@@ -5235,12 +5544,12 @@ mod tests {
         assert!(
             data.skill_rules
                 .iter()
-                .any(|(id, r)| *id == SkillId(30) && r.amounts.len() == 1)
+                .any(|(id, r)| *id == SkillId(90) && r.amounts.len() == 1)
         );
 
         // 표 편집기 — 폼으로 읽고 다시 써도 새 칸이 남는다.
         let forms = table_forms(&rules, crate::fixture::text("data/display.ron")).unwrap();
-        let line = forms.skills[&30].rules_entry(30);
+        let line = forms.skills[&90].rules_entry(90);
         for want in [
             "aim: Caster",
             "cast_ms: 300",
@@ -5259,7 +5568,7 @@ mod tests {
         let def2 = back
             .skills
             .iter()
-            .find(|(id, _)| *id == SkillId(30))
+            .find(|(id, _)| *id == SkillId(90))
             .unwrap()
             .1
             .clone();
@@ -5270,22 +5579,22 @@ mod tests {
     fn new_shape_fields_are_checked() {
         for (bad, why) in [
             (
-                "30: (range: 2.0, cooldown_ms: 1, damage_mult: 2.0, effects: [Heal(to: Caster, amount: 1)]),",
+                "90: (range: 2.0, cooldown_ms: 1, damage_mult: 2.0, effects: [Heal(to: Caster, amount: 1)]),",
                 "effects 를 쓰면",
             ),
             (
-                "30: (range: 2.0, cooldown_ms: 1, radius: 1.0, area: Circle(radius: 2.0)),",
+                "90: (range: 2.0, cooldown_ms: 1, radius: 1.0, area: Circle(radius: 2.0)),",
                 "area 와 radius",
             ),
             (
-                "30: (range: 2.0, cooldown_ms: 1, area: Cone(radius: 2.0, angle: 0.0)),",
+                "90: (range: 2.0, cooldown_ms: 1, area: Cone(radius: 2.0, angle: 0.0)),",
                 "Cone 은",
             ),
             (
-                "30: (range: 2.0, cooldown_ms: 1, effects: [Buff(to: Enemies, id: 99)]),",
+                "90: (range: 2.0, cooldown_ms: 1, effects: [Buff(to: Enemies, id: 99)]),",
                 "없는 버프 99",
             ),
-            ("30: (range: 2.0, cooldown_ms: 1, tags: [\"a b\"]),", "표지"),
+            ("90: (range: 2.0, cooldown_ms: 1, tags: [\"a b\"]),", "표지"),
         ] {
             let rules = crate::fixture::text("data/rules.ron").replacen(
                 "    skills: {\n",
@@ -5729,10 +6038,7 @@ mod tests {
         let mut auth = nexus_sim::LocalAuthority::new(world);
         let g = auth.world_mut().spawn_ground_item(
             nexus_core::Vec2::ZERO,
-            nexus_sim::ItemStack {
-                item: nexus_sim::ItemId(501),
-                count: 1,
-            },
+            nexus_sim::ItemStack::new(nexus_sim::ItemId(501), 1),
         );
         for _ in 0..99 {
             auth.tick(Duration::from_millis(50));

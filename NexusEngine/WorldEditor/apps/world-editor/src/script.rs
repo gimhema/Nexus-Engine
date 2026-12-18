@@ -32,6 +32,7 @@
 //! jump                        횡스크롤 점프 (Space 와 같다)
 //! dig X Y                     그 자리 칸의 블록을 한 번 친다 (Q 와 같다, 플레이 중)
 //! swing X Y                   그 자리 쪽으로 논타겟 기본 공격 (A 와 같다, 플레이 중)
+//! npcrow N                    NPC 창 목록의 N 번째 줄(0 부터)을 누른다 (말을 건 뒤)
 //! zoom N                      플레이 줌을 N 단계 (양수 = 확대, 휠 · +/- 와 같다)
 //! place X Y [solid|platform|background]   그 칸에 가방의 블록을 놓는다 (E 와 같다)
 //! fuse 조합번호               스킬 조합 (플레이 패널의 "조합")
@@ -156,6 +157,8 @@ pub(crate) enum Step {
     Dig(Vec2),
     /// 그 월드 자리 쪽으로 논타겟 기본 공격 (A 와 같다).
     Swing(Vec2),
+    /// NPC 창 목록의 N 번째 줄을 누른다 (0 부터).
+    NpcRow(usize),
     /// 플레이 줌 단계를 바꾼다 (휠 · +/- 와 같다, 양수 = 확대).
     Zoom(f32),
     /// 그 칸에 블록을 놓는다 (E 와 같다) — 통과 속성을 함께 고른다.
@@ -365,6 +368,7 @@ fn parse_step(text: &str) -> Result<Step, String> {
         "jump" => return Ok(Step::Jump),
         "dig" => return Ok(Step::Dig(Vec2::new(number(1)?, number(2)?))),
         "swing" => return Ok(Step::Swing(Vec2::new(number(1)?, number(2)?))),
+        "npcrow" => return Ok(Step::NpcRow(number(1)? as usize)),
         "zoom" => return Ok(Step::Zoom(number(1)?)),
         "place" => {
             let collision = match words.get(3).copied() {

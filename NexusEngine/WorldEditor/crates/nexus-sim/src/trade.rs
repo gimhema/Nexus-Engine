@@ -125,6 +125,8 @@ pub enum Service {
     Storage,
     /// 퀘스트를 주고 보고를 받는다 — `Intent::AcceptQuest`/`TurnInQuest` (R5).
     Quest(crate::quest::QuestId),
+    /// 장비 강화 — `Intent::Enhance` (`crate::gear`). 강화 표는 월드에 하나.
+    Enhance,
 }
 
 /// 제작 표 번호. 서버와 같은 ID 공간.

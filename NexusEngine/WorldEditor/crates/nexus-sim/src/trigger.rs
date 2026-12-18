@@ -513,10 +513,7 @@ mod tests {
         assert_eq!(fired(&third), [1, 2]);
         assert!(third.contains(&Event::ItemReceived {
             unit: hero,
-            stack: crate::ItemStack {
-                item: POTION,
-                count: 3
-            },
+            stack: crate::ItemStack::new(POTION, 3),
         }));
         let fourth = kill_slime(&mut auth, hero);
         assert_eq!(

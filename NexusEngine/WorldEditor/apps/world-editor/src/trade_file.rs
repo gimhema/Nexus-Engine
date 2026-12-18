@@ -79,6 +79,8 @@ pub(crate) enum ServiceFile {
     Storage,
     /// 퀘스트를 주고 보고를 받는다 (R5).
     Quest(u32),
+    /// 장비 강화 — `rules.ron` 의 `enhance` 표 (`nexus_sim::gear`).
+    Enhance,
 }
 
 /// 제작 표 (R4-2).
@@ -146,6 +148,7 @@ impl ServiceFile {
             Self::Craft(id) => format!("Craft({id})"),
             Self::Teleport(id) => format!("Teleport({id})"),
             Self::Storage => String::from("Storage"),
+            Self::Enhance => String::from("Enhance"),
             Self::Quest(id) => format!("Quest({id})"),
         }
     }
@@ -357,6 +360,7 @@ pub(crate) fn services(list: &[ServiceFile], default_currency: Option<u32>) -> V
             ServiceFile::Craft(id) => Service::Craft(CraftId(id)),
             ServiceFile::Teleport(id) => Service::Teleport(TeleportId(id)),
             ServiceFile::Storage => Service::Storage,
+            ServiceFile::Enhance => Service::Enhance,
             ServiceFile::Quest(id) => Service::Quest(nexus_sim::QuestId(id)),
         })
         .collect()

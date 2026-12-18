@@ -69,6 +69,7 @@ mod trigger_editor;
 mod trigger_file;
 mod ui;
 mod ui_script;
+mod ui_skin;
 mod worldgen;
 mod zone_file;
 
@@ -2615,6 +2616,11 @@ impl Editor {
                 }
             }
             Step::Zoom(steps) => self.step_play_zoom(steps),
+            Step::NpcRow(i) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.npc_pick(i);
+                }
+            }
             Step::Place(at, collision) => {
                 if let Some(play) = self.play.as_mut() {
                     play.set_collision(collision);
