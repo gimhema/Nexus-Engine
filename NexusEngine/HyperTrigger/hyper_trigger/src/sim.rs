@@ -517,6 +517,24 @@ impl World {
         }
     }
 
+    /// `p` 바로 아래 지형 윗면 높이 — `max_drop` m 안에 없으면 `None` (블롭 그림자를 놓을 자리).
+    #[must_use]
+    pub fn ground_below(&self, p: Vec3, max_drop: f32) -> Option<f32> {
+        let mut near = Vec::new();
+        let column = Aabb {
+            min: Vec3::new(p.x - 0.01, p.y - 0.01, p.z - max_drop),
+            max: Vec3::new(p.x + 0.01, p.y + 0.01, p.z),
+        };
+        self.grid.near(&column, &mut near);
+        near.iter()
+            .filter_map(|&i| self.blocks[i as usize].ray(p, Vec3::NEG_Z))
+            .filter(|t| *t <= max_drop)
+            .fold(None, |best: Option<f32>, t| {
+                Some(best.map_or(t, |b| b.min(t)))
+            })
+            .map(|t| p.z - t)
+    }
+
     /// 광선이 처음 닿는 거리와 (적이면) 그 적 번호. `skip` 적은 빼고 본다.
     fn trace(
         &self,
@@ -1007,6 +1025,28 @@ mod tests {
         assert_eq!(world.state, State::Playing);
         run(&mut world, 80, Controls::default());
         assert_eq!(world.state, State::Won);
+    }
+
+    #[test]
+    fn ground_below_finds_the_nearest_top_surface() {
+        let mut spec = empty_spec();
+        spec.blocks.push(block([5.0, 0.0, 0.5], [2.0, 2.0, 1.0]));
+        let world = World::from_spec(&spec, 1);
+        let on_box = world.ground_below(Vec3::new(5.0, 0.0, 3.0), 10.0).unwrap();
+        assert!((on_box - 1.0).abs() < 1e-4, "{on_box}");
+        let floor = world.ground_below(Vec3::new(-5.0, 0.0, 3.0), 10.0).unwrap();
+        assert!(floor.abs() < 1e-4);
+        assert!(
+            world
+                .ground_below(Vec3::new(200.0, 0.0, 3.0), 10.0)
+                .is_none()
+        );
+        assert!(
+            world
+                .ground_below(Vec3::new(-5.0, 0.0, 30.0), 10.0)
+                .is_none(),
+            "너무 높으면 없다"
+        );
     }
 
     #[test]

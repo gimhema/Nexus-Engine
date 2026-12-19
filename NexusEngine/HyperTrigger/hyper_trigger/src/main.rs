@@ -6,8 +6,10 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod bake;
 mod generate;
 mod launcher;
+mod perf;
 mod project;
 mod render;
 mod sim;

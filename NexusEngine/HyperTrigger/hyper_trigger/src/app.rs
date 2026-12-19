@@ -25,19 +25,26 @@
 //! | `HT_TURN=<도>` | 플레이 시작 시 시점을 이만큼 돌린다 (+ 가 왼쪽) |
 //! | `HT_FIRE=1` | 플레이 중 계속 쏜다 |
 //! | `HT_SCREENSHOT=out.png` · `HT_SCREENSHOT_FRAME=30` | 그 프레임을 PNG 로 저장하고 끝낸다 |
+//! | `HT_PERF=1` · `HT_PERF_LOG=perf.csv` | 성능 표시를 켜고 시작 · 1초마다 CSV 한 줄 (저사양 기계 측정용) |
+//! | `HT_QUALITY=low\|high` · `HT_DYNRES=0` · `HT_SCALE=0.6` | 품질 강제 · 동적 해상도 끔 · 렌더 배율 고정 |
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 use nexus_core::{Camera3d, Vec2, Vec3};
 use nexus_platform::winit::window::CursorGrabMode;
 use nexus_platform::{App, Input, KeyCode, MouseButton, WindowEvent, WindowTarget};
-use nexus_render::{FrameStatus, RenderCommand, RenderError, Renderer};
+use nexus_render::{FrameStatus, MeshId, RenderCommand, RenderError, Renderer};
 use nexus_render_wgpu::{TextureCarry, UiFrame, WgpuRenderer, egui};
 
+use crate::bake::{self, BakeInput, ProbeGrid};
 use crate::generate::{GenEvent, Generator};
 use crate::launcher::Launcher;
+use crate::perf::{self, DynamicResolution, FrameMeter, FrameStats, Quality};
 use crate::project::{self, Project, Turn};
 use crate::render::{self, Meshes};
 use crate::sim::{Controls, EYE_HEIGHT, State, World};
@@ -92,6 +99,9 @@ struct Actions {
     reset_view: bool,
     switch_project: bool,
     quit: bool,
+    set_quality: Option<Quality>,
+    toggle_dynres: bool,
+    toggle_perf: bool,
     viewport: Option<[u32; 4]>,
 }
 
@@ -140,6 +150,33 @@ pub struct HyperApp {
     cursor_locked: bool,
     auto_turn: f32,
     auto_fire: bool,
+    /// 굽는 중인 일.
+    baking: Option<BakeJob>,
+    /// 올려 둔 구운 지형과 그 입력 열쇠.
+    baked: Option<(MeshId, String, ProbeGrid)>,
+    /// 지금 명세의 굽기 열쇠.
+    bake_key: String,
+    /// 마지막 굽기 결과 한 줄 (성능 표시).
+    bake_note: String,
+    // ── 성능 ──
+    quality: Quality,
+    dynres: DynamicResolution,
+    meter: FrameMeter,
+    last_frame: Option<Instant>,
+    started: Option<Instant>,
+    /// `HT_PERF_LOG` — 1초마다 CSV 한 줄.
+    perf_log: Option<std::fs::File>,
+    /// 성능 표시 (F3).
+    show_perf: bool,
+    adapter: String,
+}
+
+/// 백그라운드 굽기 하나.
+#[derive(Debug)]
+struct BakeJob {
+    rx: Receiver<Option<bake::Baked>>,
+    cancel: Arc<AtomicBool>,
+    key: String,
 }
 
 impl HyperApp {
@@ -208,12 +245,168 @@ impl HyperApp {
         self.status = Some(Status { text, error });
     }
 
-    /// 명세로 월드를 처음 상태로 다시 세운다.
+    /// 명세로 월드를 처음 상태로 다시 세운다. 정적 지형·빛이 바뀌었으면 다시 굽기 시작한다.
     fn rebuild_world(&mut self) {
         if let Some(p) = &self.project {
             self.seed = self.seed.wrapping_add(1);
             self.world = Some(World::from_spec(&p.spec, self.seed));
         }
+        self.ensure_bake();
+    }
+
+    /// 지금 명세의 구운 지형이 없고 굽는 중도 아니면 굽기 시작한다 — 돌던 것이 다른 명세면 그만두게 한다.
+    fn ensure_bake(&mut self) {
+        let Some(p) = &self.project else { return };
+        let input = BakeInput::from_spec(&p.spec, self.quality.bake());
+        self.bake_key.clone_from(&input.key);
+        let done = self
+            .baked
+            .as_ref()
+            .is_some_and(|(_, key, _)| *key == input.key);
+        let running = self.baking.as_ref().is_some_and(|job| job.key == input.key);
+        if done || running {
+            return;
+        }
+        if let Some(old) = self.baking.take() {
+            old.cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let key = input.key.clone();
+        let flag = Arc::clone(&cancel);
+        let spawned = std::thread::Builder::new()
+            .name(String::from("hyper-bake"))
+            .spawn(move || {
+                // 받을 쪽이 먼저 사라졌으면(다른 명세로 바뀜) 버린다
+                let _ = tx.send(bake::bake(&input, &flag));
+            });
+        match spawned {
+            Ok(_) => self.baking = Some(BakeJob { rx, cancel, key }),
+            Err(e) => self.notify(format!("라이팅을 굽지 못함 — {e}"), true),
+        }
+    }
+
+    /// 굽기가 끝났으면 GPU 에 올리고 옛 것을 푼다. **프레임 바깥에서** 부른다.
+    fn poll_bake(&mut self) {
+        let Some(job) = &self.baking else { return };
+        let result = match job.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        let job = self.baking.take();
+        let (Some(job), Some(baked), Some(renderer)) = (job, result, self.renderer.as_mut()) else {
+            return;
+        };
+        let parts = [render::baked_part(baked.indices.len() as u32)];
+        let uploaded = renderer.load_mesh(&render::cube_desc(
+            "baked-terrain",
+            &baked.vertices,
+            &baked.indices,
+            &parts,
+        ));
+        match uploaded {
+            Ok(mesh) => {
+                let probes = baked.probes.count();
+                if let Some((old, ..)) = self.baked.replace((mesh, job.key, baked.probes))
+                    && let Err(e) = renderer.unload_mesh(old)
+                {
+                    eprintln!("옛 지형 메쉬를 풀지 못함 — {e}");
+                }
+                let line = format!(
+                    "라이팅 구움 — 면 {} · 정점 {} · 프로브 {probes} · {:.2}초 (품질 {})",
+                    baked.faces,
+                    baked.vertices.len(),
+                    baked.elapsed.as_secs_f32(),
+                    self.quality.label()
+                );
+                println!("{line}");
+                self.bake_note = line;
+            }
+            Err(e) => self.notify(format!("구운 지형을 올리지 못함 — {e}"), true),
+        }
+    }
+
+    /// 성능 표시 줄들 (F3).
+    fn perf_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        match self.meter.last() {
+            Some(s) => lines.push(format!(
+                "{:.0} fps · 평균 {:.1}ms · 최악 {:.1}ms · CPU {:.1}ms",
+                s.fps, s.avg_ms, s.worst_ms, s.cpu_ms
+            )),
+            None => lines.push(String::from("재는 중…")),
+        }
+        let scale = self
+            .renderer
+            .as_ref()
+            .map_or(1.0, WgpuRenderer::render_scale);
+        lines.push(format!(
+            "품질 {} · 렌더 배율 {:.0}% {}",
+            self.quality.label(),
+            scale * 100.0,
+            if self.dynres.enabled {
+                "(동적)"
+            } else {
+                "(고정)"
+            }
+        ));
+        lines.push(self.adapter.clone());
+        if !self.bake_note.is_empty() {
+            lines.push(self.bake_note.clone());
+        }
+        lines
+    }
+
+    /// 한 프레임의 시간을 넣는다 — 1초가 차면 동적 해상도를 고치고 로그를 쓴다.
+    fn record_frame(&mut self, now: Instant, cpu_ms: f32) {
+        let started = *self.started.get_or_insert(now);
+        let Some(last) = self.last_frame.replace(now) else {
+            return;
+        };
+        let frame_ms = (now - last).as_secs_f32() * 1000.0;
+        let Some(stats) = self.meter.record(frame_ms, cpu_ms) else {
+            return;
+        };
+        // 굽는 중에는 CPU 가 바빠 프레임이 흔들린다 — 해상도 판단에서 뺀다
+        if self.baking.is_none() {
+            self.dynres.update(&stats);
+        }
+        if self.dynres.enabled
+            && let Some(r) = self.renderer.as_mut()
+        {
+            r.set_render_scale(self.dynres.scale());
+        }
+        let scale = self
+            .renderer
+            .as_ref()
+            .map_or(1.0, WgpuRenderer::render_scale);
+        self.write_perf_log(now - started, &stats, scale);
+    }
+
+    fn write_perf_log(&mut self, since: Duration, stats: &FrameStats, scale: f32) {
+        let quality = self.quality;
+        if let Some(file) = self.perf_log.as_mut()
+            && let Err(e) = file
+                .write_all(perf::csv_line(since.as_secs_f32(), stats, scale, quality).as_bytes())
+        {
+            eprintln!("성능 로그를 쓰지 못함 — {e}");
+            self.perf_log = None;
+        }
+    }
+
+    fn set_quality(&mut self, quality: Quality) {
+        if self.quality == quality {
+            return;
+        }
+        self.quality = quality;
+        self.dynres.set_quality(quality);
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_render_scale(self.dynres.scale());
+        }
+        // 굽기 설정이 달라진다 — 다시 굽는다
+        self.ensure_bake();
+        self.notify(format!("품질 {}", quality.label()), false);
     }
 
     /// 관찰 카메라를 시작 자리 뒤 위로.
@@ -380,6 +573,18 @@ impl HyperApp {
         if a.quit {
             self.exit = true;
         }
+        if let Some(q) = a.set_quality {
+            self.set_quality(q);
+        }
+        if a.toggle_dynres {
+            self.dynres.enabled = !self.dynres.enabled;
+            if let Some(r) = self.renderer.as_mut() {
+                r.set_render_scale(self.dynres.scale());
+            }
+        }
+        if a.toggle_perf {
+            self.show_perf = !self.show_perf;
+        }
     }
 
     fn save_project(&mut self) {
@@ -407,6 +612,7 @@ impl HyperApp {
     }
 
     fn run_ui(&mut self) -> Option<(UiFrame, Actions)> {
+        let perf_lines = self.show_perf.then(|| self.perf_lines());
         let (ui, target) = (self.ui.as_mut()?, self.target.as_ref()?);
         let raw = ui.state.take_egui_input(target.window());
         let mut actions = Actions::default();
@@ -421,6 +627,10 @@ impl HyperApp {
                 .map(|at| at.elapsed().as_secs_f32()),
             status: self.status.as_ref(),
             locked: self.cursor_locked,
+            baking: self.baking.is_some(),
+            quality: self.quality,
+            dynres: self.dynres.enabled,
+            perf: perf_lines,
         };
         let launcher = &mut self.launcher;
         let prompt = &mut self.prompt;
@@ -490,6 +700,12 @@ struct UiView<'a> {
     busy: Option<f32>,
     status: Option<&'a Status>,
     locked: bool,
+    /// 라이팅을 굽는 중인가.
+    baking: bool,
+    quality: Quality,
+    dynres: bool,
+    /// 성능 표시 — 켜져 있으면 줄들.
+    perf: Option<Vec<String>>,
 }
 
 fn main_ui(
@@ -555,6 +771,28 @@ fn main_ui(
                 }
                 if ui.button("시점 초기화").clicked() {
                     a.reset_view = true;
+                }
+            });
+            ui.menu_button("보기", |ui| {
+                ui.label("품질");
+                for q in [Quality::Low, Quality::High] {
+                    let hint = match q {
+                        Quality::Low => "낮음 — 내장 그래픽",
+                        Quality::High => "높음 — 외장 (GTX 1060 급)",
+                    };
+                    if ui.radio(v.quality == q, hint).clicked() {
+                        a.set_quality = Some(q);
+                    }
+                }
+                ui.separator();
+                if ui
+                    .checkbox(&mut v.dynres.clone(), "동적 해상도 (60fps 지키기)")
+                    .clicked()
+                {
+                    a.toggle_dynres = true;
+                }
+                if ui.button("성능 표시   F3").clicked() {
+                    a.toggle_perf = true;
                 }
             });
             if let Some(p) = v.project {
@@ -682,12 +920,28 @@ fn hud(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         painter.text(pos, align, s, font, color);
     };
 
+    // 성능 표시 (F3) — 오른쪽 위
+    if let Some(lines) = &v.perf {
+        label(
+            rect.right_top() + egui::vec2(-10.0, 10.0),
+            egui::Align2::RIGHT_TOP,
+            &lines.join("\n"),
+            13.0,
+            egui::Color32::from_rgb(170, 240, 170),
+        );
+    }
+
     if v.mode == Mode::Observe {
-        let hint = "관찰 — 오른쪽 버튼 끌기: 둘러보기 · WASD/QE 이동 · Shift 빠르게 · F5 플레이";
+        let mut hint = String::from(
+            "관찰 — 오른쪽 버튼 끌기: 둘러보기 · WASD/QE 이동 · Shift 빠르게 · F5 플레이",
+        );
+        if v.baking {
+            hint.push_str("\n라이팅 굽는 중…");
+        }
         label(
             rect.left_top() + egui::vec2(10.0, 10.0),
             egui::Align2::LEFT_TOP,
-            hint,
+            &hint,
             14.0,
             text,
         );
@@ -891,11 +1145,64 @@ impl App for HyperApp {
             let parts = render::cube_parts(glow);
             renderer.load_mesh(&render::cube_desc(label, &vertices, &indices, &parts))
         };
-        let meshes = Meshes {
-            lit: load("cube", false).map_err(|e| e.to_string())?,
-            glow: load("cube-glow", true).map_err(|e| e.to_string())?,
-        };
-        self.meshes = Some(meshes);
+        let lit = load("cube", false).map_err(|e| e.to_string())?;
+        let glow = load("cube-glow", true).map_err(|e| e.to_string())?;
+        // 블롭 그림자 — 둥근 알파 그림 + 납작한 판
+        const SHADOW_PX: u32 = 128;
+        let shadow_rgba = render::shadow_texture(SHADOW_PX);
+        let shadow_tex = renderer
+            .load_texture(&nexus_render::TextureDesc {
+                label: "blob-shadow",
+                width: SHADOW_PX,
+                height: SHADOW_PX,
+                rgba: &shadow_rgba,
+            })
+            .map_err(|e| e.to_string())?;
+        let (sv, si) = render::shadow_geometry();
+        let shadow = renderer
+            .load_mesh(&render::cube_desc(
+                "blob-shadow",
+                &sv,
+                &si,
+                &[render::shadow_part(shadow_tex)],
+            ))
+            .map_err(|e| e.to_string())?;
+        self.meshes = Some(Meshes { lit, glow, shadow });
+
+        // 품질 — 내장 그래픽이면 낮음 (HT_QUALITY 로 덮어쓴다)
+        let info = renderer.device_info();
+        self.adapter = format!(
+            "{} · {:?}{}",
+            info.name,
+            info.backend,
+            if info.is_integrated { " · 내장" } else { "" }
+        );
+        self.quality = Quality::detect(
+            info.is_integrated,
+            std::env::var("HT_QUALITY").ok().as_deref(),
+        );
+        self.dynres = DynamicResolution::new(self.quality);
+        self.dynres.enabled = std::env::var("HT_DYNRES").map_or(true, |v| v != "0");
+        renderer.set_render_scale(self.dynres.scale());
+        // HT_SCALE=0.5 — 렌더 배율을 고정한다 (동적 해상도 끔, 확인용)
+        if let Some(scale) = std::env::var("HT_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+        {
+            self.dynres.enabled = false;
+            renderer.set_render_scale(scale);
+        }
+        self.show_perf = std::env::var_os("HT_PERF").is_some();
+        if let Some(path) = std::env::var_os("HT_PERF_LOG") {
+            match std::fs::File::create(&path) {
+                Ok(mut file) => {
+                    let _ = file.write_all(perf::CSV_HEADER.as_bytes());
+                    self.perf_log = Some(file);
+                }
+                Err(e) => eprintln!("성능 로그를 만들지 못함 — {e}"),
+            }
+        }
+        println!("품질 {} — {}", self.quality.label(), self.adapter);
 
         let ctx = egui::Context::default();
         println!("{}", install_korean_font(&ctx));
@@ -917,6 +1224,8 @@ impl App for HyperApp {
         if self.mode == Some(Mode::Play) {
             self.lock_cursor(true);
         }
+        // 프로젝트는 창보다 먼저 열려 기본 품질로 굽기 시작했을 수 있다 — 고른 품질로 다시 맞춘다
+        self.ensure_bake();
         Ok(())
     }
 
@@ -944,6 +1253,9 @@ impl App for HyperApp {
         let key = |k| !typing && input.key_held(k);
         let pressed = |k| !typing && input.key_pressed(k);
 
+        if pressed(KeyCode::F3) {
+            self.show_perf = !self.show_perf;
+        }
         if pressed(KeyCode::F5) {
             let next = if self.mode == Some(Mode::Play) {
                 Mode::Observe
@@ -1030,8 +1342,10 @@ impl App for HyperApp {
     }
 
     fn render(&mut self, alpha: f32) {
+        let frame_start = Instant::now();
         self.frame += 1;
         self.poll_generator();
+        self.poll_bake();
         let Some((mut frame, actions)) = self.run_ui() else {
             return;
         };
@@ -1039,10 +1353,15 @@ impl App for HyperApp {
         self.carry.apply_to(&mut frame);
 
         self.commands.clear();
+        self.view_cam = self.frame_camera(alpha);
+        // 필드 단위로 빌린다 — 아래에서 self.commands 를 고쳐 쓰므로
+        let (baked, probes) = match &self.baked {
+            Some((mesh, key, probes)) if *key == self.bake_key => (Some(*mesh), Some(probes)),
+            _ => (None, None),
+        };
         if let (Some(world), Some(project), Some(meshes)) =
             (self.world.as_ref(), self.project.as_ref(), self.meshes)
         {
-            self.view_cam = self.frame_camera(alpha);
             render::build(
                 &render::Frame {
                     world,
@@ -1051,6 +1370,9 @@ impl App for HyperApp {
                     playing: self.mode == Some(Mode::Play),
                     alpha,
                     viewport: self.viewport,
+                    baked,
+                    probes,
+                    live_lights: self.quality.live_lights(),
                 },
                 meshes,
                 &mut self.commands,
@@ -1061,6 +1383,8 @@ impl App for HyperApp {
             });
         }
 
+        // CPU 시간 — 명령을 다 만든 데까지 (그리기·수직 동기화 대기는 프레임 간격에 들어간다)
+        let cpu_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         self.capture_if_planned(true);
         let mut ui_frame = Some(frame);
         if let Some(renderer) = self.renderer.as_mut()
@@ -1072,6 +1396,7 @@ impl App for HyperApp {
             self.carry.stash(frame);
         }
         self.capture_if_planned(false);
+        self.record_frame(frame_start, cpu_ms);
     }
 
     fn resize(&mut self, width: u32, height: u32) {

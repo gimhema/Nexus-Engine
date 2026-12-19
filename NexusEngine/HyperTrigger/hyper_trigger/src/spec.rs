@@ -19,8 +19,9 @@ use serde::{Deserialize, Serialize};
 pub const MAX_BLOCKS: usize = 3000;
 /// 적 최대 수.
 pub const MAX_ENEMIES: usize = 150;
-/// 광원 최대 수 (렌더러 한도보다 작게 — 총구 섬광 자리를 남긴다).
-pub const MAX_LIGHTS: usize = 48;
+/// 광원 최대 수 — 정적 지형에는 구워지므로 많아도 실행 비용이 늘지 않는다(굽는 시간만 는다).
+/// 캐릭터를 비추는 실시간 빛은 카메라에 가까운 것만 렌더러 한도까지 보낸다.
+pub const MAX_LIGHTS: usize = 256;
 /// 무기 최대 수 (숫자키 1~9).
 pub const MAX_WEAPONS: usize = 9;
 /// 월드 좌표 한계 (m) — 원점에서 이보다 먼 것은 잘라 넣는다.
@@ -51,8 +52,74 @@ pub struct GameSpec {
 pub struct Environment {
     /// 하늘(배경) 색, sRGB 0..1.
     pub sky_color: [f32; 3],
-    /// 주변광 색, sRGB 0..1. 낮은 [1,1,1], 밤은 [0.15,0.15,0.25] 처럼 어둡게.
+    /// 하늘에서 오는 주변광 색, sRGB 0..1. 낮은 [1,1,1], 밤은 [0.3,0.32,0.45] 정도 (0.2 아래는 거의 검다 — 플레이가 안 보인다).
+    /// 지붕 아래·구석은 엔진이 알아서 어둡게 한다(앰비언트 오클루전).
     pub ambient: [f32; 3],
+    pub sun: SunSpec,
+    pub fog: FogSpec,
+}
+
+/// 해(또는 달) — 방향이 있는 빛. 지형이 그림자를 드리운다.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SunSpec {
+    /// 지평선에서 올려다본 높이 (도, 0~90). 낮게 두면 그림자가 길다.
+    pub elevation_deg: f32,
+    /// 해가 있는 쪽 (도, 0 = +X, 반시계가 +).
+    pub azimuth_deg: f32,
+    /// 색, sRGB 0..1. 한낮은 흰색, 노을은 주황.
+    pub color: [f32; 3],
+    /// 세기 (0 = 해 없음 — 실내·밤, 1 = 맑은 낮, 최대 3).
+    pub intensity: f32,
+}
+
+/// 거리 안개 — 멀수록 이 색으로 덮인다.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FogSpec {
+    /// 색, sRGB 0..1. 보통 하늘 색과 같게.
+    pub color: [f32; 3],
+    /// 안개가 시작하는 거리 (m).
+    pub start: f32,
+    /// 완전히 덮이는 거리 (m). 0 이면 안개 없음.
+    pub end: f32,
+}
+
+impl SunSpec {
+    /// 맑은 낮 — 예전 파일(해가 없던 형식)을 읽을 때도 이것을 넣는다.
+    #[must_use]
+    pub fn day() -> Self {
+        Self {
+            elevation_deg: 52.0,
+            azimuth_deg: 220.0,
+            color: [1.0, 0.96, 0.88],
+            intensity: 1.0,
+        }
+    }
+
+    /// 해 쪽을 가리키는 단위 벡터 (월드, Z-up).
+    #[must_use]
+    pub fn direction(&self) -> [f32; 3] {
+        let (se, ce) = self.elevation_deg.to_radians().sin_cos();
+        let (sa, ca) = self.azimuth_deg.to_radians().sin_cos();
+        [ce * ca, ce * sa, se]
+    }
+}
+
+impl FogSpec {
+    /// 안개 없음.
+    #[must_use]
+    pub fn none(color: [f32; 3]) -> Self {
+        Self {
+            color,
+            start: 0.0,
+            end: 0.0,
+        }
+    }
+
+    /// 켜져 있나 — 끝이 시작보다 뒤에 있어야 한다.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.end > 0.0 && self.end > self.start
+    }
 }
 
 /// 플레이어.
@@ -219,6 +286,12 @@ impl GameSpec {
             environment: Environment {
                 sky_color: [0.52, 0.68, 0.86],
                 ambient: [1.0, 1.0, 1.0],
+                sun: SunSpec::day(),
+                fog: FogSpec {
+                    color: [0.62, 0.74, 0.88],
+                    start: 30.0,
+                    end: 140.0,
+                },
             },
             player: PlayerSpec {
                 spawn: [-15.0, 0.0, 0.0],
@@ -310,6 +383,13 @@ impl GameSpec {
         let env = &mut self.environment;
         env.sky_color = color(env.sky_color);
         env.ambient = color(env.ambient);
+        env.sun.elevation_deg = finite(env.sun.elevation_deg, 50.0).clamp(-10.0, 90.0);
+        env.sun.azimuth_deg = finite(env.sun.azimuth_deg, 0.0);
+        env.sun.color = color(env.sun.color);
+        env.sun.intensity = finite(env.sun.intensity, 1.0).clamp(0.0, 3.0);
+        env.fog.color = color(env.fog.color);
+        env.fog.start = finite(env.fog.start, 0.0).clamp(0.0, 5000.0);
+        env.fog.end = finite(env.fog.end, 0.0).clamp(0.0, 5000.0);
         let p = &mut self.player;
         p.spawn = point(p.spawn);
         p.yaw_deg = finite(p.yaw_deg, 0.0);
@@ -367,10 +447,42 @@ impl GameSpec {
     /// # Errors
     /// 형식이 맞지 않으면 무엇이 틀렸는지 한국어로.
     pub fn from_json(text: &str) -> Result<(Self, Vec<String>), String> {
-        let mut spec: Self =
+        let mut value: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("게임 명세를 읽지 못함 — {e}"))?;
+        upgrade(&mut value);
+        let mut spec: Self =
+            serde_json::from_value(value).map_err(|e| format!("게임 명세를 읽지 못함 — {e}"))?;
         let notes = spec.sanitize();
         Ok((spec, notes))
+    }
+}
+
+/// 예전 형식을 지금 형식으로 — 빠진 필드를 채운다.
+///
+/// serde 기본값(`#[serde(default)]`)을 쓰지 않는 이유: 그러면 스키마에서 필수가 빠져 모델이 그 필드를 생략할 수 있다.
+/// 스키마는 늘 전부 필수로 두고, 옛 파일만 여기서 고친다.
+fn upgrade(value: &mut serde_json::Value) {
+    let Some(env) = value
+        .get_mut("environment")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    if !env.contains_key("sun") {
+        env.insert(
+            "sun".into(),
+            serde_json::to_value(SunSpec::day()).unwrap_or_default(),
+        );
+    }
+    if !env.contains_key("fog") {
+        let sky = env
+            .get("sky_color")
+            .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
+            .unwrap_or([0.6; 3]);
+        env.insert(
+            "fog".into(),
+            serde_json::to_value(FogSpec::none(sky)).unwrap_or_default(),
+        );
     }
 }
 
@@ -429,6 +541,48 @@ mod tests {
     fn a_bad_file_is_refused_with_a_reason() {
         let err = GameSpec::from_json("{\"title\": 3}").unwrap_err();
         assert!(err.contains("게임 명세"), "{err}");
+    }
+
+    #[test]
+    fn an_old_file_without_sun_or_fog_still_opens() {
+        let mut value = serde_json::to_value(GameSpec::starter()).unwrap();
+        let env = value["environment"].as_object_mut().unwrap();
+        env.remove("sun");
+        env.remove("fog");
+        let (spec, _) = GameSpec::from_json(&value.to_string()).unwrap();
+        assert_eq!(spec.environment.sun, SunSpec::day());
+        assert!(
+            !spec.environment.fog.enabled(),
+            "예전 파일에는 안개가 없었다"
+        );
+        assert_eq!(spec.environment.fog.color, spec.environment.sky_color);
+    }
+
+    #[test]
+    fn every_field_is_required_in_the_schema() {
+        // 선택 필드가 생기면 모델이 그 필드를 빼먹을 수 있다 — 예전 파일 호환은 upgrade 가 맡는다.
+        let schema = serde_json::to_value(schemars::schema_for!(GameSpec)).unwrap();
+        let env = &schema["$defs"]["Environment"];
+        let required: Vec<&str> = env["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for field in ["sky_color", "ambient", "sun", "fog"] {
+            assert!(required.contains(&field), "{field}: {required:?}");
+        }
+    }
+
+    #[test]
+    fn the_sun_direction_points_up_and_toward_the_azimuth() {
+        let sun = SunSpec {
+            elevation_deg: 30.0,
+            azimuth_deg: 90.0,
+            ..SunSpec::day()
+        };
+        let [x, y, z] = sun.direction();
+        assert!(x.abs() < 1e-5 && y > 0.8 && (z - 0.5).abs() < 1e-5);
     }
 
     #[test]
