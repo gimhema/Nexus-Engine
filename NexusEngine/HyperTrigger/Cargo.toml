@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/nexus-assets",
+    "crates/nexus-audio",
+    "crates/nexus-core",
+    "crates/nexus-platform",
+    "crates/nexus-render",
+    "crates/nexus-render-wgpu",
+    "hyper_trigger",
+]
+
+[workspace.package]
+edition      = "2024"
+version      = "0.1.0"
+license      = "MIT"
+rust-version = "1.95"
+
+[workspace.dependencies]
+# ── 내부 크레이트 ────────────────────────────────────────────────────────────
+# WorldEditor 워크스페이스에서 장르 중립 크레이트만 복사해 왔다 (2026-12-19).
+# 이후로는 두 워크스페이스가 따로 고친다 — 한쪽을 고쳐도 다른 쪽은 그대로다.
+nexus-assets      = { path = "crates/nexus-assets" }
+nexus-audio       = { path = "crates/nexus-audio" }
+nexus-core        = { path = "crates/nexus-core" }
+nexus-platform    = { path = "crates/nexus-platform" }
+nexus-render      = { path = "crates/nexus-render" }
+nexus-render-wgpu = { path = "crates/nexus-render-wgpu" }
+
+# ── 외부 의존 ────────────────────────────────────────────────────────────────
+# egui / egui-wgpu 는 반드시 같은 마이너 버전이어야 한다 (nexus-render-wgpu 의 `ui` 피처).
+glam              = "0.33"
+winit             = "0.30"
+raw-window-handle = "0.6"
+wgpu              = "30.0"
+pollster          = "1.0"
+bytemuck          = { version = "1.25", features = ["derive"] }
+egui              = "0.36"
+egui-wgpu         = "0.36"
+egui-winit        = "0.36"
+png               = "0.18"
+# 3D 모델 (glTF 2.0 / .glb). nexus-assets 만 쓴다 — 바이트를 받아 메쉬를 만든다.
+gltf              = { version = "1.4", default-features = false, features = ["utils", "names", "extensions", "extras", "KHR_materials_unlit"] }
+# 소리. nexus-audio 만 쓴다. 리눅스 빌드에 alsa-lib-devel(libasound2-dev) 이 필요하다.
+rodio             = { version = "0.23", default-features = false, features = ["playback", "vorbis", "wav"] }
+# 시스템 폰트 글자 래스터. egui(epaint) 가 이미 쓰는 크레이트다.
+ab_glyph          = "0.2"
+
+# 워크스페이스 공통 린트. 크레이트별 개별 설정은 두지 않는다.
+# clippy 를 -D warnings 로 돌리는 것을 전제로 한다 — warn 도 사실상 오류다.
+[workspace.lints.rust]
+unsafe_code                   = "deny"   # 각 크레이트는 lib.rs 에서 forbid 로 한 번 더 막는다
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all                        = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"      # unsafe 가 생기면 SAFETY: 주석 필수

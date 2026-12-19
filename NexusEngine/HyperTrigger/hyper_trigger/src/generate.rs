@@ -1,0 +1,315 @@
+//! 프롬프트 → 게임 명세 — Claude API 로.
+//!
+//! Claude 에게 **지금 명세(JSON) + 요청**을 주고, [`GenReply`] 형식(구조화 출력)으로 **새 명세 전체**를 받는다.
+//! 엔진은 받은 명세를 다듬어([`GameSpec::sanitize`]) 그대로 세운다. 코드를 만들게 하지 않는다 —
+//! 다시 빌드하지 않아도 되고, 결과가 늘 엔진이 아는 범위 안에 있다.
+//!
+//! | | |
+//! |---|---|
+//! | 모델 | `claude-opus-5-5`, 적응형 사고, effort `medium` (응답 시간과 품질의 균형 — 대화형 도구라서) |
+//! | 거절 | 서버 쪽 대체 모델(`fallbacks: default`) — 거절되면 서버가 다른 모델로 다시 답한다 |
+//! | 스트리밍 | 명세가 길 수 있어(블록 수천 개) 스트림으로 받고 끝난 메시지만 쓴다 |
+//! | 스레드 | 창이 멈추지 않게 요청마다 스레드 하나 + 그 안의 tokio 런타임. 결과는 채널로 [`Generator::poll`] |
+//! | 인증 | `Client::from_env()` — `ant auth login` 의 로그인, 또는 `ANTHROPIC_API_KEY` |
+//!
+//! 요청 본문을 만드는 일([`request_text`])과 답을 읽는 일([`read_reply`])은 네트워크 없이 시험한다.
+
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+use anthropic::Client;
+use anthropic::types::beta::messages::{
+    BetaEffortLevel, BetaFallbacksParam, BetaJsonOutputFormat, BetaMessage, BetaMessageParam,
+    BetaOutputConfig, BetaStopReason, BetaThinkingConfigAdaptive, MessageCreateParams,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::spec::GameSpec;
+
+/// 쓰는 모델.
+pub const MODEL: &str = "claude-opus-5-5";
+/// 답 길이 상한 — 큰 레벨(블록 수천 개)도 들어가게. 스트리밍이라 시간 초과 걱정은 없다.
+const MAX_TOKENS: i64 = 64_000;
+/// 이전 요청을 몇 개까지 같이 보내나 (맥락용).
+const HISTORY_LIMIT: usize = 6;
+
+/// 시스템 프롬프트 — 엔진이 할 수 있는 것과 좌표 규약.
+const SYSTEM: &str = "\
+당신은 HyperTrigger 엔진의 게임 디자이너입니다. 사용자의 요청을 읽고 1인칭 슈팅(FPS) 게임 하나를 \
+엔진의 게임 명세 JSON 으로 만듭니다. 엔진은 이 명세를 그대로 조립해 바로 플레이하게 합니다.
+
+엔진이 할 수 있는 것 (이것뿐입니다):
+- 지형: 축 정렬 상자(blocks)만. 바닥·벽·기둥·계단·다리·건물·엄폐물을 모두 상자로 쌓습니다. 회전·경사는 없습니다.
+  계단은 높이 0.4m 이하 단을 이어 붙이면 걸어서 오릅니다. 그보다 높은 단은 점프(jump_speed)로 오릅니다.
+- 플레이어: 걷기·점프·즉발(히트스캔) 사격. 무기는 숫자키 1~9 로 바꿉니다.
+- 적: 플레이어를 보면(시선이 상자에 막히지 않으면) 다가와 사거리 안에서 쏩니다. speed 0 이면 포탑.
+- 목표: KillAll(모두 처치) / Reach(지점 도달) / Survive(시간 버티기).
+- 점광원(lights)과 주변광(environment.ambient). 밤·실내 장면은 ambient 를 낮추고 광원을 둡니다.
+
+좌표 규약: 단위는 미터, Z 가 위(Z-up). 기본 바닥 윗면은 z = 0. 사람 키 1.8m, 문 폭 1.2m 이상, 복도 폭 2m 이상.
+위치(spawn, enemy pos)는 발 밑 점이므로 상자 윗면 위에 둡니다(상자 안에 묻히지 않게). 플레이어가 서 있을 바닥을 반드시 깝니다.
+레벨이 막혀서 목표를 이룰 수 없게 만들지 마십시오. 첫 적은 시작 지점에서 바로 쏘지 못하게 15m 이상 떨어뜨리거나 엄폐물 뒤에 둡니다.
+색은 sRGB 0..1. 제목·설명·이름·목표 문장은 사용자의 언어로 씁니다.
+
+현재 명세가 주어지면 요청대로 **고친 명세 전체**를 돌려줍니다. 요청과 관계없는 부분은 그대로 둡니다.
+summary 에는 무엇을 만들었거나 바꿨는지 한두 문장으로 씁니다.";
+
+/// Claude 가 돌려주는 답.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GenReply {
+    /// 무엇을 만들었거나 바꿨는지 한두 문장 (사용자의 언어로).
+    pub summary: String,
+    /// 새 게임 명세 전체.
+    pub game: GameSpec,
+}
+
+/// 끝난 요청 하나.
+#[derive(Debug)]
+pub enum GenEvent {
+    Done {
+        spec: Box<GameSpec>,
+        summary: String,
+        /// 엔진이 다듬은 것 (개수 상한 등).
+        notes: Vec<String>,
+        elapsed: Duration,
+    },
+    Failed(String),
+}
+
+/// 진행 중인 요청 — 하나씩만.
+#[derive(Debug, Default)]
+pub struct Generator {
+    pending: Option<(Receiver<GenEvent>, Instant)>,
+}
+
+impl Generator {
+    /// 요청 중인가 — 그렇다면 언제부터.
+    #[must_use]
+    pub fn busy_since(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|(_, at)| *at)
+    }
+
+    /// 요청을 보낸다. 이미 하나가 돌고 있으면 아무것도 하지 않고 `false`.
+    ///
+    /// `history` 는 이전 요청과 그 요약(오래된 것부터). `fresh` 면 지금 명세를 보내지 않고 새로 만든다.
+    pub fn start(
+        &mut self,
+        current: &GameSpec,
+        history: &[(String, String)],
+        prompt: &str,
+        fresh: bool,
+    ) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        let text = request_text(current, history, prompt, fresh);
+        let (tx, rx) = channel();
+        let started = Instant::now();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("hyper-gen"))
+            .spawn(move || {
+                let event = match run_blocking(text) {
+                    Ok(message) => match read_reply(&message) {
+                        Ok((spec, summary, notes)) => GenEvent::Done {
+                            spec: Box::new(spec),
+                            summary,
+                            notes,
+                            elapsed: started.elapsed(),
+                        },
+                        Err(e) => GenEvent::Failed(e),
+                    },
+                    Err(e) => GenEvent::Failed(e),
+                };
+                // 창이 먼저 닫혔으면 받을 쪽이 없다 — 버린다.
+                let _ = tx.send(event);
+            });
+        if let Err(e) = spawned {
+            let (tx, rx) = channel();
+            let _ = tx.send(GenEvent::Failed(format!("요청 스레드를 만들지 못함 — {e}")));
+            self.pending = Some((rx, started));
+            return true;
+        }
+        self.pending = Some((rx, started));
+        true
+    }
+
+    /// 끝났으면 결과를 꺼낸다.
+    pub fn poll(&mut self) -> Option<GenEvent> {
+        let (rx, _) = self.pending.as_ref()?;
+        match rx.try_recv() {
+            Ok(event) => {
+                self.pending = None;
+                Some(event)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.pending = None;
+                Some(GenEvent::Failed(String::from("요청 스레드가 답 없이 끝남")))
+            }
+        }
+    }
+}
+
+/// 사용자 메시지 본문.
+#[must_use]
+pub fn request_text(
+    current: &GameSpec,
+    history: &[(String, String)],
+    prompt: &str,
+    fresh: bool,
+) -> String {
+    let mut text = String::new();
+    let skip = history.len().saturating_sub(HISTORY_LIMIT);
+    if history.len() > skip {
+        text.push_str("지금까지의 요청과 결과 (오래된 것부터):\n");
+        for (asked, summary) in &history[skip..] {
+            text.push_str(&format!("- 요청: {asked}\n  결과: {summary}\n"));
+        }
+        text.push('\n');
+    }
+    if fresh {
+        text.push_str("지금 게임은 버리고 처음부터 새로 만듭니다.\n\n");
+    } else {
+        text.push_str("현재 게임 명세(JSON):\n");
+        text.push_str(&current.to_json());
+        text.push('\n');
+    }
+    text.push_str("요청: ");
+    text.push_str(prompt.trim());
+    text
+}
+
+/// 받은 메시지에서 명세를 꺼낸다 — 거절·잘림·형식 오류는 사람이 읽을 문장으로.
+pub fn read_reply(message: &BetaMessage) -> Result<(GameSpec, String, Vec<String>), String> {
+    match &message.stop_reason {
+        Some(BetaStopReason::Refusal) => {
+            return Err(String::from(
+                "Claude 가 이 요청을 거절했습니다 — 요청을 바꿔 다시 시도하세요",
+            ));
+        }
+        Some(BetaStopReason::MaxTokens) => {
+            return Err(String::from(
+                "답이 너무 길어 잘렸습니다 — 더 작은 레벨을 요청하세요",
+            ));
+        }
+        _ => {}
+    }
+    let reply: GenReply = message
+        .parse_output()
+        .map_err(|e| format!("답을 게임 명세로 읽지 못함 — {e}"))?;
+    let mut spec = reply.game;
+    let notes = spec.sanitize();
+    Ok((spec, reply.summary, notes))
+}
+
+fn run_blocking(text: String) -> Result<BetaMessage, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("런타임을 만들지 못함 — {e}"))?;
+    runtime.block_on(request(text))
+}
+
+async fn request(text: String) -> Result<BetaMessage, String> {
+    let client = Client::from_env().map_err(|e| {
+        format!(
+            "Claude 에 연결할 인증 정보가 없습니다 — 터미널에서 `ant auth login` 으로 로그인하거나 \
+             ANTHROPIC_API_KEY 를 설정한 뒤 다시 실행하세요 ({e})"
+        )
+    })?;
+    let params = MessageCreateParams::new(MODEL, [BetaMessageParam::user(text)], MAX_TOKENS)
+        .system(SYSTEM)
+        .thinking(BetaThinkingConfigAdaptive::new())
+        .output_config(
+            BetaOutputConfig::new()
+                .format(BetaJsonOutputFormat::for_type::<GenReply>())
+                .effort(BetaEffortLevel::Medium),
+        )
+        .add_beta("server-side-fallback-2026-07-01")
+        .fallbacks(BetaFallbacksParam::Default);
+    let stream = client
+        .beta()
+        .messages()
+        .create_stream(params)
+        .accumulate()
+        .await
+        .map_err(|e| format!("Claude 요청 실패 — {e}"))?;
+    stream
+        .final_message()
+        .await
+        .map_err(|e| format!("Claude 응답 실패 — {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_request_carries_the_current_game_and_recent_history() {
+        let spec = GameSpec::starter();
+        let history: Vec<(String, String)> = (0..10)
+            .map(|i| (format!("요청{i}"), format!("결과{i}")))
+            .collect();
+        let text = request_text(&spec, &history, "  적을 두 배로  ", false);
+        assert!(text.contains("\"title\": \"연습장\""));
+        assert!(text.ends_with("요청: 적을 두 배로"));
+        assert!(!text.contains("요청3"), "오래된 것은 뺀다");
+        assert!(text.contains("요청4") && text.contains("결과9"));
+
+        let fresh = request_text(&spec, &[], "사막 기지", true);
+        assert!(
+            !fresh.contains("\"title\""),
+            "새로 만들 때는 지금 명세를 보내지 않는다"
+        );
+    }
+
+    #[test]
+    fn the_output_schema_is_built_for_the_reply() {
+        // 스키마가 만들어지는지 (구조화 출력에 맞게 SDK 가 고쳐 쓴다)
+        let format = BetaJsonOutputFormat::for_type::<GenReply>();
+        let json = serde_json::to_string(&format).unwrap();
+        assert!(
+            json.contains("summary") && json.contains("blocks"),
+            "{json}"
+        );
+    }
+
+    fn message(json: serde_json::Value) -> BetaMessage {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn reply_message(text: &str, stop: &str) -> BetaMessage {
+        message(serde_json::json!({
+            "id": "msg_test",
+            "type": "message",
+            "role": "assistant",
+            "model": MODEL,
+            "content": [{"type": "text", "text": text}],
+            "stop_reason": stop,
+            "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        }))
+    }
+
+    #[test]
+    fn a_reply_becomes_a_sanitized_spec() {
+        let mut game = serde_json::to_value(GameSpec::starter()).unwrap();
+        game["weapons"] = serde_json::json!([]);
+        let text = serde_json::json!({"summary": "무기를 뺐다", "game": game}).to_string();
+        let (spec, summary, notes) = read_reply(&reply_message(&text, "end_turn")).unwrap();
+        assert_eq!(summary, "무기를 뺐다");
+        assert!(!spec.weapons.is_empty(), "다듬기가 기본 무기를 넣는다");
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
+    fn refusals_truncation_and_garbage_are_reported() {
+        let e = read_reply(&reply_message("", "refusal")).unwrap_err();
+        assert!(e.contains("거절"), "{e}");
+        let e = read_reply(&reply_message("{\"summary\":", "max_tokens")).unwrap_err();
+        assert!(e.contains("잘렸"), "{e}");
+        let e = read_reply(&reply_message("not json", "end_turn")).unwrap_err();
+        assert!(e.contains("읽지 못함"), "{e}");
+    }
+}

@@ -1,0 +1,1095 @@
+//! 앱 — 프로젝트 브라우저, 그리고 **뷰 + 프롬프트 창**.
+//!
+//! ```text
+//! ┌ 파일 · 편집 · 플레이 ──────────────────────────────┐
+//! │                                   │ 프롬프트       │
+//! │            3D 뷰                  │  요청·요약 기록 │
+//! │   관찰(자유 카메라) ⇄ 플레이(F5)  │                │
+//! │                                   │ [입력칸] 보내기 │
+//! └───────────────────────────────────┴────────────────┘
+//! ```
+//!
+//! | | |
+//! |---|---|
+//! | 관찰 | 시뮬레이션이 멈춘 월드를 자유 카메라로 본다 — 오른쪽 버튼 끌기로 둘러보기, WASD·QE 이동, Shift 빠르게 |
+//! | 플레이 | F5. 처음 상태로 다시 세우고 1인칭으로 들어간다. 커서를 잠근다. Esc 로 관찰, 끝나면 R 로 다시 |
+//! | 프롬프트 | 보내면 지금 게임을 고친 명세가 돌아온다 — 한 번이 되돌리기 한 단계([`crate::project::Project`]) |
+//! | 입력 | 게임 조작은 플랫폼 입력(`Input`)으로만 받는다. 글자를 치는 중(egui 가 키보드를 쓰는 중)이면 받지 않는다 |
+//!
+//! 창 없이 확인하기 (환경변수):
+//!
+//! | 변수 | |
+//! |---|---|
+//! | `HT_PROJECT=<폴더>` | 이 프로젝트를 연다 (`--project` 와 같다) |
+//! | `HT_PLAY=1` | 열자마자 플레이 |
+//! | `HT_TURN=<도>` | 플레이 시작 시 시점을 이만큼 돌린다 (+ 가 왼쪽) |
+//! | `HT_FIRE=1` | 플레이 중 계속 쏜다 |
+//! | `HT_SCREENSHOT=out.png` · `HT_SCREENSHOT_FRAME=30` | 그 프레임을 PNG 로 저장하고 끝낸다 |
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use nexus_core::{Camera3d, Vec2, Vec3};
+use nexus_platform::winit::window::CursorGrabMode;
+use nexus_platform::{App, Input, KeyCode, MouseButton, WindowEvent, WindowTarget};
+use nexus_render::{FrameStatus, RenderCommand, RenderError, Renderer};
+use nexus_render_wgpu::{TextureCarry, UiFrame, WgpuRenderer, egui};
+
+use crate::generate::{GenEvent, Generator};
+use crate::launcher::Launcher;
+use crate::project::{self, Project, Turn};
+use crate::render::{self, Meshes};
+use crate::sim::{Controls, EYE_HEIGHT, State, World};
+use crate::spec::GoalKind;
+
+/// 오른쪽 프롬프트 창 폭 (논리 포인트).
+const PROMPT_WIDTH: f32 = 360.0;
+/// 마우스 감도 (라디안 / 픽셀).
+const LOOK_SENSITIVITY: f32 = 0.0022;
+/// 관찰 카메라 속도 (m/s).
+const FLY_SPEED: f32 = 12.0;
+
+/// 한글 폰트 후보 — WorldEditor 와 같다. `HT_UI_FONT` 로 직접 지정할 수 있다.
+const KOREAN_FONT_CANDIDATES: &[&str] = &[
+    "C:/Windows/Fonts/malgun.ttf",
+    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/nanum/NanumGothic.ttf",
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Observe,
+    Play,
+}
+
+/// egui 상태.
+struct Ui {
+    ctx: egui::Context,
+    state: egui_winit::State,
+}
+
+impl std::fmt::Debug for Ui {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ui").finish_non_exhaustive()
+    }
+}
+
+/// UI 가 돌려주는 요청.
+#[derive(Debug, Default)]
+struct Actions {
+    send: bool,
+    toggle_play: bool,
+    restart: bool,
+    undo: bool,
+    redo: bool,
+    save: bool,
+    reset_view: bool,
+    switch_project: bool,
+    quit: bool,
+    viewport: Option<[u32; 4]>,
+}
+
+/// 상태 바 한 줄.
+#[derive(Debug, Clone)]
+struct Status {
+    text: String,
+    error: bool,
+}
+
+/// 자동 스크린샷 계획.
+#[derive(Debug)]
+struct Shot {
+    path: PathBuf,
+    frame: u64,
+    requested: bool,
+}
+
+/// 앱 전체.
+#[derive(Debug, Default)]
+pub struct HyperApp {
+    renderer: Option<WgpuRenderer>,
+    target: Option<WindowTarget>,
+    ui: Option<Ui>,
+    carry: TextureCarry,
+    launcher: Option<Launcher>,
+    project: Option<Project>,
+    world: Option<World>,
+    mode: Option<Mode>,
+    observe_cam: Camera3d,
+    view_cam: Camera3d,
+    meshes: Option<Meshes>,
+    generator: Generator,
+    prompt: String,
+    /// 보낸 요청 — 답이 오면 기록에 남긴다.
+    pending_prompt: Option<String>,
+    fresh: bool,
+    status: Option<Status>,
+    commands: Vec<RenderCommand>,
+    viewport: [u32; 4],
+    typing: bool,
+    frame: u64,
+    shot: Option<Shot>,
+    exit: bool,
+    seed: u64,
+    cursor_locked: bool,
+    auto_turn: f32,
+    auto_fire: bool,
+}
+
+impl HyperApp {
+    /// 시작할 때 열 프로젝트를 정한다 — 없으면 프로젝트 브라우저.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut app = Self {
+            seed: 1,
+            ..Self::default()
+        };
+        app.shot = std::env::var_os("HT_SCREENSHOT").map(|path| Shot {
+            path: PathBuf::from(path),
+            frame: std::env::var("HT_SCREENSHOT_FRAME")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30),
+            requested: false,
+        });
+        app.auto_turn = std::env::var("HT_TURN")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.0)
+            .to_radians();
+        app.auto_fire = std::env::var_os("HT_FIRE").is_some();
+        match project::from_launch() {
+            Ok(Some(dir)) => app.open_project(&dir),
+            Ok(None) => app.launcher = Some(Launcher::new(None)),
+            Err(e) => app.launcher = Some(Launcher::new(Some(e))),
+        }
+        app
+    }
+
+    fn open_project(&mut self, dir: &Path) {
+        let opened = project::enter(dir).and_then(|dir| Project::open(&dir));
+        match opened {
+            Ok((project, notes)) => {
+                println!("프로젝트 — {}", project.dir.display());
+                if let Some(target) = &self.target {
+                    target.set_title(&format!("HyperTrigger — {}", project.name));
+                }
+                self.project = Some(project);
+                self.launcher = None;
+                self.rebuild_world();
+                self.reset_view();
+                self.mode = Some(Mode::Observe);
+                if !notes.is_empty() {
+                    self.notify(notes.join(" · "), false);
+                }
+                if std::env::var_os("HT_PLAY").is_some() {
+                    self.set_mode(Mode::Play);
+                }
+            }
+            Err(e) => match self.launcher.as_mut() {
+                Some(l) => l.fail(e),
+                None => self.launcher = Some(Launcher::new(Some(e))),
+            },
+        }
+    }
+
+    fn notify(&mut self, text: String, error: bool) {
+        if error {
+            eprintln!("{text}");
+        } else {
+            println!("{text}");
+        }
+        self.status = Some(Status { text, error });
+    }
+
+    /// 명세로 월드를 처음 상태로 다시 세운다.
+    fn rebuild_world(&mut self) {
+        if let Some(p) = &self.project {
+            self.seed = self.seed.wrapping_add(1);
+            self.world = Some(World::from_spec(&p.spec, self.seed));
+        }
+    }
+
+    /// 관찰 카메라를 시작 자리 뒤 위로.
+    fn reset_view(&mut self) {
+        let Some(p) = &self.project else { return };
+        let spawn = Vec3::from(p.spec.player.spawn);
+        let yaw = p.spec.player.yaw_deg.to_radians();
+        let back = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+        // 시작 자리 조금 뒤 위에서 — 너무 멀리 빼면 둘레 벽 밖으로 나간다
+        self.observe_cam.pos = spawn - back * 3.0 + Vec3::Z * 5.0;
+        self.observe_cam.yaw = yaw;
+        self.observe_cam.pitch = -0.42;
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        if self.mode == Some(mode) {
+            return;
+        }
+        if mode == Mode::Play {
+            self.rebuild_world();
+            if let Some(w) = self.world.as_mut() {
+                w.player.yaw += self.auto_turn;
+            }
+            if let Some(ui) = &self.ui {
+                ui.ctx.memory_mut(|m| m.stop_text_input());
+            }
+        }
+        self.mode = Some(mode);
+        self.lock_cursor(mode == Mode::Play);
+    }
+
+    fn lock_cursor(&mut self, lock: bool) {
+        let Some(target) = &self.target else { return };
+        let window = target.window();
+        if lock {
+            let grabbed = window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+            if let Err(e) = grabbed {
+                eprintln!("커서를 잠그지 못함 — {e}");
+            }
+            window.set_cursor_visible(false);
+        } else {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            window.set_cursor_visible(true);
+        }
+        self.cursor_locked = lock;
+    }
+
+    fn send_prompt(&mut self) {
+        let Some(project) = &self.project else { return };
+        let text = self.prompt.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let history: Vec<(String, String)> = project
+            .turns
+            .iter()
+            .map(|t| (t.prompt.clone(), t.summary.clone()))
+            .collect();
+        if self
+            .generator
+            .start(&project.spec, &history, &text, self.fresh)
+        {
+            self.status = Some(Status {
+                text: format!("생성 중 — {text}"),
+                error: false,
+            });
+            self.pending_prompt = Some(text);
+            self.prompt.clear();
+        }
+    }
+
+    fn poll_generator(&mut self) {
+        let Some(event) = self.generator.poll() else {
+            return;
+        };
+        let prompt = self.pending_prompt.take().unwrap_or_default();
+        match event {
+            GenEvent::Done {
+                spec,
+                summary,
+                notes,
+                elapsed,
+            } => {
+                let Some(project) = self.project.as_mut() else {
+                    return;
+                };
+                project.replace(
+                    *spec,
+                    Some(Turn {
+                        prompt,
+                        summary: summary.clone(),
+                    }),
+                );
+                let saved = project.save();
+                let was_playing = self.mode == Some(Mode::Play);
+                self.rebuild_world();
+                if !was_playing {
+                    self.reset_view();
+                }
+                let mut line = format!("{summary} ({:.0}초)", elapsed.as_secs_f32());
+                if !notes.is_empty() {
+                    line.push_str(&format!(" — 엔진이 다듬음: {}", notes.join(", ")));
+                }
+                match saved {
+                    Ok(()) => self.notify(line, false),
+                    Err(e) => self.notify(format!("{line} — 저장 실패: {e}"), true),
+                }
+            }
+            GenEvent::Failed(e) => {
+                // 못 보낸 요청은 입력칸에 되돌려 고쳐 보내게
+                if self.prompt.is_empty() {
+                    self.prompt = prompt;
+                }
+                self.notify(e, true);
+            }
+        }
+    }
+
+    fn apply(&mut self, a: Actions) {
+        if let Some(v) = a.viewport {
+            self.viewport = v;
+        }
+        if a.send {
+            self.send_prompt();
+        }
+        if a.toggle_play {
+            let next = if self.mode == Some(Mode::Play) {
+                Mode::Observe
+            } else {
+                Mode::Play
+            };
+            self.set_mode(next);
+        }
+        if a.restart {
+            self.rebuild_world();
+        }
+        if a.reset_view {
+            self.reset_view();
+        }
+        let mut changed = false;
+        if let Some(p) = self.project.as_mut() {
+            if a.undo && p.undo() {
+                changed = true;
+            }
+            if a.redo && p.redo() {
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_world();
+            self.save_project();
+        }
+        if a.save {
+            self.save_project();
+        }
+        if a.switch_project {
+            match project::relaunch(None) {
+                Ok(()) => self.exit = true,
+                Err(e) => self.notify(e, true),
+            }
+        }
+        if a.quit {
+            self.exit = true;
+        }
+    }
+
+    fn save_project(&mut self) {
+        if let Some(p) = &self.project {
+            match p.save() {
+                Ok(()) => self.notify(String::from("저장함"), false),
+                Err(e) => self.notify(format!("저장 실패 — {e}"), true),
+            }
+        }
+    }
+
+    /// 이번 프레임의 카메라 — 플레이면 플레이어 눈, 아니면 관찰 카메라.
+    fn frame_camera(&self, alpha: f32) -> Camera3d {
+        let mut cam = match (self.mode, &self.world) {
+            (Some(Mode::Play), Some(w)) => Camera3d {
+                pos: w.player.prev_pos.lerp(w.player.pos, alpha) + Vec3::Z * EYE_HEIGHT,
+                yaw: w.player.yaw,
+                pitch: w.player.pitch,
+                ..self.observe_cam
+            },
+            _ => self.observe_cam,
+        };
+        cam.viewport = (self.viewport[2].max(1), self.viewport[3].max(1));
+        cam
+    }
+
+    fn run_ui(&mut self) -> Option<(UiFrame, Actions)> {
+        let (ui, target) = (self.ui.as_mut()?, self.target.as_ref()?);
+        let raw = ui.state.take_egui_input(target.window());
+        let mut actions = Actions::default();
+        let mut chosen = None;
+        let view = UiView {
+            project: self.project.as_ref(),
+            world: self.world.as_ref(),
+            mode: self.mode.unwrap_or(Mode::Observe),
+            busy: self
+                .generator
+                .busy_since()
+                .map(|at| at.elapsed().as_secs_f32()),
+            status: self.status.as_ref(),
+            locked: self.cursor_locked,
+        };
+        let launcher = &mut self.launcher;
+        let prompt = &mut self.prompt;
+        let fresh = &mut self.fresh;
+        let output = ui.ctx.run_ui(raw, |ui| {
+            if let Some(l) = launcher.as_mut() {
+                chosen = l.show(ui);
+                return;
+            }
+            main_ui(ui, &view, prompt, fresh, &mut actions);
+        });
+        self.typing = ui.ctx.egui_wants_keyboard_input();
+        ui.state
+            .handle_platform_output(target.window(), output.platform_output);
+        let primitives = ui.ctx.tessellate(output.shapes, output.pixels_per_point);
+        if let Some(dir) = chosen {
+            self.open_project(&dir);
+        }
+        Some((
+            UiFrame {
+                primitives,
+                textures_delta: output.textures_delta,
+                pixels_per_point: output.pixels_per_point,
+            },
+            actions,
+        ))
+    }
+
+    fn capture_if_planned(&mut self, before_draw: bool) {
+        let Some(shot) = self.shot.as_mut() else {
+            return;
+        };
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        if before_draw {
+            if !shot.requested && self.frame >= shot.frame {
+                match renderer.request_capture() {
+                    Ok(()) => shot.requested = true,
+                    Err(e) => {
+                        eprintln!("스크린샷 불가 — {e}");
+                        self.exit = true;
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(result) = renderer.take_capture() {
+            match result
+                .map_err(|e| e.to_string())
+                .and_then(|c| save_png(&shot.path, &c).map_err(|e| e.to_string()))
+            {
+                Ok(()) => println!("스크린샷 — {}", shot.path.display()),
+                Err(e) => eprintln!("스크린샷 실패 — {e}"),
+            }
+            self.exit = true;
+        }
+    }
+}
+
+/// UI 가 읽는 것.
+struct UiView<'a> {
+    project: Option<&'a Project>,
+    world: Option<&'a World>,
+    mode: Mode,
+    /// 생성 중이면 몇 초째인지.
+    busy: Option<f32>,
+    status: Option<&'a Status>,
+    locked: bool,
+}
+
+fn main_ui(
+    ui: &mut egui::Ui,
+    v: &UiView<'_>,
+    prompt: &mut String,
+    fresh: &mut bool,
+    a: &mut Actions,
+) {
+    let ctx = ui.ctx().clone();
+    // 단축키 — 글자를 치는 중이 아니면
+    if !ctx.egui_wants_keyboard_input() {
+        use egui::{Key, KeyboardShortcut, Modifiers};
+        ctx.input_mut(|i| {
+            a.redo |= i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y));
+            a.undo |= i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z));
+            a.save |= i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S));
+        });
+    }
+
+    egui::Panel::top("menu_bar").show(ui, |ui| {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("파일", |ui| {
+                if ui.button("저장   Ctrl+S").clicked() {
+                    a.save = true;
+                }
+                if ui.button("다른 프로젝트…").clicked() {
+                    a.switch_project = true;
+                }
+                ui.separator();
+                if ui.button("끝내기").clicked() {
+                    a.quit = true;
+                }
+            });
+            ui.menu_button("편집", |ui| {
+                let (can_undo, can_redo) = v
+                    .project
+                    .map_or((false, false), |p| (p.can_undo(), p.can_redo()));
+                if ui
+                    .add_enabled(can_undo, egui::Button::new("되돌리기   Ctrl+Z"))
+                    .clicked()
+                {
+                    a.undo = true;
+                }
+                if ui
+                    .add_enabled(can_redo, egui::Button::new("다시 하기   Ctrl+Y"))
+                    .clicked()
+                {
+                    a.redo = true;
+                }
+            });
+            ui.menu_button("플레이", |ui| {
+                let label = if v.mode == Mode::Play {
+                    "관찰로   Esc"
+                } else {
+                    "플레이   F5"
+                };
+                if ui.button(label).clicked() {
+                    a.toggle_play = true;
+                }
+                if ui.button("처음부터 다시   R").clicked() {
+                    a.restart = true;
+                }
+                if ui.button("시점 초기화").clicked() {
+                    a.reset_view = true;
+                }
+            });
+            if let Some(p) = v.project {
+                ui.separator();
+                ui.strong(&p.name);
+                ui.weak(&p.spec.title);
+            }
+        });
+    });
+
+    prompt_panel(ui, v, prompt, fresh, a);
+
+    egui::CentralPanel::no_frame().show(ui, |ui| {
+        let rect = ui.max_rect();
+        let ppp = ui.ctx().pixels_per_point();
+        a.viewport = Some([
+            (rect.min.x * ppp).round().max(0.0) as u32,
+            (rect.min.y * ppp).round().max(0.0) as u32,
+            (rect.width() * ppp).round().max(1.0) as u32,
+            (rect.height() * ppp).round().max(1.0) as u32,
+        ]);
+        // 빈 자리를 누르면 입력칸에서 포커스를 뺀다 (게임 키가 먹게)
+        let response = ui.allocate_rect(rect, egui::Sense::hover());
+        if response.hovered() && ui.input(|i| i.pointer.any_pressed()) {
+            ui.ctx().memory_mut(|m| m.stop_text_input());
+        }
+        hud(ui, rect, v);
+    });
+}
+
+fn prompt_panel(
+    ui: &mut egui::Ui,
+    v: &UiView<'_>,
+    prompt: &mut String,
+    fresh: &mut bool,
+    a: &mut Actions,
+) {
+    egui::Panel::right("prompt")
+        .resizable(true)
+        .default_size(PROMPT_WIDTH)
+        .show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.heading("프롬프트");
+            ui.weak("만들고 싶은 게임을 말로 설명하세요. 보낼 때마다 지금 게임을 고칩니다.");
+            ui.separator();
+
+            let input_h = 150.0;
+            egui::ScrollArea::vertical()
+                .id_salt("turns")
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .max_height((ui.available_height() - input_h).max(80.0))
+                .show(ui, |ui| {
+                    let Some(p) = v.project else { return };
+                    if p.turns.is_empty() {
+                        ui.weak(
+                            "예) \"밤의 창고 단지. 컨테이너 사이로 적 8명, 손전등 같은 불빛.\"",
+                        );
+                        ui.weak("예) \"적을 두 배로 늘리고 저격수 둘을 지붕에 올려 줘\"");
+                    }
+                    for t in &p.turns {
+                        egui::Frame::new()
+                            .fill(ui.visuals().faint_bg_color)
+                            .corner_radius(4.0)
+                            .inner_margin(6.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(egui::RichText::new(&t.prompt).strong());
+                            });
+                        ui.label(&t.summary);
+                        ui.add_space(8.0);
+                    }
+                    if let Some(secs) = v.busy {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("Claude 가 만드는 중… {secs:.0}초"));
+                        });
+                    }
+                });
+
+            ui.separator();
+            if let Some(s) = v.status {
+                let color = if s.error {
+                    egui::Color32::from_rgb(235, 110, 100)
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                ui.colored_label(color, &s.text);
+            }
+            let busy = v.busy.is_some();
+            let edit = ui.add_enabled(
+                !busy,
+                egui::TextEdit::multiline(prompt)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("요청을 입력 — Ctrl+Enter 로 보내기"),
+            );
+            let ctrl_enter = edit.has_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
+            ui.horizontal(|ui| {
+                let can_send = !busy && !prompt.trim().is_empty() && v.project.is_some();
+                if ui
+                    .add_enabled(can_send, egui::Button::new("보내기"))
+                    .clicked()
+                    || (ctrl_enter && can_send)
+                {
+                    a.send = true;
+                }
+                ui.checkbox(fresh, "처음부터 새로 만들기");
+            });
+        });
+}
+
+/// 뷰 위에 그리는 HUD.
+fn hud(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
+    let painter = ui.painter_at(rect);
+    let (Some(w), Some(p)) = (v.world, v.project) else {
+        return;
+    };
+    let text = egui::Color32::from_gray(240);
+    let shadow = egui::Color32::from_black_alpha(160);
+    let label = |pos: egui::Pos2, align: egui::Align2, s: &str, size: f32, color: egui::Color32| {
+        let font = egui::FontId::proportional(size);
+        painter.text(pos + egui::vec2(1.0, 1.0), align, s, font.clone(), shadow);
+        painter.text(pos, align, s, font, color);
+    };
+
+    if v.mode == Mode::Observe {
+        let hint = "관찰 — 오른쪽 버튼 끌기: 둘러보기 · WASD/QE 이동 · Shift 빠르게 · F5 플레이";
+        label(
+            rect.left_top() + egui::vec2(10.0, 10.0),
+            egui::Align2::LEFT_TOP,
+            hint,
+            14.0,
+            text,
+        );
+        let card = format!(
+            "{}\n{}\n목표: {}",
+            p.spec.title, p.spec.description, p.spec.goal.text
+        );
+        label(
+            rect.left_bottom() + egui::vec2(10.0, -10.0),
+            egui::Align2::LEFT_BOTTOM,
+            &card,
+            15.0,
+            text,
+        );
+        return;
+    }
+
+    // ── 플레이 ──
+    if w.player.hurt > 0.0 {
+        let a = (w.player.hurt / 0.25 * 90.0) as u8;
+        painter.rect_filled(
+            rect,
+            0.0,
+            egui::Color32::from_rgba_unmultiplied(200, 20, 20, a),
+        );
+    }
+    let c = rect.center();
+    let cross = if w.player.hit_marker > 0.0 {
+        egui::Color32::from_rgb(255, 90, 80)
+    } else {
+        egui::Color32::from_white_alpha(220)
+    };
+    for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+        let d = egui::vec2(dx, dy);
+        painter.line_segment([c + d * 4.0, c + d * 11.0], egui::Stroke::new(2.0, cross));
+    }
+
+    // 체력
+    let hp = w.player.health.max(0) as f32 / w.player.max_health.max(1) as f32;
+    let bar = egui::Rect::from_min_size(
+        rect.left_bottom() + egui::vec2(16.0, -38.0),
+        egui::vec2(220.0, 16.0),
+    );
+    painter.rect_filled(bar, 3.0, egui::Color32::from_black_alpha(150));
+    painter.rect_filled(
+        egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * hp, bar.height())),
+        3.0,
+        egui::Color32::from_rgb(220, 70, 60),
+    );
+    label(
+        bar.left_top() + egui::vec2(0.0, -4.0),
+        egui::Align2::LEFT_BOTTOM,
+        &format!("체력 {} / {}", w.player.health.max(0), w.player.max_health),
+        15.0,
+        text,
+    );
+
+    // 무기
+    let mut list = String::new();
+    for (i, wpn) in w.weapons.iter().enumerate() {
+        let mark = if i == w.player.weapon { "▶ " } else { "   " };
+        list.push_str(&format!("{mark}{} {}\n", i + 1, wpn.name));
+    }
+    label(
+        rect.right_bottom() + egui::vec2(-16.0, -16.0),
+        egui::Align2::RIGHT_BOTTOM,
+        list.trim_end(),
+        15.0,
+        text,
+    );
+
+    // 목표
+    let progress = match w.goal.kind {
+        GoalKind::KillAll => format!("남은 적 {}", w.enemies_left()),
+        GoalKind::Survive => format!("남은 시간 {:.0}초", (w.goal.seconds - w.time).max(0.0)),
+        GoalKind::Reach => {
+            let d = w.player.pos.distance(Vec3::from(w.goal.center));
+            format!("목표까지 {d:.0}m")
+        }
+    };
+    label(
+        rect.center_top() + egui::vec2(0.0, 12.0),
+        egui::Align2::CENTER_TOP,
+        &format!("{} — {progress}", w.goal.text),
+        16.0,
+        text,
+    );
+
+    // 기록
+    label(
+        rect.left_top() + egui::vec2(12.0, 12.0),
+        egui::Align2::LEFT_TOP,
+        &w.log.join("\n"),
+        14.0,
+        text,
+    );
+
+    let banner = match w.state {
+        State::Won => Some(("승리!", egui::Color32::from_rgb(255, 215, 90))),
+        State::Lost => Some(("패배", egui::Color32::from_rgb(255, 110, 100))),
+        State::Playing => None,
+    };
+    if let Some((title, color)) = banner {
+        label(
+            c + egui::vec2(0.0, -30.0),
+            egui::Align2::CENTER_CENTER,
+            title,
+            48.0,
+            color,
+        );
+        label(
+            c + egui::vec2(0.0, 20.0),
+            egui::Align2::CENTER_CENTER,
+            "R 다시 · Esc 관찰",
+            18.0,
+            text,
+        );
+    } else if !v.locked {
+        label(
+            c + egui::vec2(0.0, 40.0),
+            egui::Align2::CENTER_CENTER,
+            "뷰를 누르면 마우스로 조준합니다",
+            14.0,
+            text,
+        );
+    }
+}
+
+fn install_korean_font(ctx: &egui::Context) -> String {
+    let override_path = std::env::var_os("HT_UI_FONT").map(PathBuf::from);
+    let candidates = override_path
+        .iter()
+        .cloned()
+        .chain(KOREAN_FONT_CANDIDATES.iter().map(PathBuf::from));
+    for path in candidates {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "korean".to_owned(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("korean".to_owned());
+        }
+        ctx.set_fonts(fonts);
+        return format!("한글 폰트 — {}", path.display());
+    }
+    String::from("한글 폰트를 찾지 못함 — 한글이 네모로 표시됩니다 (HT_UI_FONT 로 지정 가능)")
+}
+
+fn save_png(path: &Path, capture: &nexus_render::Capture) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut encoder = png::Encoder::new(file, capture.width, capture.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(std::io::Error::other)?;
+    writer
+        .write_image_data(&capture.rgba)
+        .map_err(std::io::Error::other)
+}
+
+/// 한 프레임을 그린다 — 건너뛴 프레임이면 UI 텍스처 변경분을 남겨 둔다.
+fn draw(
+    renderer: &mut WgpuRenderer,
+    commands: &[RenderCommand],
+    ui: &mut Option<UiFrame>,
+) -> Result<(), RenderError> {
+    if renderer.begin_frame()? == FrameStatus::Skipped {
+        return Ok(());
+    }
+    for &cmd in commands {
+        renderer.submit(cmd)?;
+    }
+    if let Some(frame) = ui.take() {
+        renderer.submit_ui(frame)?;
+    }
+    renderer.end_frame()
+}
+
+impl App for HyperApp {
+    fn init(&mut self, target: &WindowTarget) -> Result<(), String> {
+        let (width, height) = target.size();
+        let mut renderer =
+            WgpuRenderer::new(target.clone(), width, height).map_err(|e| e.to_string())?;
+        let info = renderer.device_info();
+        println!(
+            "렌더러 — {} | {:?} | {width}x{height}",
+            info.name, info.backend
+        );
+        let (vertices, indices) = render::cube_geometry();
+        let mut load = |label: &str, glow: bool| {
+            let parts = render::cube_parts(glow);
+            renderer.load_mesh(&render::cube_desc(label, &vertices, &indices, &parts))
+        };
+        let meshes = Meshes {
+            lit: load("cube", false).map_err(|e| e.to_string())?,
+            glow: load("cube-glow", true).map_err(|e| e.to_string())?,
+        };
+        self.meshes = Some(meshes);
+
+        let ctx = egui::Context::default();
+        println!("{}", install_korean_font(&ctx));
+        let state = egui_winit::State::new(
+            ctx.clone(),
+            egui::ViewportId::ROOT,
+            target,
+            Some(target.scale_factor() as f32),
+            None,
+            Some(renderer.max_texture_side()),
+        );
+        self.ui = Some(Ui { ctx, state });
+        self.renderer = Some(renderer);
+        self.target = Some(target.clone());
+        self.viewport = [0, 0, width, height];
+        if let Some(p) = &self.project {
+            target.set_title(&format!("HyperTrigger — {}", p.name));
+        }
+        if self.mode == Some(Mode::Play) {
+            self.lock_cursor(true);
+        }
+        Ok(())
+    }
+
+    fn window_event(&mut self, target: &WindowTarget, event: &WindowEvent) -> bool {
+        // 플레이 중(커서 잠금)에는 egui 에 마우스를 주지 않는다 — 클릭이 전부 사격이다.
+        if self.cursor_locked
+            && matches!(
+                event,
+                WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. }
+            )
+        {
+            return false;
+        }
+        self.ui
+            .as_mut()
+            .is_some_and(|ui| ui.state.on_window_event(target.window(), event).consumed)
+    }
+
+    fn fixed_update(&mut self, dt: Duration, input: &Input) {
+        if self.project.is_none() {
+            return;
+        }
+        let dt = dt.as_secs_f32();
+        let typing = self.typing;
+        let key = |k| !typing && input.key_held(k);
+        let pressed = |k| !typing && input.key_pressed(k);
+
+        if pressed(KeyCode::F5) {
+            let next = if self.mode == Some(Mode::Play) {
+                Mode::Observe
+            } else {
+                Mode::Play
+            };
+            self.set_mode(next);
+        }
+        match self.mode {
+            Some(Mode::Play) => {
+                if pressed(KeyCode::Escape) {
+                    self.set_mode(Mode::Observe);
+                    return;
+                }
+                if pressed(KeyCode::KeyR) {
+                    self.rebuild_world();
+                }
+                // 커서가 풀렸으면(창 밖으로 포커스를 잃었다 돌아옴) 뷰를 눌러 다시 잠근다
+                if !self.cursor_locked && input.button_pressed(MouseButton::Left) {
+                    self.lock_cursor(true);
+                    return;
+                }
+                let axis = |pos, neg| f32::from(u8::from(key(pos))) - f32::from(u8::from(key(neg)));
+                let (mx, my) = input.mouse_motion();
+                let look = if self.cursor_locked {
+                    Vec2::new(mx, my)
+                } else {
+                    Vec2::ZERO
+                };
+                let digits = [
+                    KeyCode::Digit1,
+                    KeyCode::Digit2,
+                    KeyCode::Digit3,
+                    KeyCode::Digit4,
+                    KeyCode::Digit5,
+                    KeyCode::Digit6,
+                    KeyCode::Digit7,
+                    KeyCode::Digit8,
+                    KeyCode::Digit9,
+                ];
+                let controls = Controls {
+                    walk: Vec2::new(
+                        axis(KeyCode::KeyW, KeyCode::KeyS),
+                        axis(KeyCode::KeyA, KeyCode::KeyD),
+                    ),
+                    jump: key(KeyCode::Space),
+                    fire: (self.cursor_locked && input.button_held(MouseButton::Left))
+                        || self.auto_fire,
+                    turn: -look * LOOK_SENSITIVITY,
+                    select: digits.iter().position(|&d| pressed(d)),
+                };
+                if let Some(w) = self.world.as_mut() {
+                    w.step(dt, &controls);
+                }
+            }
+            _ => {
+                let cam = &mut self.observe_cam;
+                if input.button_held(MouseButton::Right) {
+                    let (mx, my) = input.mouse_motion();
+                    cam.look(mx, my, LOOK_SENSITIVITY);
+                }
+                let (right, _, fwd) = cam.basis();
+                let mut dir = Vec3::ZERO;
+                for (k, d) in [
+                    (KeyCode::KeyW, fwd),
+                    (KeyCode::KeyS, -fwd),
+                    (KeyCode::KeyD, right),
+                    (KeyCode::KeyA, -right),
+                    (KeyCode::KeyE, Vec3::Z),
+                    (KeyCode::KeyQ, -Vec3::Z),
+                ] {
+                    if key(k) {
+                        dir += d;
+                    }
+                }
+                let speed = if key(KeyCode::ShiftLeft) {
+                    FLY_SPEED * 3.0
+                } else {
+                    FLY_SPEED
+                };
+                cam.pos += dir.normalize_or_zero() * speed * dt;
+            }
+        }
+    }
+
+    fn render(&mut self, alpha: f32) {
+        self.frame += 1;
+        self.poll_generator();
+        let Some((mut frame, actions)) = self.run_ui() else {
+            return;
+        };
+        self.apply(actions);
+        self.carry.apply_to(&mut frame);
+
+        self.commands.clear();
+        if let (Some(world), Some(project), Some(meshes)) =
+            (self.world.as_ref(), self.project.as_ref(), self.meshes)
+        {
+            self.view_cam = self.frame_camera(alpha);
+            render::build(
+                &render::Frame {
+                    world,
+                    spec: &project.spec,
+                    camera: &self.view_cam,
+                    playing: self.mode == Some(Mode::Play),
+                    alpha,
+                    viewport: self.viewport,
+                },
+                meshes,
+                &mut self.commands,
+            );
+        } else {
+            self.commands.push(RenderCommand::Clear {
+                color: [0.08, 0.09, 0.11, 1.0],
+            });
+        }
+
+        self.capture_if_planned(true);
+        let mut ui_frame = Some(frame);
+        if let Some(renderer) = self.renderer.as_mut()
+            && let Err(e) = draw(renderer, &self.commands, &mut ui_frame)
+        {
+            eprintln!("프레임 건너뜀 — {e}");
+        }
+        if let Some(frame) = ui_frame {
+            self.carry.stash(frame);
+        }
+        self.capture_if_planned(false);
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            r.resize(width, height);
+        }
+    }
+
+    fn should_exit(&self) -> bool {
+        self.exit
+    }
+
+    fn shutdown(&mut self) {
+        if self.project.is_some() && self.generator.busy_since().is_some() {
+            println!("생성 중이던 요청은 버림");
+        }
+    }
+}

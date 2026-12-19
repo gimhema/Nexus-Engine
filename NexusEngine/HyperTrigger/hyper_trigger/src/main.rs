@@ -1,3 +1,29 @@
-fn main() {
-    println!("Hello, world!");
+//! HyperTrigger — 프롬프트로 FPS 를 만드는 엔진.
+//!
+//! 프로젝트를 열면 **3D 뷰와 프롬프트 창**만 있다. 원하는 게임을 말로 설명하면 Claude 가 게임 명세를
+//! 만들고([`generate`]), 엔진이 그것을 세워([`sim`]) 그 자리에서 플레이한다([`render`]).
+
+#![forbid(unsafe_code)]
+
+mod app;
+mod generate;
+mod launcher;
+mod project;
+mod render;
+mod sim;
+mod spec;
+
+use nexus_platform::WindowConfig;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = WindowConfig {
+        title: String::from("HyperTrigger"),
+        width: 1600,
+        height: 900,
+        // FPS 는 20Hz 로는 조작이 끊겨 보인다 — 시뮬레이션을 60Hz 로
+        sim_hz: 60,
+        icon: None,
+    };
+    nexus_platform::run(config, app::HyperApp::new())?;
+    Ok(())
 }
