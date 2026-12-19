@@ -44,6 +44,8 @@ pub struct GatherDef {
     pub regrow_ms: u32,
     /// 시들기 전에 캘 수 있는 횟수 (1 이상).
     pub uses: u32,
+    /// 캐려면 지녀야 하는 도구 — 가방(소모품·장비)에 있거나 입고 있으면 된다. `None` 이면 맨손.
+    pub tool: Option<crate::item::ItemId>,
 }
 
 impl Default for GatherDef {
@@ -52,6 +54,7 @@ impl Default for GatherDef {
             time_ms: 1500,
             regrow_ms: 60_000,
             uses: 1,
+            tool: None,
         }
     }
 }
@@ -146,6 +149,16 @@ impl SimWorld {
         }
         if self.is_depleted(at) {
             return Err(Rejection::Depleted);
+        }
+        if let Some(tool) = def.tool {
+            let inv = &u.inventory;
+            let held = inv.bag(crate::item::BagKind::Consumable).count_of(tool)
+                + inv.bag(crate::item::BagKind::Equipment).count_of(tool)
+                > 0
+                || inv.worn().any(|(_, item)| item == tool);
+            if !held {
+                return Err(Rejection::NeedTool(tool));
+            }
         }
         if self
             .harvests
@@ -259,6 +272,10 @@ mod tests {
     const LOG: ItemId = ItemId(920);
 
     fn grove() -> (LocalAuthority, Entity, TileCoord) {
+        grove_with(None)
+    }
+
+    fn grove_with(tool: Option<ItemId>) -> (LocalAuthority, Entity, TileCoord) {
         let mut w = SimWorld::new(TileMap::new(10, 10, 1.0, Vec2::ZERO, Tile::default()));
         w.define_item(
             LOG,
@@ -284,6 +301,7 @@ mod tests {
                     time_ms: 1000,
                     regrow_ms: 5000,
                     uses: 2,
+                    tool,
                 }),
                 ..BlockDef::default()
             },
@@ -382,6 +400,33 @@ mod tests {
         let ev = run(&mut auth, 30);
         assert!(ev.contains(&Event::GatherInterrupted { unit: me }));
         assert_eq!(logs(&auth, me), 0);
+    }
+
+    /// 도구가 정해진 채집물은 그 도구를 지녀야 캔다.
+    #[test]
+    fn a_node_with_a_tool_needs_that_tool() {
+        const AXE: ItemId = ItemId(77);
+        let (mut auth, me, at) = grove_with(Some(AXE));
+        auth.world_mut().define_item(
+            AXE,
+            ItemDef {
+                kind: ItemKind::Material,
+                max_stack: 1,
+            },
+        );
+        auth.submit(Intent::Gather { unit: me, at });
+        let ev = run(&mut auth, 1);
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            Event::Rejected {
+                reason: Rejection::NeedTool(AXE),
+                ..
+            }
+        )));
+        assert!(auth.world_mut().give_item(me, AXE, 1));
+        auth.submit(Intent::Gather { unit: me, at });
+        run(&mut auth, 25);
+        assert_eq!(logs(&auth, me), 2, "도구를 지니면 캔다");
     }
 
     /// 멀거나 채집 블록이 아니면 거절. 채집은 특성으로 센다.

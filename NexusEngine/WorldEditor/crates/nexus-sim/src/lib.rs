@@ -54,10 +54,11 @@ pub use fusion::{FusionDef, FusionId};
 pub use gather::GatherDef;
 pub use gear::{
     EnchantDef, EnhanceDef, EnhanceFail, EnhanceOutcome, EnhanceStep, GearPower, GearRef, Proc,
+    SocketRule,
 };
 pub use item::{
     AccessoryKind, BAG_SLOTS, Bag, BagKind, EnchantId, EquipPos, EquipSlot, GroundItem, Inventory,
-    ItemDef, ItemExtra, ItemId, ItemKind, ItemStack,
+    ItemDef, ItemExtra, ItemId, ItemKind, ItemStack, MAX_SOCKETS,
 };
 pub use loot::{LootEntry, LootTableId};
 pub use platformer::Platformer;

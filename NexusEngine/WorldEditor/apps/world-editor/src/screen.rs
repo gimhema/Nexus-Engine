@@ -54,6 +54,8 @@ pub(crate) const THEME_PATH: &str = "data/ui.ron";
 /// 화면 파일이 있는 폴더. 파일 이름이 곧 화면 번호다 (`ui/hud.ui.ron` → `"hud"`).
 pub(crate) const SCREEN_DIR: &str = "ui";
 const SCREEN_EXT: &str = ".ui.ron";
+/// 재사용 부품 폴더 — `ui/parts/` (UI 6단계).
+pub(crate) const PARTS_DIR: &str = "parts";
 
 /// 내장 화면 — 비어 있다(위 설명). 자리는 남긴다: 엔진 기본 화면이 생기면 여기에.
 const EMBEDDED_SCREENS: &[(&str, &str)] = &[];
@@ -552,6 +554,9 @@ pub(crate) struct ScreenFile {
     /// 인자 없는 함수). 없으면 아무 일도 없다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) on_open: Option<ScriptCall>,
+    /// 열릴 때의 전환 효과 (UI 7단계) — `transition: Some((kind: Slide, ms: 180))`. 없으면 바로 뜬다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) transition: Option<Transition>,
     /// 최상위 위젯 — 목록 순서대로 그린다 (뒤가 위).
     pub(crate) widgets: Vec<Widget>,
 }
@@ -563,7 +568,87 @@ impl ScreenFile {
             version: FORMAT_VERSION,
             name: name.to_owned(),
             on_open: None,
+            transition: None,
             widgets: Vec::new(),
+        }
+    }
+}
+
+/// 화면이 열릴 때의 전환 — 그린 명령을 뒤에서 고친다(위젯마다 따로 만들지 않는다).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Transition {
+    pub(crate) kind: TransitionKind,
+    /// 걸리는 시간 (ms).
+    #[serde(default = "transition_ms")]
+    pub(crate) ms: u32,
+}
+
+fn transition_ms() -> u32 {
+    180
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum TransitionKind {
+    /// 투명에서 서서히.
+    #[default]
+    Fade,
+    /// 아래에서 미끄러져 올라오며 서서히.
+    Slide,
+    /// 화면 가운데를 기준으로 조금 작게 시작해 커지며 서서히.
+    Pop,
+}
+
+impl TransitionKind {
+    pub(crate) const ALL: [Self; 3] = [Self::Fade, Self::Slide, Self::Pop];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Fade => "서서히",
+            Self::Slide => "미끄러짐",
+            Self::Pop => "튀어나옴",
+        }
+    }
+}
+
+/// 전환 진행 `p`(0~1, 이미 감속을 건 값)에 맞춰 화면 좌표 명령을 고친다 — 색은 투명도를 곱하고
+/// 자리는 밀거나 가운데 기준으로 키운다.
+fn apply_transition(
+    kind: TransitionKind,
+    p: f32,
+    viewport: (f32, f32),
+    cmds: &mut [RenderCommand],
+) {
+    let p = p.clamp(0.0, 1.0);
+    let (shift, scale) = match kind {
+        TransitionKind::Fade => (0.0, 1.0),
+        TransitionKind::Slide => ((1.0 - p) * 40.0, 1.0),
+        TransitionKind::Pop => (0.0, 0.85 + 0.15 * p),
+    };
+    let mid = Vec2::new(viewport.0 * 0.5, viewport.1 * 0.5);
+    let place = |v: Vec2| mid + (v - mid) * scale + Vec2::new(0.0, shift);
+    for c in cmds {
+        match c {
+            RenderCommand::DrawRect {
+                center,
+                size,
+                color,
+                ..
+            } => {
+                *center = place(*center);
+                *size *= scale;
+                color[3] *= p;
+            }
+            RenderCommand::DrawSprite {
+                pos, size, tint, ..
+            } => {
+                let at = place(Vec2::new(pos.x, pos.y));
+                pos.x = at.x;
+                pos.y = at.y;
+                *size *= scale;
+                tint[3] *= p;
+            }
+            _ => {}
         }
     }
 }
@@ -616,9 +701,45 @@ pub(crate) struct Widget {
     /// 스킨 이름 (UI 4단계) — 없으면 테마의 그 역할 기본 스킨, `Some("")` 이면 스킨 없이 색만.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) skin: Option<String>,
+    /// 자동 정렬 (UI 5단계) — 있으면 **자식을 차례로 가로·세로로 늘어놓는다.** 자식의 앵커는 무시하고
+    /// `pos` 는 제자리에서 더 미는 양이 된다. 숨은 자식은 자리를 차지하지 않는다(목록이 접힌다).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stack: Option<Stack>,
     /// 자식 — 이 위젯의 사각형이 자식들의 부모 사각형이 된다.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) children: Vec<Widget>,
+}
+
+/// 자식을 늘어놓는 법 — `stack: Some((dir: Row, gap: 4, pad: 4, align: Center))`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Stack {
+    /// 가로(`Row`, 왼쪽부터) · 세로(`Column`, 위부터).
+    pub(crate) dir: StackDir,
+    /// 자식 사이 간격 (UI 픽셀).
+    #[serde(default)]
+    pub(crate) gap: i32,
+    /// 부모 가장자리에서 띄우는 양 (UI 픽셀).
+    #[serde(default)]
+    pub(crate) pad: i32,
+    /// 늘어놓는 축과 수직인 쪽의 맞춤 — 가로면 위·가운데·아래, 세로면 왼쪽·가운데·오른쪽.
+    #[serde(default)]
+    pub(crate) align: StackAlign,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum StackDir {
+    #[default]
+    Row,
+    Column,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum StackAlign {
+    #[default]
+    Start,
+    Center,
+    End,
 }
 
 impl Widget {
@@ -632,6 +753,7 @@ impl Widget {
             kind,
             style: WidgetStyle::default(),
             skin: None,
+            stack: None,
             children: Vec::new(),
         }
     }
@@ -858,6 +980,10 @@ pub(crate) enum WidgetKind {
     /// 미니맵 — 플레이어 둘레 `range` m 를 정사각형에 담아 유닛·아이템을 점으로 (화면 방향 그대로, 플레이어가 가운데).
     /// 색은 테마 `style` 의 `map_*`. `size` 가 없으면 64×64.
     Minimap { range: f32 },
+    /// 재사용 부품 (UI 6단계) — `ui/parts/<이름>.ui.ron` 화면의 위젯들을 이 사각형 안에 그대로 그린다.
+    /// 부품 원본을 고치면 그 부품을 쓰는 화면이 모두 따라 바뀐다. `screen` 은 `"parts/<이름>"`.
+    /// `size` 가 없으면 100×40.
+    Part { screen: String },
 }
 
 /// 미니맵 점 하나 — 플레이어에서 화면 오른쪽(`x`)·위(`y`)로 몇 m.
@@ -1084,6 +1210,18 @@ pub(crate) struct ListValues {
     pub(crate) materials: Vec<ListRow>,
     /// 이벤트 기록 — 최근 몇 줄, 오래된 것부터.
     pub(crate) log: Vec<ListRow>,
+    /// 목록마다 휠로 내린 줄 수 — 없으면 0 (맨 위). 줄이 위젯을 넘칠 때만 뜻이 있다.
+    pub(crate) scroll: Vec<(ListSource, usize)>,
+}
+
+impl ListValues {
+    /// 그 목록을 내린 줄 수.
+    pub(crate) fn scroll_of(&self, source: ListSource) -> usize {
+        self.scroll
+            .iter()
+            .find(|(s, _)| *s == source)
+            .map_or(0, |&(_, n)| n)
+    }
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -1119,6 +1257,7 @@ impl WidgetKind {
             Self::RecipeIcon => "레시피 아이콘",
             Self::PickedIcon { .. } => "고른 칸 아이콘",
             Self::Minimap { .. } => "미니맵",
+            Self::Part { .. } => "부품",
         }
     }
 
@@ -1220,6 +1359,8 @@ pub(crate) enum Action {
     EquipCell { slot: SlotName, index: u8 },
     /// 제작 창에서 고른 레시피를 한 번 만든다.
     Craft,
+    /// 고른 레시피를 여러 번 — 재료·수수료가 모자라는 만큼은 권한자가 거절한다.
+    CraftTimes(u32),
     /// 스킬창 — 보유 스킬 칸을 고른다 (칸 번호).
     PickSkill(u32),
     /// 특성창 — 특성 칸을 고른다.
@@ -1228,6 +1369,8 @@ pub(crate) enum Action {
     PickHotbar(u32),
     /// 스킬·특성 칸 격자를 그 줄까지 내린다.
     ScrollGrid { source: GridSource, row: u32 },
+    /// 목록을 그 줄까지 내린다 (마우스 휠).
+    ScrollList { source: ListSource, row: u32 },
     /// 고른 스킬을 고른 장착 칸에 (칸을 고르지 않았으면 첫 빈 칸에).
     EquipSkill,
     /// 손 제작 창을 연다·닫는다 (B 키와 같다) — NPC 없이 `rules.ron` 의 `hand_crafts`.
@@ -1259,10 +1402,12 @@ impl Action {
             Self::BagCell(_) => "가방 칸",
             Self::EquipCell { .. } => "장비 칸",
             Self::Craft => "제작하기",
+            Self::CraftTimes(_) => "여러 번 제작",
             Self::PickSkill(_) => "스킬 고르기",
             Self::PickTrait(_) => "특성 고르기",
             Self::PickHotbar(_) => "장착 칸 고르기",
             Self::ScrollGrid { .. } => "칸 스크롤",
+            Self::ScrollList { .. } => "목록 스크롤",
             Self::EquipSkill => "스킬 장착",
             Self::HandCraft => "손 제작 창",
             Self::None => "없음",
@@ -1702,6 +1847,7 @@ impl Values {
                 description: String::from("머리 대신 사물을 얹고 사는 이들."),
             },
             lists: ListValues {
+                scroll: Vec::new(),
                 tracker: vec![preview_row("퀘스트 이름", ""), preview_row("· 목표", "1/3")],
                 log: vec![
                     preview_row("슬라임에게 18 피해", ""),
@@ -1939,6 +2085,8 @@ pub(crate) struct DrawState<'a> {
     pub(crate) selected: Option<&'a str>,
     /// 편집 중 — 투명 컨테이너에도 옅은 테두리를 그린다 (안 보이면 잡을 수 없다).
     pub(crate) editing: bool,
+    /// 화면마다 열린 뒤 지난 시간 (초) — 전환 효과 (UI 7단계). 없는 화면은 다 열린 것.
+    pub(crate) ages: &'a [(String, f32)],
 }
 
 /// 자리를 계산한 위젯 하나 — 그리기·피킹·편집기 테두리가 **같은 결과**를 쓴다.
@@ -2324,21 +2472,22 @@ impl Screens {
     /// 화면의 위젯 자리를 전부 계산한다 — **그리는 순서**(앞이 아래)로 늘어놓는다.
     /// 숨은 위젯과 그 자식은 빠진다.
     pub(crate) fn layout<'a>(
-        &self,
+        &'a self,
         screen: &'a ScreenFile,
         values: &Values,
         viewport: (f32, f32),
     ) -> Vec<Laid<'a>> {
         let mut out = Vec::new();
         let root = Rect::new(0.0, 0.0, viewport.0, viewport.1);
-        self.lay_children(&screen.widgets, root, values, 0, &mut out);
+        self.lay_children(&screen.widgets, root, None, values, 0, &mut out);
         out
     }
 
     fn lay_children<'a>(
-        &self,
+        &'a self,
         widgets: &'a [Widget],
         parent: Rect,
+        stack: Option<Stack>,
         values: &Values,
         depth: usize,
         out: &mut Vec<Laid<'a>>,
@@ -2346,13 +2495,43 @@ impl Screens {
         if depth > MAX_DEPTH {
             return;
         }
+        let s = self.scale();
+        // 자동 정렬이면 다음 자식이 놓일 자리 (늘어놓는 축 방향)
+        let mut cursor = stack.map_or(0.0, |st| st.pad as f32 * s);
         for w in widgets {
             if !w.show.visible(values, &w.id) || out.len() >= MAX_DRAWN {
                 continue;
             }
-            let rect = self.rect_in(w, parent, values);
+            let mut rect = self.rect_in(w, parent, values);
+            if let Some(st) = stack {
+                let pad = st.pad as f32 * s;
+                let (dx, dy) = (w.pos.0 as f32 * s, w.pos.1 as f32 * s);
+                let cross = |room: f32, size: f32| match st.align {
+                    StackAlign::Start => pad,
+                    StackAlign::Center => (room - size) * 0.5,
+                    StackAlign::End => room - size - pad,
+                };
+                match st.dir {
+                    StackDir::Row => {
+                        rect.x = parent.x + cursor + dx;
+                        rect.y = parent.y + cross(parent.h, rect.h) + dy;
+                        cursor += rect.w + st.gap as f32 * s;
+                    }
+                    StackDir::Column => {
+                        rect.x = parent.x + cross(parent.w, rect.w) + dx;
+                        rect.y = parent.y + cursor + dy;
+                        cursor += rect.h + st.gap as f32 * s;
+                    }
+                }
+            }
             out.push(Laid { widget: w, rect });
-            self.lay_children(&w.children, rect, values, depth + 1, out);
+            // 부품 — 그 화면의 위젯들을 이 사각형 안에 (부품 안의 부품도 깊이 한도까지)
+            if let WidgetKind::Part { screen } = &w.kind
+                && let Some(part) = self.screens.get(screen)
+            {
+                self.lay_children(&part.widgets, rect, w.stack, values, depth + 1, out);
+            }
+            self.lay_children(&w.children, rect, w.stack, values, depth + 1, out);
         }
     }
 
@@ -2398,6 +2577,7 @@ impl Screens {
             (None, WidgetKind::PlayerPreview) => (60.0 * s, 80.0 * s),
             (None, WidgetKind::RecipeIcon | WidgetKind::PickedIcon { .. }) => (40.0 * s, 40.0 * s),
             (None, WidgetKind::Minimap { .. }) => (64.0 * s, 64.0 * s),
+            (None, WidgetKind::Part { .. }) => (100.0 * s, 40.0 * s),
         };
         let pos = (w.pos.0 as f32 * s, w.pos.1 as f32 * s);
         let at = if matches!(
@@ -2445,6 +2625,60 @@ impl Screens {
             })
         }
         find(&self.screens.get(id)?.widgets, widget)
+    }
+
+    /// 마우스 휠 — 포인터 아래의 넘치는 칸 격자·목록을 `notches` 노치(양수 = 위로)만큼 굴리는 동작.
+    /// 굴릴 것이 없으면 `None` (그러면 휠은 줌으로 간다). 위에 그려진 것이 먼저다.
+    pub(crate) fn wheel_at(
+        &self,
+        id: &str,
+        values: &Values,
+        viewport: (f32, f32),
+        at: Vec2,
+        notches: i32,
+    ) -> Option<Action> {
+        let screen = self.screens.get(id)?;
+        self.layout(screen, values, viewport)
+            .into_iter()
+            .rev()
+            .find_map(|l| match &l.widget.kind {
+                WidgetKind::ItemGrid {
+                    columns,
+                    rows,
+                    source,
+                } if l.rect.contains(at) => {
+                    let grid = self.grid(values.grid(*source), *columns, *rows, l.rect);
+                    if grid.max_scroll == 0 {
+                        return None;
+                    }
+                    let row =
+                        (grid.scroll as i32 - notches).clamp(0, grid.max_scroll as i32) as u32;
+                    Some(match source {
+                        GridSource::Bag => Action::ScrollBag(row),
+                        source => Action::ScrollGrid {
+                            source: *source,
+                            row,
+                        },
+                    })
+                }
+                WidgetKind::List { row_height, source }
+                    if l.rect.contains(at) && *source != ListSource::Log =>
+                {
+                    let h = (*row_height).max(1) as f32 * self.scale();
+                    let fits = (l.rect.h / h).floor().max(0.0) as usize;
+                    let max = source.rows(values).len().saturating_sub(fits);
+                    if max == 0 {
+                        return None;
+                    }
+                    let now = values.lists.scroll_of(*source).min(max) as i32;
+                    let row = (now - notches * 3).clamp(0, max as i32) as u32;
+                    Some(Action::ScrollList {
+                        source: *source,
+                        row,
+                    })
+                }
+                _ => None,
+            })
     }
 
     /// 그 자리에 있는 버튼 — 위에 그려진 것이 먼저다. 버튼이 아니면 `None`.
@@ -2609,7 +2843,10 @@ impl Screens {
         let skip = if source == ListSource::Log {
             rows.len().saturating_sub(fits)
         } else {
-            0
+            values
+                .lists
+                .scroll_of(source)
+                .min(rows.len().saturating_sub(fits))
         };
         rows.iter()
             .enumerate()
@@ -2694,6 +2931,7 @@ impl Screens {
             pressed,
             selected,
             editing,
+            ages,
         } = state;
         let Some(panel) = self.panel else {
             return;
@@ -2709,6 +2947,8 @@ impl Screens {
             let Some(screen) = self.screens.get(id) else {
                 continue;
             };
+            // 이 화면이 낸 명령의 시작 — 전환 효과를 여기서부터 건다
+            let first = out.len();
             // 겹쳐 뜬 창(일시정지·설정)은 아래 화면을 어둡게 덮는다 — 아래 버튼을 누를 수
             // 없다는 것을 눈으로 알 수 있게 (모달 규칙과 같은 뜻이다).
             if depth > 0 {
@@ -2869,6 +3109,8 @@ impl Screens {
                         let skin = self.skin_for(laid.widget);
                         self.item_cell(st, skin, SkinState::Normal, picked, r, &bias, out);
                     }
+                    // 부품 자체는 그리지 않는다 — 안의 위젯들이 각자 그려진다 (layout).
+                    WidgetKind::Part { .. } => {}
                     WidgetKind::Minimap { range } => {
                         self.minimap(st, values, *range, r, &bias, out);
                     }
@@ -3048,6 +3290,16 @@ impl Screens {
                     );
                 }
                 base += BIAS_SLOTS;
+            }
+            if let Some(t) = screen.transition
+                && !editing
+                && let Some(&(_, age)) = ages.iter().find(|(s, _)| s == id)
+            {
+                let t01 = (age * 1000.0 / t.ms.max(1) as f32).min(1.0);
+                if t01 < 1.0 {
+                    let eased = 1.0 - (1.0 - t01).powi(3);
+                    apply_transition(t.kind, eased, viewport, &mut out[first..]);
+                }
             }
         }
         // 아이템 이름 풍선 — 칸 오른쪽 아래에, 화면 밖으로 나가면 왼쪽·위로.
@@ -3774,6 +4026,23 @@ fn load_screens(warnings: &mut Vec<String>) -> BTreeMap<String, ScreenFile> {
             Err(e) => warnings.push(format!("내장 화면 '{id}': {e}")),
         }
     }
+    // 재사용 부품 — ui/parts/<이름>.ui.ron 을 "parts/<이름>" 으로
+    if let Ok(dir) = std::fs::read_dir(Path::new(SCREEN_DIR).join(PARTS_DIR)) {
+        let mut paths: Vec<PathBuf> = dir.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            let Some(id) = screen_id(&path) else { continue };
+            match std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| Screens::read_screen(&t))
+            {
+                Ok(part) => {
+                    out.insert(format!("{PARTS_DIR}/{id}"), part);
+                }
+                Err(e) => warnings.push(format!("{}: {e}", path.display())),
+            }
+        }
+    }
     let Ok(dir) = std::fs::read_dir(SCREEN_DIR) else {
         return out; // 폴더가 없으면 내장본만 쓴다
     };
@@ -4188,6 +4457,14 @@ fn check_widgets<'a>(
             WidgetKind::Minimap { range } => {
                 if range.is_nan() || *range <= 0.0 {
                     return Err(format!("'{}': 미니맵 range 는 0 보다 커야 함", w.id));
+                }
+            }
+            WidgetKind::Part { screen } => {
+                if !screen.starts_with(&format!("{PARTS_DIR}/")) {
+                    return Err(format!(
+                        "'{}': 부품은 \"{PARTS_DIR}/<이름>\" (ui/{PARTS_DIR}/<이름>.ui.ron) 이어야 함",
+                        w.id
+                    ));
                 }
             }
         }
@@ -4683,6 +4960,199 @@ mod tests {
     }
 
     /// 목록 위젯은 줄마다 버튼이다 (R4b) — 흐린 줄은 눌리지 않고, 위젯 밖으로 넘치는 줄은 없다.
+    #[test]
+    fn a_transition_fades_and_moves_what_the_screen_drew() {
+        let rect = || RenderCommand::DrawRect {
+            center: Vec2::new(100.0, 100.0),
+            size: Vec2::new(20.0, 10.0),
+            rotation: 0.0,
+            z: 0.0,
+            depth_bias: 0.0,
+            color: [1.0; 4],
+            uv: UvRect::FULL,
+            texture: TextureId::WHITE,
+        };
+        let mut c = [rect()];
+        apply_transition(TransitionKind::Slide, 0.0, (800.0, 600.0), &mut c);
+        let RenderCommand::DrawRect { center, color, .. } = c[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            (center, color[3]),
+            (Vec2::new(100.0, 140.0), 0.0),
+            "처음엔 아래·투명"
+        );
+        let mut c = [rect()];
+        apply_transition(TransitionKind::Pop, 1.0, (800.0, 600.0), &mut c);
+        assert_eq!(c[0], rect(), "끝나면 그대로");
+    }
+
+    #[test]
+    fn a_part_draws_its_screen_inside_and_its_buttons_work() {
+        let mut ui = measured();
+        let mut part = ScreenFile::new("확인 단추");
+        part.widgets.push(Widget {
+            size: Some((40, 16)),
+            anchor: Anchor::Center,
+            ..Widget::new(
+                "ok",
+                WidgetKind::Button {
+                    label: String::from("확인"),
+                    action: Action::Close,
+                },
+            )
+        });
+        ui.set_screen("parts/ok", part);
+        let mut screen = ScreenFile::new("쓰는 곳");
+        screen.widgets.push(Widget {
+            pos: (200, 100),
+            size: Some((80, 40)),
+            ..Widget::new(
+                "use",
+                WidgetKind::Part {
+                    screen: String::from("parts/ok"),
+                },
+            )
+        });
+        ui.set_screen("host", screen.clone());
+        let values = Values::preview();
+        let viewport = (800.0, 600.0);
+        let laid = ui.layout(&screen, &values, viewport);
+        let host = laid[0].rect;
+        let ok = laid
+            .iter()
+            .find(|l| l.widget.id == "ok")
+            .expect("부품 안의 단추")
+            .rect;
+        assert!(
+            ok.x > host.x && ok.x + ok.w < host.x + host.w,
+            "부품 사각형 안 가운데"
+        );
+        assert_eq!(
+            ui.button_at("host", &values, viewport, ok.center()),
+            Some((String::from("ok"), Action::Close))
+        );
+        // 원본을 바꾸면 쓰는 곳이 따라 바뀐다
+        let mut part = ScreenFile::new("확인 단추");
+        part.widgets.push(Widget::new(
+            "ok2",
+            WidgetKind::Text {
+                format: String::from("바뀜"),
+            },
+        ));
+        ui.set_screen("parts/ok", part);
+        let laid = ui.layout(&screen, &values, viewport);
+        assert!(laid.iter().any(|l| l.widget.id == "ok2"));
+    }
+
+    #[test]
+    fn a_stack_lays_children_in_a_row_and_hidden_ones_take_no_room() {
+        let ui = measured();
+        let mut row = Widget {
+            size: Some((300, 40)),
+            stack: Some(Stack {
+                dir: StackDir::Row,
+                gap: 10,
+                pad: 5,
+                align: StackAlign::Center,
+            }),
+            ..Widget::new("row", WidgetKind::Panel { frame: false })
+        };
+        let child = |id: &str, show: Show| Widget {
+            size: Some((50, 20)),
+            show,
+            anchor: Anchor::BottomRight, // 무시된다
+            ..Widget::new(
+                id,
+                WidgetKind::Fill {
+                    color: (1.0, 1.0, 1.0, 1.0),
+                },
+            )
+        };
+        row.children = vec![
+            child("a", Show::Always),
+            child("hidden", Show::Target), // 대상이 없으면 숨고 자리도 비운다
+            child("b", Show::Always),
+        ];
+        let mut screen = ScreenFile::new("정렬");
+        screen.widgets.push(row);
+        let mut values = Values::preview();
+        values.target = None;
+        let laid = ui.layout(&screen, &values, (800.0, 600.0));
+        let r = |id: &str| laid.iter().find(|l| l.widget.id == id).map(|l| l.rect);
+        let s = ui.scale();
+        let (a, b) = (r("a").unwrap(), r("b").unwrap());
+        assert!(r("hidden").is_none());
+        assert!((a.x - 5.0 * s).abs() < 0.01, "여백만큼 띄운다");
+        assert!(
+            (b.x - (a.x + a.w + 10.0 * s)).abs() < 0.01,
+            "간격을 두고 바로 다음"
+        );
+        assert!((a.y - (40.0 - 20.0) * 0.5 * s).abs() < 0.01, "세로 가운데");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_an_overflowing_list_or_grid_and_nothing_else() {
+        let mut ui = measured();
+        let mut screen = ScreenFile::new("휠");
+        screen.widgets.push(Widget {
+            size: Some((120, 30)), // 줄 높이 15 → 세 줄 중 두 줄만 보인다
+            ..Widget::new(
+                "rows",
+                WidgetKind::List {
+                    row_height: 15,
+                    source: ListSource::Npc,
+                },
+            )
+        });
+        screen.widgets.push(Widget {
+            pos: (300, 0),
+            ..Widget::new(
+                "bag",
+                WidgetKind::ItemGrid {
+                    columns: 6,
+                    rows: 5,
+                    source: GridSource::Bag,
+                },
+            )
+        });
+        ui.set_screen("w", screen.clone());
+        let mut values = Values::preview();
+        let viewport = (800.0, 600.0);
+        let laid = ui.layout(&screen, &values, viewport);
+        let (list, grid) = (laid[0].rect.center(), laid[1].rect.center());
+        // 아래로 굴리면 끝(한 줄)까지만, 위로는 0 아래로 가지 않는다.
+        assert_eq!(
+            ui.wheel_at("w", &values, viewport, list, -1),
+            Some(Action::ScrollList {
+                source: ListSource::Npc,
+                row: 1
+            })
+        );
+        assert_eq!(
+            ui.wheel_at("w", &values, viewport, list, 1),
+            Some(Action::ScrollList {
+                source: ListSource::Npc,
+                row: 0
+            })
+        );
+        values.lists.scroll = vec![(ListSource::Npc, 1)];
+        let first = ui
+            .list_rows(&values, 15, ListSource::Npc, laid[0].rect)
+            .next();
+        assert_eq!(first.map(|(i, ..)| i), Some(1), "내린 만큼 위 줄이 빠진다");
+        // 120 칸 가방은 한 노치에 한 줄.
+        assert_eq!(
+            ui.wheel_at("w", &values, viewport, grid, -1),
+            Some(Action::ScrollBag(1))
+        );
+        // 위젯 밖이면 굴릴 것이 없다 — 휠은 줌으로 간다.
+        assert_eq!(
+            ui.wheel_at("w", &values, viewport, Vec2::new(790.0, 590.0), -1),
+            None
+        );
+    }
+
     #[test]
     fn each_list_row_is_a_button_and_dim_rows_are_not() {
         let mut ui = measured();

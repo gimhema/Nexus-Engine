@@ -290,6 +290,8 @@ struct Editor {
     sprites: Option<SpriteLibrary>,
     /// 3D 모델 — 시점마다 시트 대신 그리는 것 (`models.rs`). 렌더러 초기화 후에 올라간다.
     models: ModelLibrary,
+    /// 발밑 둥근 그림자 그림 (흰 원, 가장자리로 갈수록 투명) — 처음 쓸 때 만든다.
+    shadow_texture: Option<nexus_render::TextureId>,
     /// 이번 프레임 관절 묶음 — 스킨 모델의 자세. `commands` 와 함께 렌더러로 간다.
     joints: Vec<nexus_core::Mat4>,
     /// 지형 그림(타일 아트·건물). 렌더러 초기화 후에 올라간다. 실패하면 비어 있다.
@@ -316,6 +318,11 @@ struct Editor {
     pending_level: Option<PendingLevel>,
     /// 화면 버튼 상태 — 마우스가 올라간 것 / 누르고 있는 것.
     ui_hover: Option<String>,
+    /// 화면 목록마다 휠로 내린 줄 수와, 그 값을 처음으로 되돌릴 기준(NPC 창의 쪽 — 쪽이 바뀌면 맨 위로).
+    list_scroll: Vec<(screen::ListSource, usize)>,
+    /// 지금 떠 있는 화면과 처음 뜬 시각 — 전환 효과 (UI 7단계).
+    screen_opened: Vec<(String, std::time::Instant)>,
+    list_scroll_page: String,
     ui_press: Option<String>,
     /// NPC 창 화면을 띄워 두었다 (R4b) — 사람이 닫은 것과 거래가 끝난 것을 가린다.
     npc_shown: bool,
@@ -405,6 +412,7 @@ impl Default for Editor {
             commands: Vec::new(),
             sprites: None,
             models: ModelLibrary::default(),
+            shadow_texture: None,
             joints: Vec::new(),
             terrain: Terrain::default(),
             screens: Screens::default(),
@@ -418,6 +426,9 @@ impl Default for Editor {
             shell: None,
             pending_level: None,
             ui_hover: None,
+            list_scroll: Vec::new(),
+            screen_opened: Vec::new(),
+            list_scroll_page: String::new(),
             ui_press: None,
             npc_shown: false,
             craft_shown: false,
@@ -1601,7 +1612,12 @@ impl Editor {
             }
             Action::Craft => {
                 if let Some(play) = self.play.as_mut() {
-                    play.craft_selected();
+                    play.craft_selected(1);
+                }
+            }
+            Action::CraftTimes(n) => {
+                if let Some(play) = self.play.as_mut() {
+                    play.craft_selected(n.max(1));
                 }
             }
             Action::PickSkill(i) => {
@@ -1618,6 +1634,10 @@ impl Editor {
                 if let Some(play) = self.play.as_mut() {
                     play.pick_hotbar(i as usize);
                 }
+            }
+            Action::ScrollList { source, row } => {
+                self.list_scroll.retain(|(s, _)| *s != source);
+                self.list_scroll.push((source, row as usize));
             }
             Action::ScrollGrid { source, row } => {
                 if let Some(play) = self.play.as_mut() {
@@ -1718,6 +1738,7 @@ impl Editor {
     /// 화면이 읽는 값 — 플레이 값에 캐릭터 만들기 미리보기(C3)·진영/종족 고르기·장비창 그림을 얹는다.
     fn screen_values(&self, show_items: bool) -> Values {
         let mut values = Values::of(self.play.as_ref(), show_items);
+        values.lists.scroll = self.list_scroll.clone();
         // 지금 레벨 이름 (HUD {zone_name})
         values.zone_name = self
             .shell
@@ -1849,6 +1870,33 @@ impl Editor {
     }
 
     /// 외형 시트를 올린다 (C3) — 만드는 중인 캐릭터와 플레이 중인 플레이어. 프레임 바깥에서.
+    /// 둥근 그림자 그림을 올린다 (한 번). 64×64, 가운데 진하고 가장자리로 부드럽게 사라진다.
+    fn shadow_texture(&mut self) -> Option<nexus_render::TextureId> {
+        if self.shadow_texture.is_none()
+            && let Some(renderer) = self.renderer.as_mut()
+        {
+            const N: u32 = 64;
+            let mut rgba = Vec::with_capacity((N * N * 4) as usize);
+            for y in 0..N {
+                for x in 0..N {
+                    let d = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) / N as f32 * 2.0 - Vec2::ONE;
+                    let t = ((1.0 - d.length()) * 1.8).clamp(0.0, 1.0);
+                    let a = (t * t * (3.0 - 2.0 * t) * 255.0) as u8;
+                    rgba.extend_from_slice(&[255, 255, 255, a]);
+                }
+            }
+            self.shadow_texture = renderer
+                .load_texture(&nexus_render::TextureDesc {
+                    label: "blob shadow",
+                    width: N,
+                    height: N,
+                    rgba: &rgba,
+                })
+                .ok();
+        }
+        self.shadow_texture
+    }
+
     fn prepare_looks(&mut self) {
         let mut paths: Vec<String> = Vec::new();
         if let Some(look) = self.making.as_ref().and_then(|(c, ..)| c.resolved()) {
@@ -1863,6 +1911,8 @@ impl Editor {
         {
             paths.extend(data.effect_sheet_paths().map(str::to_owned));
         }
+        // 지형 오브젝트의 3D 모델 — 이미 올린(또는 실패한) 경로는 라이브러리가 건너뛴다
+        paths.extend(self.terrain.model_paths().map(str::to_owned));
         if paths.is_empty() {
             return;
         }
@@ -2033,6 +2083,24 @@ impl Editor {
     }
 
     /// 플레이 중의 UI 요청. 편집 요청(언두·추가·삭제·인스펙터)은 받지 않는다 — 플레이는 씬을 바꾸지 않는다.
+    /// 플레이 중 휠 — 포인터 아래 맨 위 화면에 넘치는 칸 격자·목록이 있으면 그것을, 아니면 줌을 굴린다.
+    fn play_wheel(&mut self, actions: &UiActions, pointer: Option<&PointerInput>) {
+        let notches = actions.play_wheel;
+        let at = pointer.and_then(|p| p.screen);
+        let top = self.shell.as_ref().and_then(|s| s.top().map(str::to_owned));
+        if let (Some(at), Some(top)) = (at, top) {
+            let values = self.screen_values(self.show_items);
+            let size = self.screen_size(actions.viewport_px);
+            let n = notches.round() as i32;
+            let n = if n == 0 { notches.signum() as i32 } else { n };
+            if let Some(action) = self.screens.wheel_at(&top, &values, size, at, n) {
+                self.run_action(action);
+                return;
+            }
+        }
+        self.step_play_zoom(notches);
+    }
+
     /// 플레이 줌을 `steps` 단계 옮긴다 (양수 = 확대). 한 단계에 못 미친 휠은 모아 둔다.
     fn step_play_zoom(&mut self, steps: f32) {
         self.play_zoom_carry += steps;
@@ -2057,6 +2125,20 @@ impl Editor {
         if actions.play_zoom != 0.0 {
             self.step_play_zoom(actions.play_zoom);
         }
+        // NPC 창의 쪽이 바뀌면 목록을 맨 위로.
+        let page = self
+            .play
+            .as_ref()
+            .and_then(|p| p.npc_screen())
+            .map(|n| format!("{}/{}", n.name, n.page))
+            .unwrap_or_default();
+        if page != self.list_scroll_page {
+            self.list_scroll_page = page;
+            self.list_scroll.clear();
+        }
+        if actions.play_wheel != 0.0 {
+            self.play_wheel(actions, pointer.as_ref());
+        }
         let Some(session) = self.play.as_mut() else {
             return;
         };
@@ -2070,7 +2152,11 @@ impl Editor {
             session.abandon_quest(quest);
         }
         if let Some(key) = actions.skill_key {
-            session.use_skill(key);
+            if actions.smart_cast {
+                session.use_skill_now(key);
+            } else {
+                session.use_skill(key);
+            }
         }
         // 횡스크롤 키보드 — 실제 키와 스크립트의 `key`·`jump` 를 합친다.
         let jump = actions.side_jump || std::mem::take(&mut self.script_jump);
@@ -2855,6 +2941,7 @@ impl Editor {
             &self.camera,
             BIAS_ART,
             elevate,
+            Some(&self.models),
             &mut self.commands,
         );
         // WorldCanvas 맵 조각의 칸 그림 — 규칙 도형보다 먼저(도형은 그림이 덮지 않는 칸만 그린다).
@@ -2918,6 +3005,7 @@ impl Editor {
                 &self.camera,
                 BIAS_ART,
                 BIAS_PROP,
+                Some(&self.models),
                 &mut self.commands,
             );
         }
@@ -2928,6 +3016,7 @@ impl Editor {
             &self.camera,
             BIAS_PROP,
             elevate,
+            Some(&self.models),
             &mut self.commands,
         );
         if let Some(sprites) = &self.sprites {
@@ -3009,6 +3098,7 @@ impl Editor {
     /// 플레이 화면 — 편집 표시(그리드·마커·핸들) 없이 게임에 보일 것만.
     /// 타일 레벨 색과 존 경계는 남긴다 — 아트가 생기기 전에는 지형을 알아볼 수단이 이것뿐이다.
     fn build_play_commands(&mut self, alpha: f32, px: f32, viewport: Option<[u32; 4]>) {
+        let shadow = self.shadow_texture();
         let Some(play) = self.play.as_ref() else {
             return;
         };
@@ -3063,6 +3153,7 @@ impl Editor {
                 &self.camera,
                 BIAS_ART,
                 elevate,
+                Some(&self.models),
                 &mut self.commands,
             );
         }
@@ -3073,6 +3164,7 @@ impl Editor {
             &self.camera,
             BIAS_ART,
             elevate,
+            Some(&self.models),
             &mut self.commands,
         );
         if side {
@@ -3121,6 +3213,9 @@ impl Editor {
         }
         play.build_blocks(&self.camera, px, &mut self.commands);
         play.build_ground(&self.camera, alpha, px, &mut self.commands);
+        if let Some(tex) = shadow {
+            play.build_shadows(tex, alpha, &mut self.commands);
+        }
 
         self.commands
             .push(RenderCommand::SetLayer(DrawLayer::Object));
@@ -3132,6 +3227,7 @@ impl Editor {
                 &self.camera,
                 BIAS_ART,
                 BIAS_PROP,
+                Some(&self.models),
                 &mut self.commands,
             );
             // 놓은 막힌 블록 — 한 레벨 높이의 상자, 부수는 중이면 윗면에 금.
@@ -3156,6 +3252,7 @@ impl Editor {
             &self.camera,
             BIAS_PROP,
             elevate,
+            Some(&self.models),
             &mut self.commands,
         );
         if let Some((_, withered)) = &split {
@@ -3167,6 +3264,7 @@ impl Editor {
                 BIAS_PROP,
                 elevate,
                 WITHERED_TINT,
+                Some(&self.models),
                 &mut self.commands,
             );
         }
@@ -3178,6 +3276,7 @@ impl Editor {
                 &self.camera,
                 BIAS_PROP,
                 elevate,
+                Some(&self.models),
                 &mut self.commands,
             );
         }
@@ -3256,11 +3355,25 @@ impl Editor {
             values.loading = (p.elapsed.as_millis() as u32, p.min.as_millis() as u32);
         }
         let size = self.screen_size(viewport);
+        // 화면마다 열린 시각 — 새로 뜬 화면만 전환 효과가 돈다 (UI 7단계)
+        let now = std::time::Instant::now();
+        self.screen_opened.retain(|(id, _)| ids.contains(id));
+        for id in &ids {
+            if !self.screen_opened.iter().any(|(s, _)| s == id) {
+                self.screen_opened.push((id.clone(), now));
+            }
+        }
+        let ages: Vec<(String, f32)> = self
+            .screen_opened
+            .iter()
+            .map(|(id, at)| (id.clone(), now.duration_since(*at).as_secs_f32()))
+            .collect();
         let state = screen::DrawState {
             hover: self.ui_hover.as_deref(),
             pressed: self.ui_press.as_deref(),
             selected: self.screen_editor.selected(),
             editing,
+            ages: &ages,
         };
         self.screens
             .build_commands(&ids, &values, state, size, &mut self.commands);

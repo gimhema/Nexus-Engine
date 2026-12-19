@@ -104,6 +104,9 @@ pub(crate) struct GatherFile {
     /// 시들기 전에 캘 수 있는 횟수.
     #[serde(default = "one")]
     uses: u32,
+    /// 캐려면 지녀야 하는 도구 아이템 번호 (가방에 있거나 입고 있으면 된다).
+    #[serde(default)]
+    tool: Option<u32>,
 }
 
 fn gather_time() -> u32 {
@@ -566,6 +569,7 @@ pub(crate) fn build(t: &Tables<'_>, actors: ActorDefs<'_>) -> Built {
                             time_ms: g.time_ms,
                             regrow_ms: g.regrow_ms,
                             uses: g.uses.max(1),
+                            tool: g.tool.map(ItemId),
                         }),
                     },
                 )

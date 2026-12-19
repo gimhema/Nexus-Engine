@@ -11,6 +11,10 @@
 (
     version: 1,
     name: "스킬",
+    transition: Some((
+        kind: Slide,
+        ms: 180,
+    )),
     widgets: [
         (
             id: "window",

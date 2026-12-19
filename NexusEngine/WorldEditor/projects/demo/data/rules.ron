@@ -211,6 +211,7 @@
         931: Material(max_stack: 20, value: 75),  // 불꽃 주문서 — 무기에 인챈트 1
         932: Material(max_stack: 20, value: 75),  // 서리 주문서 — 무기에 인챈트 2
         933: Material(max_stack: 20, value: 75),  // 생명 주문서 — 방어구에 인챈트 3
+        934: Material(max_stack: 20, value: 100),  // 보호 주문서 — 지니면 강화가 내려가거나 부서질 때 한 장으로 막는다
     },
 
     // 드롭 테이블 — 줄마다 따로 굴린다.
@@ -228,6 +229,13 @@
             (item: 909, count: 1, chance_per_mille: 800),
             (item: 501, count: 1, chance_per_mille: 250),
             (item: 2101, count: 1, chance_per_mille: 150),
+        ],
+        // 고블린 정찰병 (160)
+        10: [
+            (item: 910, count: 1, chance_per_mille: 600),
+            (item: 501, count: 1, chance_per_mille: 300),
+            (item: 926, count: 1, chance_per_mille: 250),
+            (item: 1101, count: 1, chance_per_mille: 60),
         ],
         // 해골 전사 (161)
         11: [
@@ -420,7 +428,7 @@
             aggro_range: 7.0,
             leash_range: 16.0,
             basic_attack: Some(1),
-            loot: Some(1),
+            loot: Some(10),
             exp_reward: 70,
             respawn_ms: 12000,
             bounty: 18,
@@ -616,6 +624,7 @@
                 (item: 931, price: 150),
                 (item: 932, price: 150),
                 (item: 933, price: 150),
+                (item: 934, price: 200),
             ],
             buy_rate: 500,
         ),
@@ -676,7 +685,10 @@
     // 장비 강화 — 기능 Enhance 가 붙은 NPC(대장장이)가 한다. steps[N] = +N → +N+1.
     // chance 천분율 · price 기본 재화 · materials [(아이템, 개수)] · fail = Keep(그대로)·Down(한 단계 내림)·Destroy(파괴).
     // 기본 공격이 있는 장비는 단계마다 attack_per_level, 기본 방어가 있으면 defense_per_level 을 더한다.
+    // 인챈트 소켓 — 처음 한 칸, 강화 +3·+6 에서 한 칸씩 더 (최대 3).
+    enchant_sockets: Some((base: 1, every: 3)),
     enhance: Some((
+        protect: Some(934),
         attack_per_level: 3,
         defense_per_level: 2,
         steps: [

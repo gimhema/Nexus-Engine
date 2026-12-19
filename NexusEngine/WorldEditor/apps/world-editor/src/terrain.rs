@@ -94,14 +94,23 @@ struct CliffFile {
     top: (u16, u16),
     rock: (u16, u16),
     stairs: (u16, u16, u16, u16),
+    /// 3D 벽 — 칸 하나 × 한 레벨을 채우는 덩어리 모델. 올라가 있으면 절벽면 그림 대신 레벨마다 쌓는다
+    /// (높이는 [`LEVEL_HEIGHT`] 에 맞춰 늘이고 줄인다).
+    #[serde(default)]
+    wall: Option<PropModel>,
+    /// 3D 계단 — 정면(+X)으로 한 레벨 오르는 모델. 경사로 칸에 오르는 방향으로 돌려 세운다.
+    #[serde(default)]
+    stairs_model: Option<PropModel>,
 }
 
 /// 쓸 준비가 된 절벽 묶음.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct CliffSet {
     top: [ArtId; 2],
     rock: [ArtId; 2],
     stairs: [ArtId; 4],
+    wall: Option<PropModel>,
+    stairs_model: Option<PropModel>,
 }
 
 /// 높이 한 레벨 (m) — 아이소(고도 30°, 32px/m)에서 정확히 32px.
@@ -140,6 +149,25 @@ struct ArtFile {
     /// 지면: 이 바닥이 높을 때 쓸 절벽 묶음 이름 (`cliffs`). 없으면 `"default"`.
     #[serde(default)]
     cliff: Option<String>,
+    /// 오브젝트: 2D 그림 대신 세울 3D 모델 (`.glb`) — 모델을 못 읽으면 그림으로 그린다.
+    #[serde(default)]
+    model: Option<PropModel>,
+}
+
+/// 오브젝트의 3D 모델 — `terrain.ron` 오브젝트 항목의 `model: Some((path: "assets/models/…glb", scale: 1.0, yaw: 0.0))`.
+/// 칸 가운데 땅 높이에 세운다. 모델은 정면이 +X(엔진 축)이고 `yaw`(도)만큼 반시계로 돌린다.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PropModel {
+    pub(crate) path: String,
+    #[serde(default = "one_f32")]
+    pub(crate) scale: f32,
+    #[serde(default)]
+    pub(crate) yaw: f32,
+}
+
+fn one_f32() -> f32 {
+    1.0
 }
 
 /// 오브젝트의 점광원 — `at` 은 그 그림 안의 픽셀 자리 (좌상단 원점).
@@ -194,6 +222,7 @@ struct Plan {
     foot: f32,
     light: Option<PropLight>,
     cliff: Option<String>,
+    model: Option<PropModel>,
 }
 
 /// 파일을 읽고 그림에 맞는지 확인한 결과. GPU 를 모르므로 테스트가 여기까지 본다.
@@ -336,6 +365,7 @@ fn parse(text: &str, base: &Path) -> Result<TerrainPlan, String> {
                         intensity: l.intensity,
                     }),
                     cliff: art.cliff.clone(),
+                    model: art.model.clone(),
                 },
             );
         }
@@ -359,6 +389,8 @@ fn parse(text: &str, base: &Path) -> Result<TerrainPlan, String> {
                     top: [a(c.top.0), a(c.top.1)],
                     rock: [a(c.rock.0), a(c.rock.1)],
                     stairs: [a(c.stairs.0), a(c.stairs.1), a(c.stairs.2), a(c.stairs.3)],
+                    wall: c.wall.clone(),
+                    stairs_model: c.stairs_model.clone(),
                 },
             );
         }
@@ -407,6 +439,8 @@ pub(crate) struct Art {
     light: Option<PropLight>,
     /// 지면: 높을 때 쓸 절벽 묶음 이름.
     cliff: Option<String>,
+    /// 오브젝트: 그림 대신 그릴 3D 모델 — 올라가 있으면 이것, 아니면 그림.
+    pub(crate) model: Option<PropModel>,
 }
 
 /// 지형 그림 모음 — 타일셋 텍스처와 그림 목록.
@@ -424,6 +458,19 @@ pub(crate) struct Terrain {
 }
 
 impl Terrain {
+    /// 오브젝트가 쓰는 3D 모델 경로 — 앱이 미리 올린다.
+    pub(crate) fn model_paths(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .values()
+            .filter_map(|a| a.model.as_ref().map(|m| m.path.as_str()))
+            .chain(self.cliffs.values().flat_map(|c| {
+                [c.wall.as_ref(), c.stairs_model.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .map(|m| m.path.as_str())
+            }))
+    }
+
     /// GPU 에 올린 타일셋 텍스처 — 그림을 다시 읽을 때 옛 것을 풀려고.
     pub(crate) fn textures(&self) -> Vec<TextureId> {
         self.uploaded.values().copied().collect()
@@ -479,6 +526,7 @@ impl Terrain {
                     foot: p.foot,
                     light: p.light,
                     cliff: p.cliff,
+                    model: p.model,
                 },
             );
         }
@@ -755,6 +803,8 @@ fn uv_of((x, y, w, h): (u32, u32, u32, u32), width: u32, height: u32) -> UvRect 
 pub(crate) type ArtLayer = BTreeMap<TileCoord, ArtId>;
 
 /// 지면 그림을 **지면 층**에 그린다. 보이는 범위만 훑는다.
+/// 지면 그림에 3D 모델(`model`)이 있고 올라가 있으면 칸 가운데에 그 메쉬를 눕혀 깐다 — 바닥 타일 모델.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_ground(
     art: &ArtLayer,
     map: &TileMap,
@@ -762,6 +812,7 @@ pub(crate) fn build_ground(
     camera: &Camera2d,
     depth_bias: f32,
     elevate: bool,
+    models: Option<&crate::models::ModelLibrary>,
     out: &mut Vec<RenderCommand>,
 ) {
     let size = Vec2::splat(map.tile_size());
@@ -772,6 +823,23 @@ pub(crate) fn build_ground(
     for (at, entry) in visible(art, terrain, map, camera, ArtKind::Ground) {
         // 높은 칸은 오브젝트 층에서 그 높이로 (build_raised).
         if elevate && raised(map, at) {
+            continue;
+        }
+        if let Some(m) = &entry.model
+            && let Some(loaded) = models.and_then(|lib| lib.path(&m.path))
+        {
+            let c = map.tile_center(at);
+            out.push(RenderCommand::DrawMesh {
+                mesh: loaded.mesh,
+                transform: loaded.transform_scaled(
+                    Vec3::new(c.x, c.y, 0.0),
+                    m.yaw.to_radians(),
+                    m.scale,
+                ),
+                tint: [1.0; 4],
+                joints: None,
+                dye: [1.0; 4],
+            });
             continue;
         }
         if entry.diamond {
@@ -802,6 +870,7 @@ pub(crate) fn build_ground(
 }
 
 /// 정적 오브젝트를 **오브젝트 층**에 빌보드로 그린다.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_props(
     art: &ArtLayer,
     map: &TileMap,
@@ -809,10 +878,11 @@ pub(crate) fn build_props(
     camera: &Camera2d,
     depth_bias: f32,
     elevate: bool,
+    models: Option<&crate::models::ModelLibrary>,
     out: &mut Vec<RenderCommand>,
 ) {
     build_props_tinted(
-        art, map, terrain, camera, depth_bias, elevate, [1.0; 4], out,
+        art, map, terrain, camera, depth_bias, elevate, [1.0; 4], models, out,
     );
 }
 
@@ -826,12 +896,35 @@ pub(crate) fn build_props_tinted(
     depth_bias: f32,
     elevate: bool,
     tint: [f32; 4],
+    models: Option<&crate::models::ModelLibrary>,
     out: &mut Vec<RenderCommand>,
 ) {
     let (right, up, _) = camera.basis();
     for (at, entry) in visible(art, terrain, map, camera, ArtKind::Prop) {
         let center = map.tile_center(at);
         let z = if elevate { tile_base(map, at) } else { 0.0 };
+        // 3D 모델이 올라가 있으면 그림 대신 메쉬 — 칸 가운데 땅에 세운다
+        if let Some(m) = &entry.model
+            && let Some(loaded) = models.and_then(|lib| lib.path(&m.path))
+        {
+            let ground = Vec3::new(center.x, center.y, z);
+            if let Some(l) = entry.light {
+                out.push(RenderCommand::AddLight(PointLight {
+                    pos: ground + Vec3::Z * l.offset.y,
+                    color: l.color,
+                    radius: l.radius,
+                    intensity: l.intensity,
+                }));
+            }
+            out.push(RenderCommand::DrawMesh {
+                mesh: loaded.mesh,
+                transform: loaded.transform_scaled(ground, m.yaw.to_radians(), m.scale),
+                tint,
+                joints: None,
+                dye: [1.0; 4],
+            });
+            continue;
+        }
         // 칸 중심에 발을 딛고 위로 선다. `foot` 만큼 화면 아래로 내려 그림 속 발 위치를 칸 중심에 맞춘다.
         let pos = Vec3::new(center.x, center.y, z) - up * entry.foot;
         if let Some(l) = entry.light {
@@ -920,6 +1013,7 @@ pub(crate) fn pick(camera: &Camera2d, map: &TileMap, screen: Vec2) -> Vec2 {
 }
 
 /// 높은 칸을 **오브젝트 층**에 그린다 — 그 높이의 바닥, 화면 쪽 변의 절벽면, 경사로 계단.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_raised(
     art: &ArtLayer,
     map: &TileMap,
@@ -927,6 +1021,7 @@ pub(crate) fn build_raised(
     camera: &Camera2d,
     ground_bias: f32,
     prop_bias: f32,
+    models: Option<&crate::models::ModelLibrary>,
     out: &mut Vec<RenderCommand>,
 ) {
     let (right, up, _) = camera.basis();
@@ -988,9 +1083,43 @@ pub(crate) fn build_raised(
                 .and_then(|name| terrain.cliffs.get(name));
             let Some(set) = set else { continue };
             if let Some(dir) = ramp_dir(map, at) {
-                sprite(set.stairs[dir], Vec3::new(c.x, c.y, z), out);
+                if let Some((m, l)) = loaded_model(models, &set.stairs_model) {
+                    let yaw = dir as f32 * std::f32::consts::FRAC_PI_2 + m.yaw.to_radians();
+                    out.push(RenderCommand::DrawMesh {
+                        mesh: l.mesh,
+                        transform: l.transform_fit(
+                            Vec3::new(c.x, c.y, z),
+                            yaw,
+                            m.scale,
+                            LEVEL_HEIGHT,
+                        ),
+                        tint: [1.0; 4],
+                        joints: None,
+                        dye: [1.0; 4],
+                    });
+                } else {
+                    sprite(set.stairs[dir], Vec3::new(c.x, c.y, z), out);
+                }
             }
             if tile.ramp {
+                continue;
+            }
+            // 3D 벽 — 칸을 레벨마다 덩어리로 쌓는다(가려진 면은 깊이가 지운다). 절벽면 그림은 그리지 않는다.
+            if let Some((m, l)) = loaded_model(models, &set.wall) {
+                for k in 0..tile.level {
+                    out.push(RenderCommand::DrawMesh {
+                        mesh: l.mesh,
+                        transform: l.transform_fit(
+                            Vec3::new(c.x, c.y, f32::from(k) * LEVEL_HEIGHT),
+                            m.yaw.to_radians(),
+                            m.scale,
+                            LEVEL_HEIGHT,
+                        ),
+                        tint: [1.0; 4],
+                        joints: None,
+                        dye: [1.0; 4],
+                    });
+                }
                 continue;
             }
             // 화면 쪽을 보는 변(+X → 면 0, -Y → 면 1) — 낮은 이웃과의 차이만큼 쌓는다.
@@ -1021,6 +1150,15 @@ pub(crate) fn build_raised(
             }
         }
     }
+}
+
+/// 데이터의 모델 칸과 올라간 모델 — 아직 안 올라갔으면 `None` (그림으로 대신 그린다).
+fn loaded_model<'a>(
+    models: Option<&'a crate::models::ModelLibrary>,
+    m: &'a Option<PropModel>,
+) -> Option<(&'a PropModel, &'a crate::models::LoadedModel)> {
+    let m = m.as_ref()?;
+    Some((m, models?.path(&m.path)?))
 }
 
 /// 아이소 — 놓은 **막힌 블록**을 한 레벨 높이의 상자로 그린다 (오브젝트 층, [`build_raised`] 와 같은 이유).
@@ -1258,6 +1396,7 @@ mod tests {
             foot: 0.0,
             light: None,
             cliff: None,
+            model: None,
         };
         assert_eq!(plan.size, Vec2::new(5.0, 4.0));
     }
@@ -1491,6 +1630,7 @@ mod tests {
             &camera(),
             0.0,
             false,
+            None,
             &mut out,
         );
         assert!(out.is_empty());
@@ -1513,6 +1653,7 @@ mod tests {
                         foot: 0.0,
                         light: None,
                         cliff: None,
+                        model: None,
                     },
                 ),
                 (
@@ -1527,6 +1668,7 @@ mod tests {
                         foot: 0.0,
                         light: None,
                         cliff: None,
+                        model: None,
                     },
                 ),
             ]),
@@ -1540,9 +1682,27 @@ mod tests {
         ]);
 
         let mut ground = Vec::new();
-        build_ground(&layer, &map(), &terrain, &camera(), 0.0, false, &mut ground);
+        build_ground(
+            &layer,
+            &map(),
+            &terrain,
+            &camera(),
+            0.0,
+            false,
+            None,
+            &mut ground,
+        );
         let mut props = Vec::new();
-        build_props(&layer, &map(), &terrain, &camera(), 0.0, false, &mut props);
+        build_props(
+            &layer,
+            &map(),
+            &terrain,
+            &camera(),
+            0.0,
+            false,
+            None,
+            &mut props,
+        );
 
         assert!(matches!(
             ground.as_slice(),
@@ -1575,6 +1735,7 @@ mod tests {
                     foot: 0.0,
                     light: Some(light),
                     cliff: None,
+                    model: None,
                 },
             )]),
             uploaded: BTreeMap::new(),
@@ -1584,7 +1745,7 @@ mod tests {
         let layer = ArtLayer::from([(TileCoord::new(32, 32), ArtId::new(2))]);
         let mut out = Vec::new();
         let cam = camera();
-        build_props(&layer, &map(), &terrain, &cam, 0.0, false, &mut out);
+        build_props(&layer, &map(), &terrain, &cam, 0.0, false, None, &mut out);
         let [
             RenderCommand::AddLight(l),
             RenderCommand::DrawSprite { pos, .. },
@@ -1673,6 +1834,7 @@ mod tests {
                     foot: 0.0,
                     light: None,
                     cliff: None,
+                    model: None,
                 },
             )]),
             uploaded: BTreeMap::new(),
@@ -1681,7 +1843,16 @@ mod tests {
         };
         let layer = ArtLayer::from([(TileCoord::new(0, 0), ArtId::new(1))]);
         let mut out = Vec::new();
-        build_ground(&layer, &map(), &terrain, &camera(), 0.0, false, &mut out);
+        build_ground(
+            &layer,
+            &map(),
+            &terrain,
+            &camera(),
+            0.0,
+            false,
+            None,
+            &mut out,
+        );
         assert!(
             out.is_empty(),
             "화면 밖 칸까지 그리면 비용이 맵 크기에 비례한다"

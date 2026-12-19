@@ -11,6 +11,10 @@
 (
     version: 1,
     name: "NPC 창",
+    transition: Some((
+        kind: Pop,
+        ms: 180,
+    )),
     widgets: [
         (
             id: "window",

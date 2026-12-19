@@ -43,6 +43,30 @@ pub(crate) struct LoadedModel {
 
 impl LoadedModel {
     /// 발밑 `pos` 에서 `heading`(월드 방향, 라디안) 을 보고 선 변환.
+    /// [`transform`](Self::transform) 에 배율을 한 번 더 곱해서 — 지형 오브젝트의 `scale`.
+    pub(crate) fn transform_scaled(&self, pos: Vec3, heading: f32, scale: f32) -> Mat4 {
+        Mat4::from_scale_rotation_translation(
+            Vec3::splat(self.scale * scale),
+            Quat::from_rotation_z(heading),
+            pos,
+        )
+    }
+
+    /// 가로는 `scale` 배, 세로는 그려지는 키가 `height`(m) 가 되게 늘이거나 줄여서 — 절벽 벽·계단 덩어리.
+    pub(crate) fn transform_fit(&self, pos: Vec3, heading: f32, scale: f32, height: f32) -> Mat4 {
+        let xy = self.scale * scale;
+        let z = if self.height > 1e-4 {
+            self.scale * height / self.height
+        } else {
+            xy
+        };
+        Mat4::from_scale_rotation_translation(
+            Vec3::new(xy, xy, z),
+            Quat::from_rotation_z(heading),
+            pos,
+        )
+    }
+
     pub(crate) fn transform(&self, pos: Vec3, heading: f32) -> Mat4 {
         Mat4::from_scale_rotation_translation(
             Vec3::splat(self.scale),
@@ -130,6 +154,8 @@ pub(crate) struct Signals {
     pub(crate) attacked: bool,
     pub(crate) hit: bool,
     pub(crate) died: bool,
+    /// 스킬을 발동했다 — 시전 동작 (모델에 `cast` 가 없으면 `attack`).
+    pub(crate) cast: bool,
 }
 
 /// 유닛 하나의 3D 동작 상태.
@@ -161,6 +187,7 @@ impl ModelAnim {
             attacked,
             hit,
             died,
+            cast,
         } = s;
         let go = |state: AnimState, this: &mut Self| {
             this.state = state;
@@ -178,11 +205,15 @@ impl ModelAnim {
             self.frozen = false;
             if attacked && model.has("attack") {
                 go(AnimState::Attack, self);
+            } else if cast && (model.has("cast") || model.has("attack")) {
+                go(AnimState::Cast, self);
             } else if hit && model.has("hit") && self.state != AnimState::Attack {
                 go(AnimState::Hit, self);
             }
-            let busy = matches!(self.state, AnimState::Attack | AnimState::Hit)
-                && self.time < model.duration(self.state);
+            let busy = matches!(
+                self.state,
+                AnimState::Attack | AnimState::Cast | AnimState::Hit
+            ) && self.time < model.duration(self.state);
             if !busy {
                 let want = if moving {
                     AnimState::Walk
@@ -195,6 +226,10 @@ impl ModelAnim {
             }
         }
         self.time += dt.as_secs_f32();
+        // 사망은 마지막 자세에 멈춘다 (시체는 진행하지 않는다).
+        if self.state == AnimState::Die {
+            self.time = self.time.min(model.duration(AnimState::Die));
+        }
     }
 
     #[cfg(test)]
@@ -424,7 +459,7 @@ mod tests {
 
     /// WorldCanvas 의 스타팅 트롤 — 있으면 동작 규칙을 실제 클립 길이로 확인한다.
     #[test]
-    fn a_model_walks_attacks_to_the_end_and_freezes_when_dead() {
+    fn a_model_walks_attacks_to_the_end_and_falls_when_dead() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../WorldCanvas/models/starter_troll.glb");
         let Ok(bytes) = std::fs::read(&path) else {
@@ -467,20 +502,20 @@ mod tests {
         let mut joints = vec![Mat4::IDENTITY; 3];
         assert_eq!(m.push_pose(&a, 0.0, &mut joints), Some(3));
         assert!(joints.len() > 3);
-        // 쓰러지면(사망 클립 없음) 그 자세에 멈춘다
-        let before = a;
-        a.step(
-            &m,
-            Signals {
-                died: true,
-                ..Signals::default()
-            },
-            dt,
-        );
-        assert_eq!(a.state(), before.state());
-        assert!(
-            (a.time - before.time).abs() < 1e-6,
-            "시체는 진행하지 않는다"
-        );
+        // 쓰러지면 사망 클립을 끝까지 틀고 마지막 자세에 멈춘다
+        let dead = Signals {
+            died: true,
+            ..Signals::default()
+        };
+        a.step(&m, dead, dt);
+        assert_eq!(a.state(), AnimState::Die);
+        let die = m.skin.as_ref().unwrap().clip_duration("die").unwrap();
+        for _ in 0..((die / 0.05).ceil() as usize + 4) {
+            a.step(&m, Signals::default(), dt);
+        }
+        let end = a;
+        a.step(&m, Signals::default(), dt);
+        assert_eq!(a.state(), AnimState::Die);
+        assert!((a.time - end.time).abs() < 1e-6, "시체는 진행하지 않는다");
     }
 }

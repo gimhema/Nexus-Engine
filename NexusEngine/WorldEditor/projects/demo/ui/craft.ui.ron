@@ -11,6 +11,10 @@
 (
     version: 1,
     name: "제작",
+    transition: Some((
+        kind: Pop,
+        ms: 180,
+    )),
     widgets: [
         (
             id: "window",
@@ -84,11 +88,21 @@
                         (
                             id: "craft",
                             anchor: Bottom,
-                            pos: (0, -8),
+                            pos: (-36, -8),
                             size: Some((64, 20)),
                             kind: Button(
                                 label: "제작",
                                 action: Craft,
+                            ),
+                        ),
+                        (
+                            id: "craft_5",
+                            anchor: Bottom,
+                            pos: (36, -8),
+                            size: Some((64, 20)),
+                            kind: Button(
+                                label: "×5",
+                                action: CraftTimes(5),
                             ),
                         ),
                     ],

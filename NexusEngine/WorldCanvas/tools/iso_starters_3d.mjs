@@ -512,6 +512,7 @@ const HUMAN = {
         l_elbow: [-1.6, 9.8, 21.2], l_hand: [3.6, 8.8, 21.8], r_elbow: [5.4, -7.8, 24.4], r_hand: [14.4, -1.8, 23.2] },
       { lx: 2.0, rx: -1.6, lean: 0.8, twist: 6, head_turn: -4, l_hand: [2.6, 9.4, 19.2], r_hand: [5.4, -9.2, 20.6] },
     ]],
+    ...reactClips(20),
   ],
 };
 
@@ -759,6 +760,7 @@ const TROLL = {
       { bob: -0.4, lx: 2.2, rx: -1.8, lean: 1.2, twist: 8, head_turn: -6, head_dip: 0.4,
         l_hand: [2.6, 11.4, 15.0], r_hand: [7.2, -10.5, 16.5] },
     ]],
+    ...reactClips(16),
   ],
 };
 
@@ -1024,6 +1026,7 @@ const DRAGONKIN = {
       { lx: 2.0, rx: -1.6, lean: 0.9, twist: 6, head_turn: -4, tail_sway: 1.2, tail_lift: 0.4,
         l_hand: [2.8, 9.8, 17.8], r_hand: [5.4, -9.4, 18.8] },
     ]],
+    ...reactClips(19),
   ],
 };
 
@@ -1066,12 +1069,14 @@ function skeleton(J) {
 
 function worldPose(bones, J, rest) {
   const W = {};
+  // 몸 전체가 넘어갔으면(fallen) 방향을 따로 잡는 뼈(엉덩이·몸통·머리·발)도 같이 기울인다.
+  const F = J.fall ? qarc(M([0, 0, 1]), M([-Math.sin(J.fall), 0, Math.cos(J.fall)])) : QI;
   for (const [name, parent, next] of bones) {
     const pos = M(J[name]);
     let rot;
-    if (name === "hips" || name === "foot_l" || name === "foot_r") rot = QI;
-    else if (name === "spine") rot = qaxis(Y_UP, J.twist);
-    else if (name === "head") rot = qaxis(Y_UP, J.headYaw);
+    if (name === "hips" || name === "foot_l" || name === "foot_r") rot = F;
+    else if (name === "spine") rot = qmul(F, qaxis(Y_UP, J.twist));
+    else if (name === "head") rot = qmul(F, qaxis(Y_UP, J.headYaw));
     else if (next) {
       const base = W[parent].rot;
       const restDir = sub(M(rest.J[next]), M(rest.J[name]));
@@ -1110,6 +1115,42 @@ function shade(hex) {
   const s = [c[0] * 0.58, c[1] * 0.6, c[2] * 0.7].map((x) => Math.round(Math.min(255, x)));
   return `#${s.map((x) => x.toString(16).padStart(2, "0")).join("")}`;
 }
+
+/// 몸 전체를 발밑을 축으로 뒤로 넘어뜨린다 — `fall`(도, 양수 = 뒤로), `drop`(아래로). 사망·피격 클립용.
+function fallen(J, f) {
+  const a = ((f.fall ?? 0) * Math.PI) / 180;
+  const d = f.drop ?? 0;
+  if (!a && !d) return J;
+  const c = Math.cos(a), s = Math.sin(a);
+  const out = {};
+  for (const [k, v] of Object.entries(J)) {
+    out[k] = Array.isArray(v) ? [v[0] * c - v[2] * s, v[1], v[0] * s + v[2] * c - d] : v;
+  }
+  out.fall = a;
+  return out;
+}
+
+/// 세 종족 공용 반응 동작 — 피격(움찔), 사망(뒤로 쓰러짐, 마지막 칸에서 멈춤), 시전(두 손을 앞으로 모아 든다).
+/// `hand` 는 그 종족의 손 높이 — 시전 자세가 몸에 맞게.
+function reactClips(hand) {
+  const up = hand + 7;
+  return [
+    ["hit", 90, false, [{ lean: -2.4, bob: -0.6, fall: 6 }, { lean: -1.4, bob: -0.3, fall: 3 }, { lean: -0.4 }]],
+    ["die", 130, false, [
+      { lean: -2.0, bob: -0.8, fall: 10 },
+      { lean: -2.6, bob: -2.0, fall: 34, ll: 1.5 },
+      { lean: -2.0, bob: -3.0, fall: 62, rl: 2.0 },
+      { lean: -1.0, bob: -3.4, fall: 86, drop: 1.0 },
+    ]],
+    ["cast", 120, false, [
+      { bob: -0.4, lean: -0.6, l_elbow: [2.0, 8.6, hand + 3], l_hand: [4.0, 7.0, hand + 1], r_elbow: [2.0, -8.6, hand + 3], r_hand: [4.0, -7.0, hand + 1] },
+      { bob: 0.4, lean: 1.2, l_elbow: [4.4, 7.8, up - 2], l_hand: [9.0, 4.2, up], r_elbow: [4.4, -7.8, up - 2], r_hand: [9.0, -4.2, up] },
+      { bob: 0.6, lean: 1.8, l_elbow: [5.2, 7.0, up - 1], l_hand: [10.2, 3.2, up + 1], r_elbow: [5.2, -7.0, up - 1], r_hand: [10.2, -3.2, up + 1] },
+      { bob: 0.2, lean: 0.8, l_hand: [5.0, 7.6, hand + 2], r_hand: [5.0, -7.6, hand + 2] },
+    ]],
+  ];
+}
+const REACT_CLIPS = true;
 
 /// `pieces` 의 도형으로 모델 원본 하나 — 뼈대는 늘 전부(관절 번호가 파일마다 같도록), 애니메이션은 `withClips` 일 때만.
 function modelRon(spec, pieces, { title, withClips, toned }) {
@@ -1168,9 +1209,10 @@ function modelRon(spec, pieces, { title, withClips, toned }) {
   if (withClips) {
     L.push("    animations: [");
     for (const [clip, ms, loop, frames] of spec.clips) {
-      const keys = frames.map((f) => localKeys(bones, worldPose(bones, spec.pose(f).J, rest), R));
+      const keys = frames.map((f) => localKeys(bones, worldPose(bones, fallen(spec.pose(f).J, f), rest), R));
       const times = frames.map((_, i) => (i * ms) / 1000);
-      keys.push(loop ? keys[0] : localKeys(bones, R, R));
+      // 되풀이는 첫 칸으로, 한 번 재생은 쉬는 자세로 돌아온다 — 사망만 마지막 자세에 멈춘다(시체).
+      keys.push(loop ? keys[0] : clip === "die" ? keys[keys.length - 1] : localKeys(bones, R, R));
       times.push((frames.length * ms) / 1000);
       L.push(`        (name: ${q(clip)}, tracks: [`);
       for (const [b] of bones) {

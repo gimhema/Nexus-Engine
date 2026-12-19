@@ -187,12 +187,16 @@ pub(crate) struct UiActions {
     pub(crate) toggle_craft: bool,
     /// 단축키 스킬 (숫자키 1~9, 플레이 중) — 1부터 센다.
     pub(crate) skill_key: Option<usize>,
+    /// Shift 를 누른 채 숫자키 — 스마트 시전 (겨누지 않고 커서 자리로 바로).
+    pub(crate) smart_cast: bool,
     /// 횡스크롤 키보드 (플레이 중) — 걷기(←/→, A/D) · 사다리(↑/↓, W/S) 는 -1·0·1, 점프(Space·Alt)는 이번에 눌렸나.
     pub(crate) side_walk: i8,
     pub(crate) side_climb: i8,
     pub(crate) side_jump: bool,
     /// 플레이 중 줌 단계 (휠 노치 · +/- 키, 양수 = 확대). 플레이 카메라가 배율 단계로 바꾼다.
     pub(crate) play_zoom: f32,
+    /// 플레이 중 휠 노치 (양수 = 위로) — 포인터 아래 화면 목록이 넘치면 그것을 굴리고, 아니면 줌.
+    pub(crate) play_wheel: f32,
     /// A 키 — 논타겟 기본 공격 (근거리 = 둘레 휘두르기, 원거리 = 커서 쪽 투사체).
     pub(crate) basic_attack: bool,
     /// 커서 칸의 블록을 친다 (Q) · 블록을 놓는다 (E) · 놓을 통과 속성을 바꾼다 (R).
@@ -1257,6 +1261,7 @@ fn shortcuts(ui: &mut egui::Ui, model: &UiModel<'_>, actions: &mut UiActions) {
             ];
             if let Some(n) = DIGITS.iter().position(|k| i.key_pressed(*k)) {
                 actions.skill_key = Some(n + 1);
+                actions.smart_cast = i.modifiers.shift;
             }
             if !typing {
                 if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
@@ -2686,7 +2691,7 @@ fn viewport(
             });
             if notches.abs() > f32::EPSILON && model.play.is_some() {
                 // 플레이 중에는 고정 배율 단계로 — 플레이 카메라가 매 프레임 배율을 다시 잡는다.
-                actions.play_zoom += notches;
+                actions.play_wheel += notches;
             } else if notches.abs() > f32::EPSILON {
                 let local = Vec2::new((pos.x - rect.min.x) * ppp, (pos.y - rect.min.y) * ppp);
                 camera.zoom_at(notches, local);

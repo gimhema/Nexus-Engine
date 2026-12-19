@@ -413,6 +413,26 @@ impl ScreenEditor {
                 ui.add(egui::TextEdit::singleline(&mut screen.name).desired_width(150.0));
             });
             on_open_fields(ui, &mut screen.on_open, &self.scripts);
+            // 열릴 때 전환 효과 (UI 7단계)
+            ui.horizontal(|ui| {
+                let mut on = screen.transition.is_some();
+                if ui.checkbox(&mut on, "열릴 때 전환").changed() {
+                    screen.transition = on.then_some(crate::screen::Transition {
+                        kind: crate::screen::TransitionKind::Fade,
+                        ms: 180,
+                    });
+                }
+                if let Some(tr) = screen.transition.as_mut() {
+                    for k in crate::screen::TransitionKind::ALL {
+                        ui.selectable_value(&mut tr.kind, k, k.label());
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut tr.ms)
+                            .range(30..=2000)
+                            .suffix(" ms"),
+                    );
+                }
+            });
         }
         ui.horizontal(|ui| {
             ui.add(
@@ -488,6 +508,12 @@ impl ScreenEditor {
                 ("+ 플레이어 모습", WidgetKind::PlayerPreview),
                 ("+ 레시피 아이콘", WidgetKind::RecipeIcon),
                 ("+ 미니맵", WidgetKind::Minimap { range: 30.0 }),
+                (
+                    "+ 부품",
+                    WidgetKind::Part {
+                        screen: String::from("parts/"),
+                    },
+                ),
                 (
                     "+ 고른 칸 아이콘",
                     WidgetKind::PickedIcon {
@@ -681,6 +707,48 @@ impl ScreenEditor {
                 });
 
             kind_fields(ui, &mut w.kind, &self.images, &self.scripts);
+
+            // 자동 정렬 (UI 5단계) — 자식을 차례로 늘어놓는다
+            let mut on = w.stack.is_some();
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut on, "자식 자동 정렬").changed() {
+                    w.stack = on.then_some(crate::screen::Stack {
+                        dir: crate::screen::StackDir::Row,
+                        gap: 4,
+                        pad: 0,
+                        align: crate::screen::StackAlign::Start,
+                    });
+                }
+                if let Some(st) = w.stack.as_mut() {
+                    use crate::screen::{StackAlign, StackDir};
+                    ui.selectable_value(&mut st.dir, StackDir::Row, "가로");
+                    ui.selectable_value(&mut st.dir, StackDir::Column, "세로");
+                    ui.add(
+                        egui::DragValue::new(&mut st.gap)
+                            .range(-50..=200)
+                            .prefix("간격 "),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut st.pad)
+                            .range(0..=200)
+                            .prefix("여백 "),
+                    );
+                    egui::ComboBox::from_id_salt("stack_align")
+                        .selected_text(match st.align {
+                            StackAlign::Start => "앞 맞춤",
+                            StackAlign::Center => "가운데",
+                            StackAlign::End => "끝 맞춤",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut st.align, StackAlign::Start, "앞 맞춤");
+                            ui.selectable_value(&mut st.align, StackAlign::Center, "가운데");
+                            ui.selectable_value(&mut st.align, StackAlign::End, "끝 맞춤");
+                        });
+                }
+            });
+            if w.stack.is_some() {
+                ui.weak("자식의 앵커는 무시하고, 위치는 제자리에서 더 미는 양이 됩니다. 숨은 자식은 자리를 비웁니다.");
+            }
 
             // 부모 바꾸기 — 자기 자손은 고를 수 없다 (트리가 끊긴다).
             egui::ComboBox::from_label("부모")
@@ -1478,6 +1546,13 @@ fn kind_fields(
         WidgetKind::RecipeIcon => {
             ui.weak("제작 창에서 고른 레시피의 결과물 아이콘을 크게 그립니다.");
         }
+        WidgetKind::Part { screen } => {
+            ui.horizontal(|ui| {
+                ui.label("부품 화면");
+                ui.text_edit_singleline(screen);
+            });
+            ui.weak("ui/parts/<이름>.ui.ron 을 \"parts/<이름>\" 으로. 그 화면의 위젯들이 이 사각형 안에 그려지고, 원본을 고치면 쓰는 곳이 모두 바뀝니다.");
+        }
         WidgetKind::Minimap { range } => {
             ui.horizontal(|ui| {
                 ui.label("보이는 거리 (m)");
@@ -1541,6 +1616,7 @@ fn kind_fields(
                 Action::Begin,
                 Action::BagTab(crate::screen::BagTab::Consumable),
                 Action::Craft,
+                Action::CraftTimes(5),
                 Action::HandCraft,
                 Action::None,
             ];
@@ -2021,6 +2097,7 @@ mod tests {
             version: 1,
             name: String::from("x"),
             on_open: None,
+            transition: None,
             widgets,
         };
         ScreenEditor {

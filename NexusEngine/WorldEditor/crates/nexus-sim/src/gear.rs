@@ -31,7 +31,8 @@
 //! # 인챈트 — [`Intent::Enchant`](crate::Intent::Enchant)
 //!
 //! 인챈트 표([`EnchantDef`])의 `scroll` 아이템(소모품 가방의 재료)을 장비에 쓴다 — NPC 가 필요 없다.
-//! `slots` 가 비어 있지 않으면 그 장비 자리에만. 이미 인챈트가 있으면 **덮어쓴다**. 주문서 하나가 사라진다.
+//! `slots` 가 비어 있지 않으면 그 장비 자리에만. **소켓**([`SocketRule`] — 강화가 오를수록 칸이 열린다)의
+//! 빈 칸에 넣고, 다 찼으면 마지막 칸을 **덮어쓴다**. 같은 인챈트는 두 번 붙지 않는다. 주문서 하나가 사라진다.
 //!
 //! [`ItemExtra`]: crate::ItemExtra
 //! [`ItemStack`]: crate::ItemStack
@@ -111,6 +112,8 @@ pub struct EnhanceDef {
     pub attack_per_level: u32,
     /// 기본 방어가 있는 장비가 한 단계마다 얻는 방어.
     pub defense_per_level: u32,
+    /// 보호 주문서 — 지니고 있으면 내려가거나 부서질 실패에서 한 장을 쓰고 장비를 지킨다.
+    pub protect: Option<ItemId>,
 }
 
 /// 강화·인챈트할 장비가 어디 있나.
@@ -132,6 +135,8 @@ pub enum EnhanceOutcome {
     Dropped,
     /// 실패 — 장비가 부서졌다.
     Destroyed,
+    /// 실패했지만 보호 주문서가 막았다 — 그대로 (주문서 한 장을 썼다).
+    Protected,
 }
 
 /// 장비 규칙 표.
@@ -140,8 +145,32 @@ pub(crate) struct Gear {
     pub(crate) powers: HashMap<ItemId, GearPower>,
     pub(crate) enchants: HashMap<EnchantId, EnchantDef>,
     pub(crate) enhance: Option<EnhanceDef>,
+    pub(crate) sockets: SocketRule,
     /// 발동 효과를 적용하는 중 — 그 피해가 다시 발동을 부르지 않게.
     pub(crate) in_proc: bool,
+}
+
+/// 인챈트 소켓 수 — `base` 칸에서 시작해 강화 `every` 단계마다 한 칸씩 (최대 [`crate::item::MAX_SOCKETS`]).
+/// `every` 가 0 이면 늘지 않는다. 기본값은 한 칸 (예전 동작).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketRule {
+    pub base: u8,
+    pub every: u8,
+}
+
+impl Default for SocketRule {
+    fn default() -> Self {
+        Self { base: 1, every: 0 }
+    }
+}
+
+impl SocketRule {
+    /// 강화 `enhance` 인 장비가 쓸 수 있는 소켓 수.
+    #[must_use]
+    pub fn open(self, enhance: u8) -> usize {
+        let more = enhance.checked_div(self.every).unwrap_or(0);
+        usize::from(self.base.saturating_add(more)).clamp(1, crate::item::MAX_SOCKETS)
+    }
 }
 
 /// 장착한 장비들이 더하는 것 — `refresh_stats` 가 쓴다.
@@ -162,6 +191,17 @@ impl SimWorld {
     /// 인챈트 (설정 작업).
     pub fn define_enchant(&mut self, id: EnchantId, def: EnchantDef) {
         self.gear.enchants.insert(id, def);
+    }
+
+    /// 인챈트 소켓 규칙 (설정 작업).
+    pub fn set_sockets(&mut self, rule: SocketRule) {
+        self.gear.sockets = rule;
+    }
+
+    /// 장비가 쓸 수 있는 인챈트 소켓 수 — 화면이 빈 칸을 보여 줄 때.
+    #[must_use]
+    pub fn open_sockets(&self, extra: ItemExtra) -> usize {
+        self.gear.sockets.open(extra.enhance)
     }
 
     /// 강화 표 (설정 작업).
@@ -234,8 +274,8 @@ impl SimWorld {
             t.defense = t.defense.saturating_add(d);
             let powers = self.gear.powers.get(&item).into_iter().chain(
                 extra
-                    .enchant
-                    .and_then(|e| self.gear.enchants.get(&e))
+                    .enchants()
+                    .filter_map(|e| self.gear.enchants.get(&e))
                     .map(|e| &e.power),
             );
             for p in powers {
@@ -258,7 +298,7 @@ impl SimWorld {
             if let Some(p) = self.gear.powers.get(&item) {
                 out.extend(p.procs.iter().map(|x| (item, *x)));
             }
-            if let Some(e) = extra.enchant.and_then(|e| self.gear.enchants.get(&e)) {
+            for e in extra.enchants().filter_map(|e| self.gear.enchants.get(&e)) {
                 out.extend(e.power.procs.iter().map(|x| (item, *x)));
             }
         }
@@ -396,10 +436,26 @@ impl SimWorld {
         let (outcome, level) = if roll < step.chance_per_mille.min(1000) {
             (EnhanceOutcome::Success, extra.enhance.saturating_add(1))
         } else {
-            match step.fail {
-                EnhanceFail::Keep => (EnhanceOutcome::Kept, extra.enhance),
-                EnhanceFail::Down => (EnhanceOutcome::Dropped, extra.enhance.saturating_sub(1)),
-                EnhanceFail::Destroy => (EnhanceOutcome::Destroyed, 0),
+            let protect = self
+                .gear
+                .enhance
+                .as_ref()
+                .and_then(|e| e.protect)
+                .filter(|_| step.fail != EnhanceFail::Keep)
+                .filter(|&p| self.unit(unit).is_some_and(|u| Self::carried(u, p) > 0));
+            if let Some(p) = protect {
+                if let (Some(bag), Some(u)) =
+                    (self.item_def(p).map(|d| d.bag()), self.unit_mut(unit))
+                {
+                    u.inventory.bag_mut(bag).remove_plain(p, 1);
+                }
+                (EnhanceOutcome::Protected, extra.enhance)
+            } else {
+                match step.fail {
+                    EnhanceFail::Keep => (EnhanceOutcome::Kept, extra.enhance),
+                    EnhanceFail::Down => (EnhanceOutcome::Dropped, extra.enhance.saturating_sub(1)),
+                    EnhanceFail::Destroy => (EnhanceOutcome::Destroyed, 0),
+                }
             }
         };
         // 재료를 뺀 뒤 칸 번호가 바뀌지 않았는지 — 재료가 같은 장비였으면 가방 칸이 비었을 수 있다
@@ -456,19 +512,23 @@ impl SimWorld {
         if !def.slots.is_empty() && !def.slots.contains(&slot) {
             return Err(Rejection::NotEnchantable);
         }
+        // 같은 인챈트는 겹치지 않는다. 빈 소켓(강화로 열린 칸 안)에 넣고, 다 찼으면 마지막 칸을 덮어쓴다.
+        if extra.enchants().any(|e| e == enchant) {
+            return Err(Rejection::NotEnchantable);
+        }
+        let open = self.gear.sockets.open(extra.enhance);
+        let socket = extra.enchants[..open]
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(open - 1);
+        let mut enchants = extra.enchants;
+        enchants[socket] = Some(enchant);
         if let Some(u) = self.unit_mut(unit) {
             u.inventory
                 .bag_mut(BagKind::Consumable)
                 .take_one(usize::from(scroll));
         }
-        self.set_gear(
-            unit,
-            at,
-            Some(ItemExtra {
-                enchant: Some(enchant),
-                ..extra
-            }),
-        );
+        self.set_gear(unit, at, Some(ItemExtra { enchants, ..extra }));
         events.push(Event::Enchanted {
             unit,
             item,
@@ -497,6 +557,7 @@ mod tests {
     const SWORD: ItemId = ItemId(1101);
     const STONE: ItemId = ItemId(930);
     const SCROLL: ItemId = ItemId(940);
+    const WARD: ItemId = ItemId(941);
     const FIRE: EnchantId = EnchantId(1);
     const HIT: SkillId = SkillId(1);
 
@@ -542,6 +603,7 @@ mod tests {
             ],
             attack_per_level: 3,
             defense_per_level: 1,
+            protect: Some(WARD),
         }));
         w.define_enchant(
             FIRE,
@@ -677,6 +739,54 @@ mod tests {
     }
 
     /// 실패 규칙 — 파괴면 장비가 사라진다.
+    /// 보호 주문서를 지니면 부서질 실패에서 한 장을 쓰고 장비가 남는다.
+    #[test]
+    fn a_ward_scroll_saves_the_item_from_breaking() {
+        let (mut auth, me, smith) = forge(0, EnhanceFail::Destroy);
+        auth.world_mut().define_item(
+            WARD,
+            ItemDef {
+                kind: ItemKind::Material,
+                max_stack: 99,
+            },
+        );
+        assert!(auth.world_mut().give_item(me, WARD, 1));
+        let up = Intent::Enhance {
+            unit: me,
+            npc: smith,
+            target: GearRef::Bag(0),
+        };
+        run(&mut auth, up); // +0 → +1 (100%)
+        let ev = run(&mut auth, up);
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            Event::Enhanced {
+                outcome: EnhanceOutcome::Protected,
+                level: 1,
+                ..
+            }
+        )));
+        let u = auth.world().unit(me).unwrap();
+        assert!(
+            u.inventory().bag(BagKind::Equipment).get(0).is_some(),
+            "장비가 남았다"
+        );
+        assert_eq!(
+            u.inventory().bag(BagKind::Consumable).count_of(WARD),
+            0,
+            "주문서는 썼다"
+        );
+        // 주문서가 없으면 이번엔 부서진다
+        let ev = run(&mut auth, up);
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            Event::Enhanced {
+                outcome: EnhanceOutcome::Destroyed,
+                ..
+            }
+        )));
+    }
+
     #[test]
     fn a_failed_step_can_destroy_the_item() {
         let (mut auth, me, smith) = forge(0, EnhanceFail::Destroy);
@@ -696,6 +806,112 @@ mod tests {
         )));
         let u = auth.world().unit(me).unwrap();
         assert!(u.inventory().bag(BagKind::Equipment).get(0).is_none());
+    }
+
+    /// 소켓이 둘이면 서로 다른 인챈트 둘이 붙고, 같은 것은 거절, 다 차면 마지막 칸을 덮어쓴다.
+    #[test]
+    fn sockets_hold_different_enchants_and_refuse_a_duplicate() {
+        const ICE: EnchantId = EnchantId(2);
+        const ICE_SCROLL: ItemId = ItemId(942);
+        const WIND: EnchantId = EnchantId(3);
+        const WIND_SCROLL: ItemId = ItemId(943);
+        let (mut auth, me, _) = forge(1000, EnhanceFail::Keep);
+        {
+            let w = auth.world_mut();
+            w.set_sockets(SocketRule { base: 2, every: 0 });
+            for (id, scroll) in [(ICE, ICE_SCROLL), (WIND, WIND_SCROLL)] {
+                w.define_item(
+                    scroll,
+                    ItemDef {
+                        kind: ItemKind::Material,
+                        max_stack: 9,
+                    },
+                );
+                w.define_enchant(
+                    id,
+                    EnchantDef {
+                        scroll: Some(scroll),
+                        slots: Vec::new(),
+                        power: GearPower::default(),
+                    },
+                );
+            }
+            assert!(w.give_item(me, ICE_SCROLL, 1));
+            assert!(w.give_item(me, SCROLL, 1));
+            assert!(w.give_item(me, WIND_SCROLL, 1));
+        }
+        let slot_of = |auth: &LocalAuthority, item: ItemId| {
+            let bag = auth
+                .world()
+                .unit(me)
+                .unwrap()
+                .inventory()
+                .bag(BagKind::Consumable);
+            (0..crate::item::BAG_SLOTS)
+                .find(|&i| bag.get(i).is_some_and(|s| s.item == item))
+                .map(|i| u16::try_from(i).unwrap())
+        };
+        let enchants = |auth: &LocalAuthority| {
+            auth.world()
+                .unit(me)
+                .unwrap()
+                .inventory()
+                .bag(BagKind::Equipment)
+                .get(0)
+                .unwrap()
+                .extra
+                .enchants
+        };
+        for scroll in [SCROLL, ICE_SCROLL] {
+            let s = slot_of(&auth, scroll).unwrap();
+            run(
+                &mut auth,
+                Intent::Enchant {
+                    unit: me,
+                    scroll: s,
+                    target: GearRef::Bag(0),
+                },
+            );
+        }
+        assert_eq!(enchants(&auth)[..2], [Some(FIRE), Some(ICE)]);
+        // 같은 불꽃을 또 — 거절 (남은 주문서도 그대로)
+        let s = slot_of(&auth, SCROLL).unwrap();
+        let ev = run(
+            &mut auth,
+            Intent::Enchant {
+                unit: me,
+                scroll: s,
+                target: GearRef::Bag(0),
+            },
+        );
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            Event::Rejected {
+                reason: Rejection::NotEnchantable,
+                ..
+            }
+        )));
+        // 두 칸이 다 찼다 — 바람은 마지막 칸(얼음)을 덮어쓴다
+        let s = slot_of(&auth, WIND_SCROLL).unwrap();
+        run(
+            &mut auth,
+            Intent::Enchant {
+                unit: me,
+                scroll: s,
+                target: GearRef::Bag(0),
+            },
+        );
+        assert_eq!(enchants(&auth)[..2], [Some(FIRE), Some(WIND)]);
+    }
+
+    #[test]
+    fn socket_count_grows_with_enhancement() {
+        let r = SocketRule { base: 1, every: 3 };
+        assert_eq!(
+            (r.open(0), r.open(2), r.open(3), r.open(6), r.open(9)),
+            (1, 1, 2, 3, 3)
+        );
+        assert_eq!(SocketRule::default().open(9), 1, "기본은 한 칸");
     }
 
     /// 인챈트 — 주문서를 쓰면 그 장비에 붙고(주문서 하나 사라짐), 장착하면 공격 +5 와 적중 시 추가 피해가 발동한다.
@@ -726,7 +942,7 @@ mod tests {
                 .get(0)
                 .unwrap()
                 .extra
-                .enchant,
+                .enchants[0],
             Some(FIRE)
         );
         let before = u.attack();

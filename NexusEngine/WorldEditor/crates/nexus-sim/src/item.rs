@@ -128,11 +128,27 @@ pub struct EnchantId(pub u16);
 pub struct ItemExtra {
     /// 강화 수치 (+0, +1, …).
     pub enhance: u8,
-    /// 붙은 인챈트 — 하나만. 새로 바르면 덮어쓴다.
-    pub enchant: Option<EnchantId>,
+    /// 인챈트 소켓 — 앞에서부터 채운다. 쓸 수 있는 칸 수는 강화 단계가 정한다 (`crate::gear::SocketRule`).
+    pub enchants: [Option<EnchantId>; MAX_SOCKETS],
 }
 
+/// 장비 하나의 인챈트 소켓 최대 수.
+pub const MAX_SOCKETS: usize = 3;
+
 impl ItemExtra {
+    /// 붙은 인챈트들 (소켓 순서).
+    pub fn enchants(self) -> impl Iterator<Item = EnchantId> {
+        self.enchants.into_iter().flatten()
+    }
+
+    /// 인챈트 하나만 붙은 상태 — 예전 모양(소켓 하나)을 만들 때.
+    #[must_use]
+    pub fn with_enchant(enhance: u8, enchant: Option<EnchantId>) -> Self {
+        let mut enchants = [None; MAX_SOCKETS];
+        enchants[0] = enchant;
+        Self { enhance, enchants }
+    }
+
     /// 강화도 인챈트도 없다.
     #[must_use]
     pub fn is_plain(self) -> bool {

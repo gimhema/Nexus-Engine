@@ -3995,6 +3995,16 @@
             orientation: 3.1415927,
         ),
         (
+            name: "고블린 정찰병",
+            kind: Monster,
+            actor: 160,
+            pos: (14.142, -11.314),
+            size: 0.8,
+            orientation: 3.1415927,
+            count: 2,
+            radius: 2.0,
+        ),
+        (
             name: "슬라임",
             kind: Monster,
             actor: 0,

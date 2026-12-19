@@ -11,6 +11,10 @@
 (
     version: 1,
     name: "캐릭터 창",
+    transition: Some((
+        kind: Slide,
+        ms: 180,
+    )),
     widgets: [
         (
             id: "window",

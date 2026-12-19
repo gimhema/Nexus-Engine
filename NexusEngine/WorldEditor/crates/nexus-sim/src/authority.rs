@@ -319,6 +319,8 @@ pub enum Rejection {
     NotGatherable,
     /// 다 캐서 시든 채집물 — 다시 자랄 때까지.
     Depleted,
+    /// 이 채집물을 캐는 데 필요한 도구가 없다 (`GatherDef::tool`).
+    NeedTool(crate::item::ItemId),
     /// 더 강화할 수 없다 — 강화 표의 마지막 단계 (`crate::gear`).
     MaxEnhance,
     /// 그 장비 자리에는 바를 수 없는 인챈트.

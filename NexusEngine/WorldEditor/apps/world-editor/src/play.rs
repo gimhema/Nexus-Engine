@@ -47,6 +47,10 @@ const BIAS_SPRITE: f32 = 3.0 * DEPTH_LAYER;
 const BIAS_BAR: f32 = 2.0 * DEPTH_LAYER;
 /// 스킬 조준 마커 (표시 층) — 체력 막대 아래.
 const BIAS_AIM: f32 = DEPTH_LAYER;
+/// 발밑 둥근 그림자 — 지형 그림 위, 경로·아이템 아래. 폭(m)과 색.
+const BIAS_SHADOW: f32 = 1.5 * DEPTH_LAYER;
+const SHADOW_WIDTH: f32 = 1.5;
+const SHADOW_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.85];
 
 /// HUD 기록 창에 넘길 최근 줄 수.
 const LOG_ROWS: usize = 8;
@@ -2053,6 +2057,51 @@ impl PlaySession {
         let range_ring = [1.0, 1.0, 1.0, 0.45];
         crate::push_ring_at(me, def.range, thin, z, BIAS_AIM, range_ring, out);
         match def.aim {
+            // 부채꼴 — 반지름·각도 그대로 (채움은 가는 부채 조각들, 테두리는 두 변 + 호)
+            Aim::Direction if matches!(def.area, Area::Cone { .. }) => {
+                let Area::Cone { radius, angle } = def.area else {
+                    return;
+                };
+                let dir = (at - me).normalize_or(Vec2::X);
+                let base = dir.y.atan2(dir.x);
+                let fill = [0.95, 0.65, 0.35, 0.22];
+                let edge = [1.0, 0.80, 0.50, 0.95];
+                let steps = 16;
+                let ray = |k: usize| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let a = base - angle * 0.5 + angle * k as f32 / steps as f32;
+                    Vec2::new(a.cos(), a.sin())
+                };
+                #[allow(clippy::cast_precision_loss)]
+                let slice = (radius * angle / steps as f32).max(thin);
+                for k in 0..steps {
+                    let mid = (ray(k) + ray(k + 1)).normalize_or(dir);
+                    out.push(RenderCommand::DrawRect {
+                        center: me + mid * (radius * 0.5),
+                        size: Vec2::new(radius, slice * 0.5),
+                        rotation: mid.y.atan2(mid.x),
+                        z,
+                        depth_bias: BIAS_AIM,
+                        color: fill,
+                        uv: nexus_render::UvRect::FULL,
+                        texture: nexus_render::TextureId::WHITE,
+                    });
+                }
+                let bias = BIAS_AIM + nexus_render::DEPTH_LAYER;
+                crate::push_segment_at(me, me + ray(0) * radius, thin, z, bias, edge, out);
+                crate::push_segment_at(me, me + ray(steps) * radius, thin, z, bias, edge, out);
+                for k in 0..steps {
+                    crate::push_segment_at(
+                        me + ray(k) * radius,
+                        me + ray(k + 1) * radius,
+                        thin,
+                        z,
+                        bias,
+                        edge,
+                        out,
+                    );
+                }
+            }
             Aim::Direction => {
                 let dir = (at - me).normalize_or(Vec2::X);
                 let width = match def.area {
@@ -3245,13 +3294,34 @@ impl PlaySession {
     }
 
     /// 고른 레시피를 한 번 만든다 — 판정은 권한자가 한다 (모자라면 거절 이벤트).
-    pub(crate) fn craft_selected(&mut self) {
+    /// 고른 레시피를 `times` 번 만든다 — 몇 번 되는지는 권한자가 재료·수수료를 보고 정한다.
+    pub(crate) fn craft_selected(&mut self, times: u32) {
         let Some((craft, recipes)) = self.craft_table() else {
             return;
         };
         if self.craft_pick >= recipes.len() {
             return;
         }
+        // 여러 번이면 재료·수수료가 되는 만큼으로 줄인다 (권한자는 모자라면 통째로 거절한다).
+        let times = if times > 1 {
+            let r = &recipes[self.craft_pick];
+            let wallet = self.world().unit(self.player).map(|u| u.wallet().clone());
+            let by_items = r
+                .inputs
+                .iter()
+                .map(|&(item, n)| self.carried(item) / n.max(1))
+                .min()
+                .unwrap_or(times);
+            let by_fee = r.fee.map_or(u64::from(times), |f| {
+                wallet.map_or(0, |w| w.get(f.currency)) / u64::from(f.amount.max(1))
+            });
+            times
+                .min(by_items)
+                .min(u32::try_from(by_fee).unwrap_or(u32::MAX))
+                .max(1)
+        } else {
+            1
+        };
         let recipe = u16::try_from(self.craft_pick).unwrap_or(u16::MAX);
         if self.hand_craft.is_some() {
             // 손 제작 — NPC 자리에 자기 자신
@@ -3260,14 +3330,14 @@ impl PlaySession {
                 npc: self.player,
                 craft,
                 recipe,
-                times: 1,
+                times,
             });
             return;
         }
         self.trade(TradeAction::Craft {
             craft,
             recipe,
-            times: 1,
+            times,
         });
     }
 
@@ -3310,6 +3380,7 @@ impl PlaySession {
         };
         ListValues {
             log,
+            scroll: Vec::new(),
             tracker,
             equipment: self
                 .equipped_lines()
@@ -3475,6 +3546,21 @@ impl PlaySession {
     ///
     /// 쿨타임·MP 는 **누르는 순간** 확인해 이유를 기록에 남긴다 — 예약해 두고 조용히 기다리면
     /// 눌렀는데 왜 안 나가는지 알 수 없다. 이때 하던 주문은 그대로 둔다.
+    /// 스마트 시전 (Shift + 숫자키) — 땅을 겨누는 스킬이면 겨누지 않고 **지금 커서 자리로** 바로 쓴다.
+    /// 커서가 화면 밖이거나 대상·즉발 스킬이면 보통 [`Self::use_skill`] 과 같다.
+    pub(crate) fn use_skill_now(&mut self, key: usize) {
+        if let Ok((_, skill)) = self.plan_skill(key)
+            && let Some(def) = self.world().effective_skill(self.player, skill)
+            && matches!(def.aim, nexus_sim::Aim::Point | nexus_sim::Aim::Direction)
+            && let Some(cursor) = self.cursor
+        {
+            self.aiming = None;
+            self.cast_at(skill, cursor);
+            return;
+        }
+        self.use_skill(key);
+    }
+
     pub(crate) fn use_skill(&mut self, key: usize) {
         // 땅을 겨누는 스킬(장판·직선)은 조준부터 — 같은 키를 다시 누르면 그만둔다.
         if let Ok((_, skill)) = self.plan_skill(key)
@@ -3722,6 +3808,7 @@ impl PlaySession {
                     attacked: cue.attacked,
                     hit: cue.hit,
                     died: cue.died,
+                    cast: cue.cast,
                 },
                 dt,
             );
@@ -4164,6 +4251,9 @@ impl PlaySession {
                     }
                     nexus_sim::EnhanceOutcome::Destroyed => {
                         format!("강화 실패 — {name} 이(가) 부서졌다")
+                    }
+                    nexus_sim::EnhanceOutcome::Protected => {
+                        format!("강화 실패 — 보호 주문서가 {name} +{level} 을(를) 지켰다")
                     }
                 }
             }
@@ -4710,6 +4800,36 @@ impl PlaySession {
     }
 
     /// 오브젝트 층 — 유닛 스프라이트.
+    /// 발밑 둥근 그림자 (지면 층) — 살아 있는 유닛마다 부드러운 원 하나. 그림자 맵 없이 싸게
+    /// 땅에 붙어 선 느낌을 준다(저사양). 횡스크롤은 정면 시점이라 그리지 않는다.
+    pub(crate) fn build_shadows(
+        &self,
+        texture: nexus_render::TextureId,
+        alpha: f32,
+        out: &mut Vec<RenderCommand>,
+    ) {
+        if self.view.side_facing() {
+            return;
+        }
+        for (_, u) in self.world().units() {
+            if !u.is_alive() {
+                continue;
+            }
+            let at = u.render_pos(alpha);
+            let w = SHADOW_WIDTH;
+            out.push(RenderCommand::DrawRect {
+                center: at,
+                size: Vec2::new(w, w * 0.62),
+                rotation: 0.0,
+                z: self.ground_z(at),
+                depth_bias: BIAS_SHADOW,
+                color: SHADOW_COLOR,
+                uv: nexus_render::UvRect::FULL,
+                texture,
+            });
+        }
+    }
+
     pub(crate) fn build_objects(
         &self,
         alpha: f32,
@@ -4897,6 +5017,39 @@ impl PlaySession {
                     effect,
                     at,
                     unit: Some(target),
+                    heading,
+                    diameter: None,
+                    born: now,
+                    turn: 0.0,
+                });
+            }
+            // 스킬 밖 이벤트 — 쓰러짐은 그 자리 바닥에, 레벨업·강화는 유닛을 따라간다.
+            Event::Died { unit, .. }
+            | Event::LeveledUp { unit, .. }
+            | Event::Enhanced { unit, .. } => {
+                let ev = self.data.event_fx();
+                let (effect, follow) = match *event {
+                    Event::Died { .. } => (ev.death, false),
+                    Event::LeveledUp { .. } => (ev.level_up, true),
+                    Event::Enhanced { outcome, .. } => (
+                        if outcome == nexus_sim::EnhanceOutcome::Success {
+                            ev.enhanced
+                        } else {
+                            ev.enhance_failed
+                        },
+                        true,
+                    ),
+                    _ => (None, false),
+                };
+                let Some(effect) = effect else { return };
+                let Some(u) = self.world().unit(unit) else {
+                    return;
+                };
+                let (at, heading) = (u.pos(), u.heading());
+                self.effects.spawn(crate::fx::Active {
+                    effect,
+                    at,
+                    unit: follow.then_some(unit),
                     heading,
                     diameter: None,
                     born: now,
@@ -5122,6 +5275,8 @@ struct AnimCue {
     /// 공격에 맞았다.
     hit: bool,
     died: bool,
+    /// 스킬을 발동했다 (시전 동작 — 같은 tick 에 피해를 주었으면 공격 동작이 이긴다).
+    cast: bool,
 }
 
 impl AnimCue {
@@ -5136,6 +5291,7 @@ impl AnimCue {
                     cues.entry(target).or_default().hit = true;
                 }
                 Event::Died { unit, .. } => cues.entry(unit).or_default().died = true,
+                Event::SkillUsed { unit, .. } => cues.entry(unit).or_default().cast = true,
                 _ => {}
             }
         }
@@ -5178,12 +5334,16 @@ fn next_anim(
         if cue.attacked && has(AnimState::Attack) {
             // 연속 공격은 처음부터 다시 — 같은 상태여도 리셋한다.
             animator.play(AnimState::Attack);
+        } else if cue.cast && has(AnimState::Cast) {
+            animator.play(AnimState::Cast);
         } else if cue.hit && has(AnimState::Hit) && animator.state() != AnimState::Attack {
             // 휘두르는 중에 맞아도 공격 동작은 끊지 않는다.
             animator.play(AnimState::Hit);
         }
-        let busy =
-            matches!(animator.state(), AnimState::Attack | AnimState::Hit) && !animator.finished();
+        let busy = matches!(
+            animator.state(),
+            AnimState::Attack | AnimState::Cast | AnimState::Hit
+        ) && !animator.finished();
         if !busy {
             animator.set_state(if pose.moving {
                 AnimState::Walk
@@ -5241,6 +5401,7 @@ mod text {
             Rejection::MaxEnhance => "더 강화할 수 없습니다",
             Rejection::NotEnchantable => "그 장비에는 바를 수 없는 인챈트입니다",
             Rejection::Depleted => "다 캐 갔다 — 다시 자랄 때까지 기다려야 한다",
+            Rejection::NeedTool(_) => "도구가 없다 — 이걸 캐려면 맞는 도구를 지녀야 한다",
             Rejection::NotBuilt => "자연 지형은 부술 수 없습니다",
             Rejection::Occupied => "그 칸은 비어 있지 않습니다",
             Rejection::MissingSkills => "재료 스킬이 모자랍니다",
@@ -5692,6 +5853,26 @@ mod tests {
 
     /// 쓰는 방식마다 다르게 (K2) — 직선·장판은 겨눈 뒤 클릭으로, 즉발은 바로. 같은 키는 겨누기를 그만둔다.
     #[test]
+    fn shift_smart_cast_fires_a_ground_skill_at_the_cursor_without_aiming() {
+        let mut s = session();
+        let me = s.player();
+        let at = s.world().unit(me).unwrap().pos();
+        s.cursor = Some(at + Vec2::new(3.0, 0.0));
+        // 6번 = 대지 균열 (장판) — 겨누지 않고 바로 커서 자리에
+        s.use_skill_now(6);
+        assert_eq!(s.aiming(), None);
+        s.tick(DT, None);
+        assert!(
+            s.world()
+                .unit(me)
+                .unwrap()
+                .cooldown_left(SkillId(15), s.world().now())
+                > Duration::ZERO,
+            "바로 발동해 쿨타임"
+        );
+    }
+
+    #[test]
     fn ground_skills_aim_first_and_instant_buffs_fire_at_once() {
         let mut s = session();
         let me = s.player();
@@ -5743,6 +5924,28 @@ mod tests {
 
     /// 스킬이 발동하면 데이터의 이펙트가 뜬다 (FX) — 시전(cast)은 시전자에게, 장판(area)은 겨눈 곳에
     /// 판정 원 크기로. 시뮬레이션은 이펙트를 모르고 화면이 이벤트로 띄운다.
+    #[test]
+    fn level_up_death_and_enhance_spawn_their_event_effects() {
+        let mut s = session();
+        let me = s.player();
+        let ev = s.data.event_fx();
+        s.spawn_fx(&Event::LeveledUp {
+            unit: me,
+            from: 1,
+            level: 2,
+        });
+        s.spawn_fx(&Event::Died {
+            unit: me,
+            killer: me,
+        });
+        let got: Vec<_> = s.effects.iter().map(|a| (a.effect, a.unit)).collect();
+        assert_eq!(
+            got,
+            vec![(ev.level_up.unwrap(), Some(me)), (ev.death.unwrap(), None)],
+            "레벨업은 따라가고 쓰러짐은 그 자리에"
+        );
+    }
+
     #[test]
     fn a_fired_skill_spawns_its_effects_from_the_data() {
         let mut s = session();
@@ -5941,6 +6144,7 @@ mod tests {
         attacked: false,
         hit: false,
         died: false,
+        cast: false,
     };
     const ATTACKED: AnimCue = AnimCue {
         attacked: true,
@@ -5990,6 +6194,7 @@ mod tests {
             attacked: true,
             hit: true,
             died: false,
+            cast: false,
         };
         next_anim(&mut a, Some(&sheet), WALKING, both, DT);
         assert_eq!(a.state(), AnimState::Walk);
@@ -7376,7 +7581,7 @@ mod tests {
             .bag(BagKind::Equipment)
             .get(usize::from(sword))
             .unwrap();
-        assert_eq!(st.extra.enchant, Some(nexus_sim::EnchantId(1)));
+        assert_eq!(st.extra.enchants[0], Some(nexus_sim::EnchantId(1)));
         let cell = s.gear_cell(st);
         assert!(cell.name.starts_with("숏소드 [불꽃]\n"), "{}", cell.name);
         assert!(cell.name.contains("불꽃: 공격 +3"), "{}", cell.name);
@@ -7438,14 +7643,14 @@ mod tests {
                 + inv.bag(BagKind::Equipment).count_of(ItemId(item))
         };
         let (swords, potions) = (bag(&s, 1101), bag(&s, 501));
-        s.craft_selected();
+        s.craft_selected(1);
         s.tick(DT, None);
         assert_eq!(bag(&s, 1101), swords, "못 만드는 레시피는 거절된다");
 
         // 포션으로 돌아와 만든다 — 젤리 5·10 골드가 빠진다.
         s.list_pick(ListSource::Recipes, 0);
         let gold = s.gold();
-        s.craft_selected();
+        s.craft_selected(1);
         s.tick(DT, None);
         assert_eq!(
             (bag(&s, 501), bag(&s, 909), s.gold()),
@@ -8047,10 +8252,20 @@ mod tests {
                 .is_some_and(|r| r.info.contains("만들 수 있다"))
         );
         s.craft_select(0);
-        s.craft_selected();
+        s.craft_selected(1);
         s.tick(DT, None);
         assert_eq!(s.carried(ItemId(4002)), 3, "{:?}", s.log);
         assert_eq!(s.carried(ItemId(920)), 0);
+        // ×5 — 재료가 세 번 몫뿐이면 되는 만큼만
+        assert!(s.auth.world_mut().give_item(me, ItemId(920), 6));
+        s.craft_selected(5);
+        s.tick(DT, None);
+        assert_eq!(
+            (s.carried(ItemId(4002)), s.carried(ItemId(920))),
+            (12, 0),
+            "{:?}",
+            s.log
+        );
         s.toggle_hand_craft();
         assert!(!s.craft_open());
     }

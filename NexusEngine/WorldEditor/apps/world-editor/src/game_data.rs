@@ -147,6 +147,9 @@ struct RulesFile {
     /// 강화 표 — 강화 NPC(기능 `Enhance`)가 쓴다. 없으면 강화가 없다.
     #[serde(default)]
     enhance: Option<EnhanceFile>,
+    /// 인챈트 소켓 수 — `(base: 1, every: 3)` = 한 칸에서 강화 3단계마다 한 칸 더 (최대 3). 없으면 늘 한 칸.
+    #[serde(default)]
+    enchant_sockets: Option<SocketFile>,
     /// 텔레포트 목적지 표 (R4-2).
     #[serde(default)]
     teleports: BTreeMap<u32, TeleportFile>,
@@ -598,6 +601,20 @@ struct EnchantFile {
     power: PowerFile,
 }
 
+/// 인챈트 소켓 규칙 (`nexus_sim::SocketRule`).
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SocketFile {
+    #[serde(default = "one_u8")]
+    base: u8,
+    #[serde(default)]
+    every: u8,
+}
+
+fn one_u8() -> u8 {
+    1
+}
+
 /// 강화 표 (`nexus_sim::EnhanceDef`).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -608,6 +625,9 @@ struct EnhanceFile {
     defense_per_level: u32,
     /// `steps[N]` = +N → +N+1.
     steps: Vec<EnhanceStepFile>,
+    /// 보호 주문서 아이템 — 지니면 내려가거나 부서질 실패를 한 장으로 막는다.
+    #[serde(default)]
+    protect: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1190,6 +1210,9 @@ struct DisplayFile {
     /// 이펙트 (FX) — 캔버스가 구운 플립북을 띄우는 법. 번호는 스킬 `*_fx`·버프 `aura_fx` 가 가리킨다.
     #[serde(default)]
     effects: BTreeMap<u32, FxFile>,
+    /// 스킬 밖 이벤트의 이펙트 번호 — 쓰러짐·레벨업·강화 성공/실패 (FX).
+    #[serde(default)]
+    event_fx: EventFx,
     /// 진영의 표시 이름 (P19). 번호는 `rules.ron` 의 진영 번호(서버 `EFactionId`)와 같다. 없으면 번호로 보인다.
     #[serde(default)]
     factions: BTreeMap<u32, SkillLookFile>,
@@ -1277,6 +1300,24 @@ struct SkillDisplayFile {
     /// 날아가는 동안 투사체 그림 (FX) — 없으면 빛나는 네모.
     #[serde(default)]
     projectile_fx: Option<u32>,
+}
+
+/// 스킬 밖 이벤트의 이펙트 — `display.ron` 의 `event_fx: (death: Some(N), level_up: …, enhanced: …, enhance_failed: …)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EventFx {
+    /// 유닛이 쓰러졌다 — 그 자리 바닥에.
+    #[serde(default)]
+    pub(crate) death: Option<u32>,
+    /// 레벨이 올랐다 — 그 유닛을 따라간다.
+    #[serde(default)]
+    pub(crate) level_up: Option<u32>,
+    /// 장비 강화 성공.
+    #[serde(default)]
+    pub(crate) enhanced: Option<u32>,
+    /// 장비 강화 실패 (그대로·내려감·부서짐).
+    #[serde(default)]
+    pub(crate) enhance_failed: Option<u32>,
 }
 
 /// 스킬 하나가 쓰는 이펙트 번호 (FX) — `display.ron` 스킬 항목의 `*_fx`.
@@ -1628,6 +1669,7 @@ pub(crate) struct GameData {
     /// 이펙트 표와 스킬·버프가 쓰는 번호 (FX).
     effects: BTreeMap<u32, FxFile>,
     skill_fx: BTreeMap<SkillId, SkillFx>,
+    event_fx: EventFx,
     buff_auras: BTreeMap<BuffId, u32>,
     /// 소리 (T8).
     sound: SoundFile,
@@ -1672,6 +1714,7 @@ pub(crate) struct GameData {
     item_powers: Vec<(ItemId, nexus_sim::GearPower)>,
     enchants: Vec<(nexus_sim::EnchantId, nexus_sim::EnchantDef)>,
     enhance: Option<nexus_sim::EnhanceDef>,
+    sockets: nexus_sim::SocketRule,
     /// 장비 정보 글 — 고유효과·인챈트의 효과 줄.
     power_lines: BTreeMap<u32, Vec<String>>,
     enchant_looks: BTreeMap<u16, (String, Vec<String>)>,
@@ -2014,6 +2057,20 @@ impl GameData {
                 check(
                     d.effects.contains_key(&fx),
                     format!("표시 스킬 {id}: 이펙트 {fx} 가 effects 에 없음"),
+                );
+            }
+        }
+        let e = d.event_fx;
+        for (what, fx) in [
+            ("death", e.death),
+            ("level_up", e.level_up),
+            ("enhanced", e.enhanced),
+            ("enhance_failed", e.enhance_failed),
+        ] {
+            if let Some(fx) = fx {
+                check(
+                    d.effects.contains_key(&fx),
+                    format!("event_fx.{what}: 이펙트 {fx} 가 effects 에 없음"),
                 );
             }
         }
@@ -2517,6 +2574,7 @@ impl GameData {
                 .map(|(id, l)| (SkillId(*id), (l.description.clone(), l.icon.clone())))
                 .collect(),
             effects: d.effects.clone(),
+            event_fx: d.event_fx,
             skill_fx: d
                 .skills
                 .iter()
@@ -2792,9 +2850,16 @@ impl GameData {
                     )
                 })
                 .collect(),
+            sockets: r
+                .enchant_sockets
+                .map_or_else(nexus_sim::SocketRule::default, |s| nexus_sim::SocketRule {
+                    base: s.base.max(1),
+                    every: s.every,
+                }),
             enhance: r.enhance.as_ref().map(|e| nexus_sim::EnhanceDef {
                 attack_per_level: e.attack_per_level,
                 defense_per_level: e.defense_per_level,
+                protect: e.protect.map(ItemId),
                 steps: e
                     .steps
                     .iter()
@@ -2933,6 +2998,7 @@ impl GameData {
             world.define_enchant(*id, e.clone());
         }
         world.set_enhance(self.enhance.clone());
+        world.set_sockets(self.sockets);
         for (id, rules) in &self.skill_rules {
             world.define_skill_rules(*id, rules.clone());
         }
@@ -3426,6 +3492,11 @@ impl GameData {
     }
 
     /// 스킬이 쓰는 이펙트 번호 (FX) — 없으면 모두 `None`.
+    /// 스킬 밖 이벤트의 이펙트 (FX).
+    pub(crate) fn event_fx(&self) -> EventFx {
+        self.event_fx
+    }
+
     pub(crate) fn skill_fx(&self, skill: SkillId) -> SkillFx {
         self.skill_fx.get(&skill).copied().unwrap_or_default()
     }
@@ -3466,8 +3537,9 @@ impl GameData {
         if extra.enhance > 0 {
             name = format!("+{} {name}", extra.enhance);
         }
-        if let Some(e) = extra.enchant {
-            name = format!("{name} [{}]", self.enchant_name(e));
+        let enchants: Vec<String> = extra.enchants().map(|e| self.enchant_name(e)).collect();
+        if !enchants.is_empty() {
+            name = format!("{name} [{}]", enchants.join("·"));
         }
         name
     }
@@ -3485,7 +3557,10 @@ impl GameData {
             .get(&id.0)
             .map(|l| l.iter().map(|s| format!("고유: {s}")).collect())
             .unwrap_or_default();
-        if let Some(e) = extra.enchant.and_then(|e| self.enchant_looks.get(&e.0)) {
+        for e in extra
+            .enchants()
+            .filter_map(|e| self.enchant_looks.get(&e.0))
+        {
             out.extend(e.1.iter().map(|s| format!("{}: {s}", e.0)));
         }
         out

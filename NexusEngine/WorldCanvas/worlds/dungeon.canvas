@@ -3,14 +3,29 @@ cell 1 1
 
 // 슬라임 동굴 (levels/dungeon) — 아이소 맵 조각. 횡스크롤판의 자리를 옮겼다: 스폰 -15 · 동굴 슬라임 -2 · 슬라임 왕 14 ·
 // 나가는 문 -18.5 (모두 예전 바닥 y = 0 선). 존 파일 zones/dungeon.zone.ron 이 원점 (-21, -10.6), 칸 √2 m 로 놓는다.
-// 지면 1000 동굴 바닥 · 1001 동굴 바닥 2 · 1002 동굴 이끼 · 1003 동굴 결정 (넓힌 지면 번호 구간), 바위 125.
+// 3D 모델 오브젝트 (terrain.ron 150~): B 화로 · H 횃불 · P 기둥 · A 제단 · T 보물 상자 · R 통 · K 책장 · G 우리 ·
+// C 발광 수정 · m 발광 버섯 · S 석순 · g 배수구 · q 웅덩이.
+// 지면 1004 석조 바닥·1005 배수구·1006 웅덩이 = 3D 바닥 타일 (입구 통로·보스 방 웅덩이), 1000 동굴 바닥 · 1001 동굴 바닥 2 · 1002 동굴 이끼 · 1003 동굴 결정 (넓힌 지면 번호 구간), 바위 125.
 
 tiles
-    . -  back   ground 1000
+    . -  back   ground 1004
     e -  back   ground 1001
     , -  back   ground 1002
     * -  back   ground 1003
     o -  solid  ground 1001 prop 125
+    B -  solid  ground 1000 prop 150
+    H -  solid  ground 1000 prop 151
+    P -  solid  ground 1000 prop 152
+    A -  solid  ground 1002 prop 154
+    T -  solid  ground 1002 prop 155
+    R -  solid  ground 1000 prop 156
+    K -  solid  ground 1000 prop 157
+    G -  solid  ground 1000 prop 158
+    C -  solid  ground 1002 prop 159
+    m -  back   ground 1002 prop 160
+    S -  solid  ground 1002 prop 161
+    g -  back   ground 1005
+    q -  solid  ground 1006
     w -  solid  ground 1001 level 2
     W -  solid  ground 1000 level 1
 end
@@ -18,17 +33,17 @@ end
 map dungeon
     wwwwwwwwwwwwwwwwwwwwwwwwwwwwww
     wwwwwwwwwwwwwwwwwwwwwwwwwwwwww
-    wwwwwwwwwwwwwwwwwwwwww,,,,,,,w
+    wwwwwwwwwwwwwwwwwwwwwwCm,A,mCw
     wwwwwwwwwwwwwwwwwwwwww,o,*,o,w
-    wwwwwwwwwwwwwwww.....w,,,,,,,w
-    w.........wwwwww..o..w*,,,,,,w
-    w..o..................,,,,,,,w
+    wwwwwwwwwwwwwwwwB...Bw,,,,,,,w
+    wK.......Bwwwwww..o..w*,,,,,,w
+    w..o......P...........,,,,,,,w
     ......................,,,,,,*w
     .e....................,,,,,,,w
-    w.....................,,,,,,,w
-    w......o..ww.......*.w,,,,,,,w
-    wwwwwwwwwwww..o..o...w,,,,,,,w
-    WWWWWWWWWWww....wwwwww,,o,,*,w
+    w.........P...........,,,,qq,w
+    wRG....oH.ww.......*.w,,,,,,,w
+    wwwwwwwwwwwwg.og.o...w,,,,,,,w
+    WWWWWWWWWWww....wwwwwwS,o,,*Tw
     WWWWWWWWWWWwwwwwwwwwww,,,,,,,w
     WWWWWWWWWWWWWWWWWWWWWwwwwwwwww
     WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW

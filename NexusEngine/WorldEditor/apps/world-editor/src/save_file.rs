@@ -306,8 +306,12 @@ struct GearSaveFile {
     at: GearSlot,
     #[serde(default)]
     enhance: u8,
+    /// 예전 파일의 인챈트 하나 — 읽으면 첫 소켓에 든다. 새로 쓸 때는 `enchants`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enchant: Option<u16>,
+    /// 인챈트 소켓 (앞에서부터).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    enchants: Vec<u16>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -356,7 +360,8 @@ pub(crate) fn to_ron(save: &SaveData) -> String {
             .map(|(at, x)| GearSaveFile {
                 at: *at,
                 enhance: x.enhance,
-                enchant: x.enchant.map(|e| e.0),
+                enchant: None,
+                enchants: x.enchants().map(|e| e.0).collect(),
             })
             .collect(),
         flags: save.flags.iter().map(|(f, v)| (f.0, *v)).collect(),
@@ -495,13 +500,17 @@ pub(crate) fn from_ron(text: &str) -> Result<SaveData, String> {
             .gear
             .iter()
             .map(|g| {
-                (
-                    g.at,
+                (g.at, {
+                    let mut enchants = [None; nexus_sim::MAX_SOCKETS];
+                    let all = g.enchant.into_iter().chain(g.enchants.iter().copied());
+                    for (slot, e) in enchants.iter_mut().zip(all) {
+                        *slot = Some(nexus_sim::EnchantId(e));
+                    }
                     nexus_sim::ItemExtra {
                         enhance: g.enhance,
-                        enchant: g.enchant.map(nexus_sim::EnchantId),
-                    },
-                )
+                        enchants,
+                    }
+                })
             })
             .collect(),
         // 0 은 "없음" 과 같다 — 손으로 적은 0 은 버린다.
@@ -630,10 +639,7 @@ mod tests {
             traits: vec![(TraitId(1), TraitState { level: 2, exp: 7 })],
             gear: vec![(
                 GearSlot::Worn(0),
-                nexus_sim::ItemExtra {
-                    enhance: 3,
-                    enchant: Some(nexus_sim::EnchantId(1)),
-                },
+                nexus_sim::ItemExtra::with_enchant(3, Some(nexus_sim::EnchantId(1))),
             )],
             terrain: BTreeMap::from([(
                 String::from("zones/village.zone.ron"),

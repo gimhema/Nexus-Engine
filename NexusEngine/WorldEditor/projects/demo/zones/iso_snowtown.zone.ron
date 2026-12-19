@@ -2924,6 +2924,16 @@
             orientation: 0.0,
         ),
         (
+            name: "서리 늑대",
+            kind: Monster,
+            actor: 162,
+            pos: (9.192, 9.192),
+            size: 0.8,
+            orientation: 3.1415927,
+            count: 2,
+            radius: 2.0,
+        ),
+        (
             name: "슬라임",
             kind: Monster,
             actor: 0,

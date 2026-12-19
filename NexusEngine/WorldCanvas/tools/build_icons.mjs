@@ -1059,6 +1059,196 @@ const ITEMS_CRAFT = [
   ]],
 ];
 
+// ══════════════════════════════════════════════════════════════════════════════
+// 5. 추가 스킬 아이콘 (17~34 — 6×3, 64×64)
+// ══════════════════════════════════════════════════════════════════════════════
+const arrow = (x0, y0, x1, y1, shaft, head) => {
+  const dx = x1 - x0, dy = y1 - y0, L = Math.hypot(dx, dy), ux = dx / L, uy = dy / L, nx = -uy, ny = ux;
+  const hx = x1 - ux * 9, hy = y1 - uy * 9;
+  return [
+    path(`M ${f(x0)} ${f(y0)} L ${f(hx)} ${f(hy)}`, { stroke: [INK, 4.2] }),
+    path(`M ${f(x0)} ${f(y0)} L ${f(hx)} ${f(hy)}`, { stroke: [shaft, 2.2] }),
+    path(poly([[x1, y1], [hx + nx * 5, hy + ny * 5], [hx - nx * 5, hy - ny * 5]]), { fill: head, stroke: [INK, 1.3] }),
+    path(poly([[x0, y0], [x0 - ux * 5 + nx * 4, y0 - uy * 5 + ny * 4], [x0 + ux * 3, y0 + uy * 3], [x0 - ux * 5 - nx * 4, y0 - uy * 5 - ny * 4]]), { fill: "#e8e0d0", stroke: [INK, 1.0] }),
+  ];
+};
+const bolt = (col) => path("M 36 10 L 20 34 L 30 34 L 24 54 L 44 26 L 33 26 L 40 10 Z", { fill: "#fff6b0", grad: [col, 32, 10, 32, 54], stroke: [INK, 1.5] });
+const flame = (cx, cy, s, top, bot) => path(
+  `M ${f(cx)} ${f(cy - 20 * s)} Q ${f(cx + 14 * s)} ${f(cy - 4 * s)} ${f(cx + 11 * s)} ${f(cy + 8 * s)} Q ${f(cx + 7 * s)} ${f(cy + 17 * s)} ${f(cx)} ${f(cy + 17 * s)} Q ${f(cx - 7 * s)} ${f(cy + 17 * s)} ${f(cx - 11 * s)} ${f(cy + 8 * s)} Q ${f(cx - 13 * s)} ${f(cy - 2 * s)} ${f(cx - 4 * s)} ${f(cy - 9 * s)} Q ${f(cx - 2 * s)} ${f(cy - 2 * s)} ${f(cx + 2 * s)} ${f(cy - 4 * s)} Q ${f(cx + 3 * s)} ${f(cy - 12 * s)} ${f(cx)} ${f(cy - 20 * s)} Z`,
+  { fill: top, grad: [bot, cx, cy - 20 * s, cx, cy + 17 * s], stroke: [INK, 1.4] });
+const flake = (cx, cy, r, col) => {
+  let d = "";
+  for (let i = 0; i < 3; i++) {
+    const a = (i * Math.PI) / 3;
+    d += `M ${f(cx - Math.cos(a) * r)} ${f(cy - Math.sin(a) * r)} L ${f(cx + Math.cos(a) * r)} ${f(cy + Math.sin(a) * r)} `;
+  }
+  return path(d, { stroke: [col, 2.2] });
+};
+const rune = (cx, cy, r, col) => [
+  ellipse(cx, cy, r, r * 0.55, { stroke: [col, 2.0] }),
+  ellipse(cx, cy, r * 0.66, r * 0.36, { stroke: [col + "aa", 1.3] }),
+  path(`M ${f(cx - r * 0.7)} ${f(cy)} L ${f(cx + r * 0.7)} ${f(cy)} M ${f(cx)} ${f(cy - r * 0.4)} L ${f(cx)} ${f(cy + r * 0.4)}`, { stroke: [col + "88", 1.2] }),
+];
+const blade = (rot) => {
+  const c = Math.cos(rot), s = Math.sin(rot), P = (x, y) => [32 + x * c - y * s, 32 + x * s + y * c];
+  return [
+    path(poly([P(-20, -2), P(16, -3), P(22, 0), P(16, 3), P(-20, 2)]), { fill: "#eef4fc", grad: ["#8a98ae", 20, 20, 44, 44], stroke: [INK, 1.4] }),
+    path(poly([P(-21, -6), P(-18, -6), P(-18, 6), P(-21, 6)]), { fill: "#e0b858", stroke: [INK, 1.2] }),
+    path(poly([P(-28, -1.8), P(-21, -1.8), P(-21, 1.8), P(-28, 1.8)]), { fill: "#7a4e2c", stroke: [INK, 1.1] }),
+  ];
+};
+
+const SKILLS_EXTRA = [
+  // 17 서리 화살
+  ["skill_17", [...frameBg("#16283a", "#0b1420", "#68c8ff40", "#5c8cb4"),
+    path("M 10 54 L 40 24", { stroke: ["#a8e4ff55", 7] }),
+    ...arrow(12, 52, 50, 14, "#b8e8ff", "#e8f8ff"), flake(46, 42, 7, "#d8f4ff"), flake(20, 20, 5, "#a8dcff")]],
+  // 18 화염 폭발
+  ["skill_18", [...frameBg("#3a1a10", "#1c0c08", "#ff782c48", "#b06a3c"),
+    glow(32, 38, 22, 14, "#ff6a2066"), ellipse(32, 46, 20, 6, { fill: "#ff9a3c55", stroke: ["#ffb85888", 1.4] }),
+    flame(32, 32, 1.1, "#ffe070", "#e0381c"), flame(32, 36, 0.55, "#fffbe0", "#ffb040"),
+    path(star4(14, 20, 4, 1.2), { fill: "#ffd070" }), path(star4(50, 22, 3, 1), { fill: "#ffd070" })]],
+  // 19 명상
+  ["skill_19", [...frameBg("#1c1a38", "#0e0d1e", "#9c88ff40", "#7a6cb4"),
+    ellipse(32, 30, 20, 20, { stroke: ["#b8a8ff66", 1.6] }),
+    ellipse(32, 22, 6, 6, { fill: "#d8d0ff", stroke: [INK, 1.4] }),
+    path("M 22 44 Q 32 26 42 44 Q 32 50 22 44 Z", { fill: "#7a6cd8", grad: ["#3c3080", 32, 28, 32, 48], stroke: [INK, 1.4] }),
+    path("M 14 48 Q 32 40 50 48 Q 32 54 14 48 Z", { fill: "#5c50b0", stroke: [INK, 1.4] }),
+    path(star4(32, 10, 3.5, 1), { fill: "#ffffff" })]],
+  // 20 부채꼴 사격
+  ["skill_20", [...frameBg("#24301a", "#11180c", "#b8e05838", "#7c9c4c"),
+    path("M 12 52 L 22 12 Q 42 8 52 42 Z", { fill: "#d8f08822" }),
+    ...arrow(12, 52, 24, 12, "#c89c5c", "#e8e8e8"), ...arrow(12, 52, 40, 16, "#c89c5c", "#e8e8e8"), ...arrow(12, 52, 52, 32, "#c89c5c", "#e8e8e8")]],
+  // 21 독화살
+  ["skill_21", [...frameBg("#1e2e18", "#0e170c", "#7cff4c40", "#68a050"),
+    ...arrow(12, 52, 50, 14, "#c89c5c", "#9cff6c"),
+    ellipse(44, 36, 4, 5, { fill: "#8cf060", stroke: [INK, 1.2] }), ellipse(36, 44, 3, 3.6, { fill: "#6cd040", stroke: [INK, 1.1] }),
+    ellipse(52, 26, 2.4, 2.8, { fill: "#a8ff7c" })]],
+  // 22 질풍 걸음
+  ["skill_22", [...frameBg("#18302e", "#0b1817", "#68ffd440", "#5ca098"),
+    path("M 24 46 L 30 22 Q 34 16 40 20 L 44 30 L 38 32 L 36 26 L 32 44 Q 31 50 24 46 Z", { fill: "#e8f4f0", grad: ["#7ca8a0", 30, 18, 34, 48], stroke: [INK, 1.4] }),
+    tstroke("#a8ffeccc", 2.6, 0.4, "M 8 26 Q 16 22 24 26"), tstroke("#a8ffeccc", 2.6, 0.4, "M 6 36 Q 14 32 22 36"), tstroke("#a8ffeccc", 2.2, 0.4, "M 10 46 Q 16 43 22 46")]],
+  // 23 충격 강타
+  ["skill_23", [...frameBg("#342416", "#1a120b", "#ffc84c40", "#a8844c"),
+    path(star4(36, 38, 16, 5), { fill: "#ffe07888" }),
+    path("M 12 20 L 30 38 L 34 34 L 16 16 Z", { fill: "#8a5a30", stroke: [INK, 1.3] }),
+    path(rrect(28, 26, 18, 14, 2), { fill: "#c4ccd8", grad: ["#5c6474", 30, 26, 44, 40], stroke: [INK, 1.5] }),
+    path(star4(50, 48, 4, 1.2), { fill: "#fff0b0" }), path(star4(22, 48, 3, 1), { fill: "#fff0b0" })]],
+  // 24 전투 함성
+  ["skill_24", [...frameBg("#3a1818", "#1c0b0b", "#ff584840", "#b05858"),
+    path("M 14 26 L 26 26 L 40 14 L 40 50 L 26 38 L 14 38 Z", { fill: "#e8c070", grad: ["#9c6a28", 20, 16, 40, 50], stroke: [INK, 1.5] }),
+    path("M 45 22 Q 52 32 45 42", { stroke: ["#ffb0a0", 2.4] }), path("M 49 16 Q 60 32 49 48", { stroke: ["#ff8a7c", 2.0] })]],
+  // 25 서리 폭풍
+  ["skill_25", [...frameBg("#18243c", "#0b1220", "#88b8ff48", "#6688c0"),
+    ...rune(32, 44, 20, "#b8dcff"), path("M 18 14 Q 32 6 46 14 Q 40 24 32 20 Q 24 30 20 22 Z", { fill: "#d8ecff", grad: ["#6088c0", 32, 8, 32, 30], stroke: [INK, 1.4] }),
+    flake(22, 36, 5, "#ffffff"), flake(42, 34, 6, "#e0f4ff"), flake(32, 46, 4, "#c8ecff")]],
+  // 26 맹독 돌풍
+  ["skill_26", [...frameBg("#20301a", "#10180c", "#98ff5c40", "#6c9c48"),
+    path("M 10 40 Q 22 20 44 22 Q 54 24 52 32 Q 40 26 30 34 Q 22 42 10 40 Z", { fill: "#b8f088", grad: ["#4c8c30", 20, 22, 50, 40], stroke: [INK, 1.4] }),
+    path("M 14 50 Q 28 36 48 40 Q 40 46 30 46 Q 22 50 14 50 Z", { fill: "#8cd060", stroke: [INK, 1.3] }),
+    ellipse(46, 48, 3, 3.5, { fill: "#a8ff70", stroke: [INK, 1.1] }), ellipse(20, 22, 2.4, 2.8, { fill: "#a8ff70" })]],
+  // 27 마력 탄
+  ["skill_27", [...frameBg("#241a3a", "#110c1e", "#b878ff48", "#8a6cc0"),
+    tstroke("#c8a0ff88", 7, 0.5, "M 46 18 L 16 48"), glow(44, 20, 12, 12, "#c890ff88"),
+    ellipse(44, 20, 9, 9, { fill: "#f0e0ff", rgrad: "#8848e0", stroke: [INK, 1.4] }), path(star4(44, 20, 4, 1.2), { fill: "#ffffff" })]],
+  // 28 화살 (궁수 기본 공격)
+  ["skill_28", [...frameBg("#2e2618", "#17130c", "#e8c87838", "#9c8458"), ...arrow(12, 52, 52, 12, "#c89c5c", "#eef0f4")]],
+  // 29 십자 베기
+  ["skill_29", [...frameBg("#2d2430", "#16121c", "#ff606038", "#9c6870"),
+    tstroke("#ffffffdd", 4.5, 0.5, "M 12 14 L 52 50"), tstroke("#ffffffdd", 4.5, 0.5, "M 52 14 L 12 50"),
+    tstroke("#ff8080aa", 2.0, 0.4, "M 14 18 L 48 50"), tstroke("#ff8080aa", 2.0, 0.4, "M 50 18 L 16 50"),
+    path(star4(32, 32, 7, 2), { fill: "#fff4e0" })]],
+  // 30 여명의 등불
+  ["skill_30", [...frameBg("#3a2c14", "#1c150a", "#ffd86858", "#b8964c"),
+    glow(32, 34, 24, 24, "#ffe08880"),
+    path("M 26 14 L 38 14 L 36 20 L 28 20 Z", { fill: "#c89c48", stroke: [INK, 1.3] }),
+    path("M 24 20 L 40 20 L 42 44 L 22 44 Z", { fill: "#fff0b0", grad: ["#e8a838", 32, 20, 32, 44], stroke: [INK, 1.5] }),
+    flame(32, 34, 0.45, "#ffffff", "#ffc040"), path(rrect(20, 44, 24, 6, 2), { fill: "#c89c48", stroke: [INK, 1.3] }),
+    path("M 8 32 L 16 32 M 48 32 L 56 32 M 32 4 L 32 10", { stroke: ["#fff0b0aa", 2] })]],
+  // 31 낙뢰
+  ["skill_31", [...frameBg("#1e1e38", "#0e0e1c", "#e8e86848", "#8888c0"),
+    path("M 8 14 Q 20 4 32 10 Q 44 4 56 14 Q 50 20 32 18 Q 14 20 8 14 Z", { fill: "#6c6c94", stroke: [INK, 1.3] }),
+    glow(32, 46, 16, 8, "#ffff8866"), bolt("#e8c020"), ellipse(28, 52, 12, 3, { stroke: ["#fff08888", 1.4] })]],
+  // 32 침묵의 낙인
+  ["skill_32", [...frameBg("#2a1838", "#150c1c", "#c058ff48", "#9058b8"),
+    ...rune(32, 40, 22, "#d090ff"), ellipse(32, 26, 11, 11, { fill: "#3c1c58", stroke: ["#d090ff", 2] }),
+    path("M 26 26 L 38 26", { stroke: ["#f0d0ff", 3] }), path("M 24 18 L 40 34", { stroke: ["#ff70b0", 2.4] })]],
+  // 33 별빛 관통
+  ["skill_33", [...frameBg("#1c2440", "#0e1220", "#fff0a048", "#8890c0"),
+    tstroke("#fff4c0cc", 8, 0.6, "M 8 52 L 52 12"), ...arrow(10, 50, 52, 12, "#fff0c0", "#ffffff"),
+    path(star4(52, 12, 8, 2), { fill: "#ffffff" }), path(star4(20, 22, 3, 1), { fill: "#fff0b0" }), path(star4(42, 46, 3, 1), { fill: "#fff0b0" })]],
+  // 34 서리 화살비
+  ["skill_34", [...frameBg("#16283a", "#0b1420", "#68c8ff40", "#5c8cb4"),
+    ellipse(32, 50, 20, 5, { stroke: ["#a8dcff99", 1.6] }),
+    ...arrow(18, 10, 22, 44, "#b8e8ff", "#e8f8ff"), ...arrow(32, 6, 32, 42, "#b8e8ff", "#e8f8ff"), ...arrow(46, 10, 42, 44, "#b8e8ff", "#e8f8ff"),
+    flake(14, 48, 4, "#ffffff"), flake(50, 48, 4, "#ffffff")]],
+];
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 6. 추가 아이템 아이콘 (상급 물약·장신구·비급 — 6×4, 64×64)
+// ══════════════════════════════════════════════════════════════════════════════
+function necklace(top, bot, glowCol, chain, gem, gemDark) {
+  return [...frameBg(top, bot, glowCol, "#887c90"),
+    path("M 14 12 Q 14 40 32 44 Q 50 40 50 12", { stroke: [INK, 3.6] }),
+    path("M 14 12 Q 14 40 32 44 Q 50 40 50 12", { stroke: [chain, 2.0] }),
+    path("M 32 40 L 40 48 L 32 58 L 24 48 Z", { fill: gem, grad: [gemDark, 32, 40, 32, 58], stroke: [INK, 1.5] }),
+    path(star4(29, 46, 2.5, 0.8), { fill: "#ffffff" })];
+}
+function ring(top, bot, glowCol, band, gem, gemDark) {
+  return [...frameBg(top, bot, glowCol, "#887c90"),
+    ellipse(32, 38, 15, 13, { stroke: [INK, 7] }), ellipse(32, 38, 15, 13, { stroke: [band, 4.4] }),
+    ellipse(28, 34, 13, 11, { stroke: ["#ffffff44", 1.2] }),
+    path("M 32 14 L 41 22 L 32 30 L 23 22 Z", { fill: gem, grad: [gemDark, 32, 14, 32, 30], stroke: [INK, 1.5] }),
+    path(star4(29, 20, 2.5, 0.8), { fill: "#ffffff" })];
+}
+function earring(top, bot, glowCol, metal, gem, gemDark) {
+  return [...frameBg(top, bot, glowCol, "#887c90"),
+    ellipse(32, 16, 6, 6, { stroke: [INK, 3.6] }), ellipse(32, 16, 6, 6, { stroke: [metal, 2.0] }),
+    path("M 32 22 L 32 30", { stroke: [metal, 2.2] }),
+    path("M 32 28 Q 44 38 32 54 Q 20 38 32 28 Z", { fill: gem, grad: [gemDark, 32, 28, 32, 54], stroke: [INK, 1.5] }),
+    ellipse(28, 38, 2, 4, { rot: -15, fill: "#ffffffaa" })];
+}
+// 비급·교본·마도서: 책 표지 + 스킬 색 문장
+function tome(top, bot, glowCol, cover, coverDark, sigil, kind = "book") {
+  const c = [...frameBg(top, bot, glowCol, "#887c90"),
+    path("M 14 14 L 46 10 L 50 48 L 18 54 Z", { fill: cover, grad: [coverDark, 20, 12, 46, 52], stroke: [INK, 1.6] }),
+    path("M 18 54 L 50 48 L 50 51 L 19 57 Z", { fill: "#efe4c8", stroke: [INK, 1.2] }),
+    path("M 14 14 L 18 54", { stroke: ["#00000066", 3] }),
+    glow(33, 31, 11, 11, sigil + "88")];
+  if (kind === "grimoire") c.push(...rune(33, 31, 10, sigil));
+  else if (kind === "manual") c.push(path(star4(33, 31, 9, 3), { fill: sigil, stroke: [INK, 1.1] }));
+  else c.push(path("M 26 24 L 40 38 M 40 24 L 26 38", { stroke: [sigil, 2.8] }));
+  c.push(path("M 20 15 L 44 12", { stroke: ["#e8c87088", 1.4] }));
+  return c;
+}
+
+const ITEMS_EXTRA = [
+  ["item_505", potion("#1a263e", "#0e1422", "#4888ff48", "#8cc8ff", "#1e3c9c", "round")],
+  ["item_506", potion("#183230", "#0c1918", "#58ffd040", "#7cffe0", "#18907c", "tall")],
+  ["item_507", potion("#3a2410", "#1c1208", "#ffa04840", "#ffb860", "#b0501c", "round")],
+  ["item_508", potion("#1e3418", "#0f1a0c", "#78f06040", "#98f07c", "#2e8c2c", "shield")],
+  ["item_509", potion("#3c1418", "#1c0a0c", "#ff304850", "#ff4050", "#80101c", "tall")],
+  ["item_2601", necklace("#2c2418", "#16120c", "#d8a86030", "#a8784c", "#c8935c", "#6c4422")],
+  ["item_2602", necklace("#18263a", "#0c131e", "#78c8ff40", "#c8d4e4", "#b0e8ff", "#3a88c8")],
+  ["item_2603", ring("#2c2420", "#161210", "#e8d8c030", "#a89880", "#f4ecd8", "#a8987c")],
+  ["item_2604", ring("#3a1a10", "#1c0d08", "#ff784840", "#e0b048", "#ff6a30", "#a02010")],
+  ["item_2605", earring("#183030", "#0c1818", "#78ffe040", "#c8d4e4", "#a8fff0", "#30a090")],
+  ["item_2606", earring("#1c2c18", "#0e160c", "#88e05840", "#c8a858", "#98d868", "#3c7c2c")],
+  ["item_3003", tome("#3a1a10", "#1c0c08", "#ff784838", "#8c2c1c", "#4a140c", "#ffa040", "grimoire")],
+  ["item_3004", tome("#1e2e18", "#0e170c", "#7cff4c38", "#3c6c2c", "#1c3814", "#9cff6c", "book")],
+  ["item_3005", tome("#342416", "#1a120b", "#ffc84c38", "#7c5a30", "#3e2c16", "#ffd060", "book")],
+  ["item_3006", tome("#3a1818", "#1c0b0b", "#ff584838", "#8c2c2c", "#461414", "#ff8a7c", "manual")],
+  ["item_3007", tome("#18302e", "#0b1817", "#68ffd438", "#2c6c64", "#143832", "#a8ffec", "book")],
+  ["item_3008", tome("#2d2430", "#16121c", "#ff606038", "#5c4c60", "#2c2430", "#ffffff", "book")],
+  ["item_3009", tome("#3a2c14", "#1c150a", "#ffd86848", "#a07c30", "#4c3a14", "#fff0b0", "manual")],
+  ["item_3010", tome("#1e1e38", "#0e0e1c", "#e8e86838", "#3c3c6c", "#1c1c38", "#ffff88", "grimoire")],
+  ["item_3011", tome("#2a1838", "#150c1c", "#c058ff38", "#5c2c7c", "#2c143c", "#d090ff", "grimoire")],
+  ["item_3012", tome("#1c2440", "#0e1220", "#fff0a038", "#3c4c80", "#1c2440", "#fff4c0", "book")],
+  ["item_3013", tome("#16283a", "#0b1420", "#68c8ff38", "#2c5c80", "#142c40", "#b8e8ff", "book")],
+  // 934 보호 주문서 — 강화 실패에서 장비를 지킨다
+  ["item_934", scrollIcon("#2c2a3a", "#15141e", "#f8f0c048", "#e8d070", "#f4f0e0")],
+];
+
 // ── .canvas 파일 생성 ─────────────────────────────────────────────────────────
 function buildAtlasCanvas(name, title, entries, cols) {
   const rows = Math.ceil(entries.length / cols);
@@ -1120,6 +1310,8 @@ const atlases = [
   ["traits", "특성 아이콘 아틀라스 (4×1, 64×64)", TRAITS, 4],
   ["items", "아이템 아이콘 아틀라스 (6×6, 64×64)", ITEMS, 6],
   ["items_craft", "제작·재료·장비 아이콘 아틀라스 (6×3, 64×64)", ITEMS_CRAFT, 6],
+  ["skills_extra", "추가 스킬 아이콘 아틀라스 (6×3, 64×64 — 스킬 17~34)", SKILLS_EXTRA, 6],
+  ["items_extra", "추가 아이템 아이콘 아틀라스 (6×4, 64×64 — 상급 물약·장신구·비급)", ITEMS_EXTRA, 6],
 ];
 
 for (const [name, title, entries, cols] of atlases) {
