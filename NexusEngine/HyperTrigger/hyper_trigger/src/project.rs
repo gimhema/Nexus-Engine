@@ -295,6 +295,9 @@ pub fn create(parent: &Path, folder: &str, name: &str) -> Result<PathBuf, String
     write_atomic(&dir.join(MARKER), &text)?;
     write_atomic(&dir.join(GAME_FILE), &GameSpec::starter().to_json())?;
     write_atomic(&dir.join(PROMPTS_FILE), "[]\n")?;
+    // 적 모델(.glb)을 두는 곳 — `EnemySpec::model` 이름 = 파일 이름
+    let models = dir.join("assets").join("models");
+    std::fs::create_dir_all(&models).map_err(|e| format!("{}: {e}", models.display()))?;
     dir.canonicalize()
         .map_err(|e| format!("{}: {e}", dir.display()))
 }

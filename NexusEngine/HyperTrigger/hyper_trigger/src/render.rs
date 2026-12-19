@@ -18,6 +18,7 @@ use nexus_render::{
 };
 
 use crate::bake::ProbeGrid;
+use crate::models::ModelLibrary;
 use crate::sim::{State, World};
 use crate::spec::{GameSpec, GoalKind};
 
@@ -226,6 +227,8 @@ pub struct Frame<'a> {
     pub probes: Option<&'a ProbeGrid>,
     /// 실시간 점광원 상한 (품질 단계).
     pub live_lights: usize,
+    /// 올라간 3D 모델 (적의 겉모습).
+    pub models: &'a ModelLibrary,
 }
 
 /// 굽기 전에 캐릭터를 비추려고 보내는 명세 광원 수 상한 — 렌더러 한도(64)에서 총구 섬광 등의 자리를 남긴다.
@@ -306,7 +309,8 @@ pub fn sun_basis(sun: Vec3) -> (Vec3, Vec3) {
 }
 
 /// 한 프레임의 명령을 `out` 에 쌓는다.
-pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>) {
+/// 스킨 모델의 관절 행렬은 `joints` 에 이어 붙인다 — 그리기 전에 `Renderer::set_joints` 로 넘긴다.
+pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints: &mut Vec<Mat4>) {
     let env = &f.spec.environment;
     let sky = env.sky_color;
     out.push(RenderCommand::Clear {
@@ -410,11 +414,43 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>) {
         });
     }
 
-    // 적 — 몸통 + 머리. 쓰러지면 바닥에 눕는다. 밝기는 그 자리의 프로브를 따른다.
-    for e in &w.enemies {
+    // 적 — 모델이 있으면 스킨 메쉬(상태별 클립), 없으면 상자(몸통 + 머리, 쓰러지면 눕는다).
+    // 밝기는 그 자리의 프로브를 따른다.
+    for (index, e) in w.enemies.iter().enumerate() {
         let pos = e.prev_pos.lerp(e.pos, f.alpha);
         let half = e.half();
         let factor = probe_factor(f.probes, pos + Vec3::Z * (e.height * 0.6), character);
+        if let Some(model) = f.models.get(&e.model) {
+            // 맞은 순간은 하얗게 번쩍
+            let light = if e.flash > 0.0 { factor * 2.5 } else { factor };
+            let [r, g, b] = lit_color([1.0; 3], light);
+            let joints_at = if model.skinned() {
+                let (clip, time) = crate::models::choose_clip(
+                    &|name| model.clip_duration(name),
+                    crate::models::AnimInput {
+                        now: w.time,
+                        moving: e.moving,
+                        shot_at: e.shot_at,
+                        hit_at: e.hit_at,
+                        died_at: e.died_at,
+                        phase: index as f32 * 0.37,
+                    },
+                );
+                let at = joints.len() as u32;
+                joints.extend(model.pose(clip, time));
+                Some(at)
+            } else {
+                None
+            };
+            out.push(RenderCommand::DrawMesh {
+                mesh: model.mesh,
+                transform: model.transform(pos, e.yaw, e.height),
+                tint: [r, g, b, 1.0],
+                joints: joints_at,
+                dye: [1.0; 4],
+            });
+            continue;
+        }
         if e.alive() {
             let color = if e.flash > 0.0 {
                 [1.0; 3]
@@ -598,9 +634,11 @@ mod tests {
                     baked,
                     probes: None,
                     live_lights: 4,
+                    models: &ModelLibrary::default(),
                 },
                 meshes,
                 &mut out,
+                &mut Vec::new(),
             );
             assert!(matches!(out[0], RenderCommand::Clear { .. }));
             out.iter()
@@ -653,6 +691,7 @@ mod tests {
                 baked: Some(MeshId::from_index(9)),
                 probes: None,
                 live_lights: 4,
+                models: &ModelLibrary::default(),
             },
             Meshes {
                 lit: MeshId::from_index(0),
@@ -660,6 +699,7 @@ mod tests {
                 shadow: MeshId::from_index(3),
             },
             &mut out,
+            &mut Vec::new(),
         );
         let lights: Vec<&PointLight> = out
             .iter()

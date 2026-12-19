@@ -238,6 +238,15 @@ pub struct Enemy {
     pub alert: bool,
     /// 맞은 직후 하얗게 (초).
     pub flash: f32,
+    /// 모델 이름 — 빈 문자열이면 상자로 그린다.
+    pub model: String,
+    /// 마지막으로 쏜 / 맞은 시각 (월드 시간, 초) — 애니메이션용.
+    pub shot_at: f32,
+    pub hit_at: f32,
+    /// 쓰러진 시각.
+    pub died_at: Option<f32>,
+    /// 이번 tick 에 걸었나.
+    pub moving: bool,
     speed: f32,
     damage: u32,
     attack_range: f32,
@@ -349,6 +358,11 @@ impl World {
                 yaw: 0.0,
                 alert: false,
                 flash: 0.0,
+                model: e.model.clone(),
+                shot_at: f32::NEG_INFINITY,
+                hit_at: f32::NEG_INFINITY,
+                died_at: None,
+                moving: false,
                 speed: e.speed,
                 damage: e.damage,
                 attack_range: e.attack_range,
@@ -502,11 +516,15 @@ impl World {
             });
             if let Some(i) = target {
                 hit_any = true;
+                let now = self.time;
                 let e = &mut self.enemies[i];
                 e.health -= w.damage as i32;
                 e.flash = 0.08;
+                e.hit_at = now;
                 e.alert = true;
-                if e.health <= 0 {
+                // 산탄 여러 알이 같은 tick 에 맞아도 처치는 한 번
+                if e.health <= 0 && e.died_at.is_none() {
+                    e.died_at = Some(now);
                     let line = format!("{} 처치", e.name);
                     push_log(&mut self.log, line);
                 }
@@ -629,12 +647,14 @@ impl World {
                 true,
             );
             let e = &mut self.enemies[i];
+            e.moving = (moved.pos - e.pos).truncate().length() > 1e-4;
             e.pos = moved.pos;
             if moved.ground || moved.ceiling {
                 e.vel_z = 0.0;
             }
             if e.pos.z < KILL_Z {
                 e.health = 0;
+                e.died_at.get_or_insert(self.time);
                 continue;
             }
 
@@ -642,6 +662,7 @@ impl World {
             e.cooldown -= dt;
             if e.alert && e.sees_player && dist <= e.attack_range && e.cooldown <= 0.0 {
                 e.cooldown = 1.0 / e.fire_rate;
+                e.shot_at = self.time;
                 let chance = e.accuracy * (1.0 - 0.5 * (dist / e.attack_range).min(1.0));
                 let damage = e.damage as i32;
                 let from = e.eye();
@@ -931,6 +952,7 @@ mod tests {
             accuracy: 1.0,
             height: 1.8,
             color: [1.0, 0.0, 0.0],
+            model: String::new(),
         }
     }
 

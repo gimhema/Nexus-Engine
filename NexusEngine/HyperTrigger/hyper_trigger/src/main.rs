@@ -9,6 +9,7 @@ mod app;
 mod bake;
 mod generate;
 mod launcher;
+mod models;
 mod perf;
 mod project;
 mod render;

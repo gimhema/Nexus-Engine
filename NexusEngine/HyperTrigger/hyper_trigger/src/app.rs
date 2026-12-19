@@ -44,6 +44,7 @@ use nexus_render_wgpu::{TextureCarry, UiFrame, WgpuRenderer, egui};
 use crate::bake::{self, BakeInput, ProbeGrid};
 use crate::generate::{GenEvent, Generator};
 use crate::launcher::Launcher;
+use crate::models::ModelLibrary;
 use crate::perf::{self, DynamicResolution, FrameMeter, FrameStats, Quality};
 use crate::project::{self, Project, Turn};
 use crate::render::{self, Meshes};
@@ -169,6 +170,9 @@ pub struct HyperApp {
     /// 성능 표시 (F3).
     show_perf: bool,
     adapter: String,
+    /// 올라간 3D 모델과 이번 프레임의 관절 행렬.
+    models: ModelLibrary,
+    joints: Vec<nexus_core::Mat4>,
 }
 
 /// 백그라운드 굽기 하나.
@@ -324,6 +328,26 @@ impl HyperApp {
                 self.bake_note = line;
             }
             Err(e) => self.notify(format!("구운 지형을 올리지 못함 — {e}"), true),
+        }
+    }
+
+    /// 월드의 적이 쓰는 모델을 올린다 (처음 보는 이름만 — 프레임 바깥에서). 못 읽으면 한 번 알린다.
+    fn ensure_models(&mut self) {
+        let (Some(renderer), Some(world), Some(project)) = (
+            self.renderer.as_mut(),
+            self.world.as_ref(),
+            self.project.as_ref(),
+        ) else {
+            return;
+        };
+        let mut notes = Vec::new();
+        for e in &world.enemies {
+            if let Some(note) = self.models.ensure(renderer, &project.dir, &e.model) {
+                notes.push(note);
+            }
+        }
+        for note in notes {
+            self.notify(note, true);
         }
     }
 
@@ -1116,11 +1140,13 @@ fn save_png(path: &Path, capture: &nexus_render::Capture) -> std::io::Result<()>
 fn draw(
     renderer: &mut WgpuRenderer,
     commands: &[RenderCommand],
+    joints: &[nexus_core::Mat4],
     ui: &mut Option<UiFrame>,
 ) -> Result<(), RenderError> {
     if renderer.begin_frame()? == FrameStatus::Skipped {
         return Ok(());
     }
+    renderer.set_joints(joints)?;
     for &cmd in commands {
         renderer.submit(cmd)?;
     }
@@ -1354,6 +1380,8 @@ impl App for HyperApp {
 
         self.commands.clear();
         self.view_cam = self.frame_camera(alpha);
+        self.ensure_models();
+        self.joints.clear();
         // 필드 단위로 빌린다 — 아래에서 self.commands 를 고쳐 쓰므로
         let (baked, probes) = match &self.baked {
             Some((mesh, key, probes)) if *key == self.bake_key => (Some(*mesh), Some(probes)),
@@ -1373,9 +1401,11 @@ impl App for HyperApp {
                     baked,
                     probes,
                     live_lights: self.quality.live_lights(),
+                    models: &self.models,
                 },
                 meshes,
                 &mut self.commands,
+                &mut self.joints,
             );
         } else {
             self.commands.push(RenderCommand::Clear {
@@ -1388,7 +1418,7 @@ impl App for HyperApp {
         self.capture_if_planned(true);
         let mut ui_frame = Some(frame);
         if let Some(renderer) = self.renderer.as_mut()
-            && let Err(e) = draw(renderer, &self.commands, &mut ui_frame)
+            && let Err(e) = draw(renderer, &self.commands, &self.joints, &mut ui_frame)
         {
             eprintln!("프레임 건너뜀 — {e}");
         }

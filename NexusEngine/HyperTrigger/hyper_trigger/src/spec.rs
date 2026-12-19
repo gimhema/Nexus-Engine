@@ -185,8 +185,11 @@ pub struct EnemySpec {
     pub accuracy: f32,
     /// 키 (m, 사람 1.8). 폭은 키의 0.4배.
     pub height: f32,
-    /// 몸 색, sRGB 0..1.
+    /// 몸 색, sRGB 0..1 (상자로 그릴 때).
     pub color: [f32; 3],
+    /// 겉모습 모델 — 프로젝트 `assets/models/<이름>.glb`. 빈 문자열이면 상자. 판정은 모델과 상관없이 상자다.
+    /// 지금 있는 모델: "dragonkin"(용인 — 꼬리·뿔이 있는 인간형 전사).
+    pub model: String,
 }
 
 /// 점광원.
@@ -277,6 +280,7 @@ impl GameSpec {
             accuracy: 0.45,
             height: 1.8,
             color: [0.78, 0.24, 0.22],
+            model: String::from("dragonkin"),
         };
         Self {
             title: String::from("연습장"),
@@ -417,6 +421,13 @@ impl GameSpec {
             e.accuracy = finite(e.accuracy, 0.5).clamp(0.0, 1.0);
             e.height = finite(e.height, 1.8).clamp(0.3, 20.0);
             e.color = color(e.color);
+            if !model_name_ok(&e.model) {
+                notes.push(format!(
+                    "{}: 모델 이름 {:?} 을 쓸 수 없어 상자로",
+                    e.name, e.model
+                ));
+                e.model.clear();
+            }
         }
         for l in &mut self.lights {
             l.pos = point(l.pos);
@@ -462,6 +473,19 @@ impl GameSpec {
 /// serde 기본값(`#[serde(default)]`)을 쓰지 않는 이유: 그러면 스키마에서 필수가 빠져 모델이 그 필드를 생략할 수 있다.
 /// 스키마는 늘 전부 필수로 두고, 옛 파일만 여기서 고친다.
 fn upgrade(value: &mut serde_json::Value) {
+    // 적 모델 (2026-12-20 추가) — 없으면 상자
+    if let Some(enemies) = value
+        .get_mut("enemies")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for e in enemies
+            .iter_mut()
+            .filter_map(serde_json::Value::as_object_mut)
+        {
+            e.entry("model")
+                .or_insert_with(|| serde_json::Value::String(String::new()));
+        }
+    }
     let Some(env) = value
         .get_mut("environment")
         .and_then(serde_json::Value::as_object_mut)
@@ -484,6 +508,15 @@ fn upgrade(value: &mut serde_json::Value) {
             serde_json::to_value(FogSpec::none(sky)).unwrap_or_default(),
         );
     }
+}
+
+/// 모델 이름 — 파일 경로 한 조각이 되므로 소문자·숫자·`_`·`-` 만 (빈 문자열 = 상자).
+#[must_use]
+pub fn model_name_ok(name: &str) -> bool {
+    name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
 fn finite(v: f32, fallback: f32) -> f32 {
@@ -541,6 +574,28 @@ mod tests {
     fn a_bad_file_is_refused_with_a_reason() {
         let err = GameSpec::from_json("{\"title\": 3}").unwrap_err();
         assert!(err.contains("게임 명세"), "{err}");
+    }
+
+    #[test]
+    fn enemy_models_upgrade_old_files_and_refuse_paths() {
+        let mut value = serde_json::to_value(GameSpec::starter()).unwrap();
+        for e in value["enemies"].as_array_mut().unwrap() {
+            e.as_object_mut().unwrap().remove("model");
+        }
+        let (spec, notes) = GameSpec::from_json(&value.to_string()).unwrap();
+        assert!(
+            spec.enemies.iter().all(|e| e.model.is_empty()),
+            "예전 파일은 상자"
+        );
+        assert!(notes.is_empty());
+
+        let mut spec = GameSpec::starter();
+        spec.enemies[0].model = String::from("../../secret");
+        spec.enemies[1].model = String::from("Dragonkin");
+        let notes = spec.sanitize();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(spec.enemies[0].model.is_empty() && spec.enemies[1].model.is_empty());
+        assert_eq!(spec.enemies[2].model, "dragonkin");
     }
 
     #[test]
