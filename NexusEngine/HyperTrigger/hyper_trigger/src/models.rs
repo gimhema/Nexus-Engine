@@ -28,9 +28,53 @@ pub struct LoadedModel {
     min_z: f32,
     /// 모델 공간에서 +X 로 가장 먼 끝 (총이면 총구).
     tip: Vec3,
+    /// 묶기 자세의 경계 (모델 공간).
+    min: Vec3,
+    max: Vec3,
 }
 
 impl LoadedModel {
+    /// 키 `height` 로 세웠을 때 몸의 반폭 (m) — 판정 상자용. 팔을 벌린 묶기 자세라 조금 줄인다.
+    #[must_use]
+    pub fn half_width(&self, height: f32) -> f32 {
+        let scale = self.scale_for(height);
+        let size = self.max - self.min;
+        (size.x + size.y) * 0.25 * 0.8 * scale
+    }
+
+    /// `feet` 에 `yaw` 로 키 `height` 로 세웠을 때의 월드 경계 (돌린 네 모서리를 감싼 축 정렬 상자).
+    #[must_use]
+    pub fn world_bounds(&self, feet: Vec3, yaw: f32, height: f32) -> (Vec3, Vec3) {
+        let m = self.transform(feet, yaw, height);
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for i in 0..8 {
+            let c = Vec3::new(
+                if i & 1 == 0 { self.min.x } else { self.max.x },
+                if i & 2 == 0 { self.min.y } else { self.max.y },
+                if i & 4 == 0 { self.min.z } else { self.max.z },
+            );
+            let p = m.transform_point3(c);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        (lo, hi)
+    }
+
+    fn scale_for(&self, height: f32) -> f32 {
+        if self.height > 1e-4 {
+            height / self.height
+        } else {
+            1.0
+        }
+    }
+
+    /// 모델 공간의 가장 높은 곳 (m) — 총이면 손잡이 위 조준경·가늠자 높이.
+    #[must_use]
+    pub fn top(&self) -> f32 {
+        self.max.z
+    }
+
     /// 모델 공간의 +X 끝 — 총구.
     #[must_use]
     pub fn tip(&self) -> Vec3 {
@@ -40,11 +84,7 @@ impl LoadedModel {
     /// 발밑 `feet` 에서 `yaw` 를 보고, 키가 `height` m 가 되게 선 변환.
     #[must_use]
     pub fn transform(&self, feet: Vec3, yaw: f32, height: f32) -> Mat4 {
-        let scale = if self.height > 1e-4 {
-            height / self.height
-        } else {
-            1.0
-        };
+        let scale = self.scale_for(height);
         Mat4::from_scale_rotation_translation(
             Vec3::splat(scale),
             Quat::from_rotation_z(yaw),
@@ -61,6 +101,35 @@ impl LoadedModel {
     #[must_use]
     pub fn skinned(&self) -> bool {
         self.skeleton.joint_count() > 0
+    }
+
+    /// 이름 붙은 노드(소켓·뼈)의 모델 공간 행렬 — 클립 장면 (총의 펌프·볼트를 따라 움직인다).
+    #[must_use]
+    pub fn node(&self, name: &str, clip: Option<&str>, time: f32) -> Option<Mat4> {
+        self.skeleton.node(name, clip, time)
+    }
+
+    /// 두 마디 IK 를 얹은 관절 행렬 (`nexus_assets::Model::pose_ik`).
+    #[must_use]
+    pub fn pose_ik(
+        &self,
+        clip: Option<&str>,
+        time: f32,
+        chains: &[nexus_assets::IkChain<'_>],
+    ) -> Vec<Mat4> {
+        self.skeleton.pose_ik(clip, time, chains)
+    }
+
+    /// 클립이 이 노드(뼈)를 움직이는가.
+    #[must_use]
+    pub fn clip_moves(&self, clip: &str, node: &str) -> bool {
+        self.skeleton.clip_moves(clip, node)
+    }
+
+    /// 노드 이름 → 관절 번호 (`pose` 결과 안).
+    #[must_use]
+    pub fn joint_index(&self, node: &str) -> Option<usize> {
+        self.skeleton.joint_index(node)
     }
 
     /// 클립 길이 — 없는 이름이면 `None`.
@@ -80,11 +149,17 @@ pub struct AnimInput {
     pub died_at: Option<f32>,
     /// 적마다 대기·걷기 위상을 어긋나게 (모두 똑같이 움직이지 않게).
     pub phase: f32,
+    /// 플레이어를 처음 알아본 시각 — 발견 동작.
+    pub alerted_at: f32,
+    /// 탄창 교체가 끝나는 시각 — 그 전이면 재장전 동작.
+    pub reload_until: f32,
+    /// 플레이어를 쫓는 중 (알아봤고 걷는 중) — 달리기 동작.
+    pub chasing: bool,
 }
 
 /// 지금 재생할 `(클립, 시각)`. `duration` 은 그 이름의 클립 길이(없으면 `None`).
 ///
-/// 우선순위: 사망(마지막 자세에서 멈춤) → 피격 → 공격 → 걷기 → 대기. 없는 클립은 건너뛴다 —
+/// 우선순위: 사망(마지막 자세에서 멈춤) → 피격 → 발견 → 탄창 교체 → 공격 → 쫓기(run, 없으면 charge) → 걷기 → 대기. 없는 클립은 건너뛴다 —
 /// 사망 클립이 없으면 대기의 첫 자세로 멈춘다.
 #[must_use]
 pub fn choose_clip(
@@ -106,8 +181,25 @@ pub fn choose_clip(
             None => (duration("idle").map(|_| "idle"), 0.0),
         };
     }
+    let reloading = || {
+        let d = duration("reload")?;
+        let left = a.reload_until - a.now;
+        (left > 0.0).then_some((
+            Some("reload"),
+            (d * (1.0 - left / crate::sim::ENEMY_RELOAD)).clamp(0.0, d),
+        ))
+    };
     once("hit", a.hit_at)
+        .or_else(|| once("alert", a.alerted_at))
+        .or_else(reloading)
         .or_else(|| once("attack", a.shot_at))
+        .or_else(|| {
+            if a.moving && a.chasing {
+                looped("run").or_else(|| looped("charge"))
+            } else {
+                None
+            }
+        })
         .or_else(|| if a.moving { looped("walk") } else { None })
         .or_else(|| looped("idle"))
         .unwrap_or((None, 0.0))
@@ -152,6 +244,37 @@ impl ModelLibrary {
     pub fn get(&self, name: &str) -> Option<&LoadedModel> {
         self.models.get(name).and_then(Option::as_ref)
     }
+}
+
+/// 생성 요청에 적는 소품 모델 이름들 — 엔진 모델 폴더의 `.glb` 중 캐릭터·무기·바닥 타일이 아닌 것.
+#[must_use]
+pub fn prop_catalog() -> Vec<String> {
+    const NOT_PROPS: [&str; 7] = [
+        "bot_",
+        "weapon_",
+        "starter_",
+        "tile_",
+        "case",
+        "alliance_",
+        "hero_",
+    ];
+    let Some(dir) = engine_models_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.strip_suffix(".glb").map(str::to_owned)
+        })
+        .filter(|n| crate::spec::model_name_ok(n) && !NOT_PROPS.iter().any(|p| n.starts_with(p)))
+        .filter(|n| !n.ends_with("_ground") && !n.ends_with("_path"))
+        .collect();
+    names.sort();
+    names
 }
 
 /// 엔진 모델 폴더 — `HT_MODELS`, 아니면 실행 파일에서 위로 올라가며 처음 만나는 `assets/models`,
@@ -202,7 +325,15 @@ fn upload(renderer: &mut dyn Renderer, path: &Path) -> Result<LoadedModel, Strin
                 .map_err(|e| e.to_string())?,
         );
     }
-    let parts = model.mesh_parts(&textures);
+    let mut parts = model.mesh_parts(&textures);
+    // 조준경 렌즈·유리 — 재질 이름에 `lens`·`glass` 가 들어가면 비쳐 보이게 (정조준 때 렌즈 너머가 보이도록)
+    for (part, src) in parts.iter_mut().zip(&model.parts) {
+        let name = src.name.to_ascii_lowercase();
+        if name.contains("lens") || name.contains("glass") {
+            part.alpha = nexus_render::MeshAlpha::Blend { order: 1 };
+            part.color[3] = part.color[3].min(0.22);
+        }
+    }
     let mesh = renderer
         .load_mesh(&MeshDesc {
             label: &label,
@@ -213,6 +344,7 @@ fn upload(renderer: &mut dyn Renderer, path: &Path) -> Result<LoadedModel, Strin
         .map_err(|e| e.to_string())?;
     let (height, min_z) = (model.height(), model.min.z);
     let tip = far_tip(&model.vertices);
+    let (min, max) = (model.min, model.max);
     // 뼈대만 남긴다 — 그림·정점은 GPU 에 있다
     model.images.clear();
     model.vertices.clear();
@@ -223,6 +355,8 @@ fn upload(renderer: &mut dyn Renderer, path: &Path) -> Result<LoadedModel, Strin
         height,
         min_z,
         tip,
+        min,
+        max,
     })
 }
 
@@ -249,6 +383,9 @@ mod tests {
             hit_at: f32::NEG_INFINITY,
             died_at: None,
             phase: 0.0,
+            alerted_at: f32::NEG_INFINITY,
+            reload_until: f32::NEG_INFINITY,
+            chasing: false,
         }
     }
 
@@ -278,6 +415,45 @@ mod tests {
             ..shooting
         };
         assert_eq!(choose_clip(&clips, later).0, Some("walk"));
+    }
+
+    #[test]
+    fn enemies_alert_reload_and_run_when_chasing() {
+        let more = |n: &str| match n {
+            "alert" => Some(0.6),
+            "reload" => Some(1.5),
+            "run" => Some(0.6),
+            other => clips(other),
+        };
+        let spotted = AnimInput {
+            alerted_at: 9.8,
+            ..input()
+        };
+        assert_eq!(choose_clip(&more, spotted).0, Some("alert"));
+        let reloading = AnimInput {
+            reload_until: 10.5,
+            ..input()
+        };
+        let (clip, t) = choose_clip(&more, reloading);
+        assert_eq!(clip, Some("reload"));
+        assert!((t - 1.0).abs() < 1e-4, "1.5초 중 남은 0.5초 → 1.0: {t}");
+        let chase = AnimInput {
+            moving: true,
+            chasing: true,
+            ..input()
+        };
+        assert_eq!(choose_clip(&more, chase).0, Some("run"));
+        let heavy = |n: &str| {
+            if n == "run" {
+                None
+            } else if n == "charge" {
+                Some(0.8)
+            } else {
+                more(n)
+            }
+        };
+        assert_eq!(choose_clip(&heavy, chase).0, Some("charge"));
+        assert_eq!(choose_clip(&clips, chase).0, Some("walk"), "없으면 걷기");
     }
 
     #[test]
@@ -320,7 +496,10 @@ mod tests {
             ("weapon_shotgun", 0.88),
             ("weapon_sniper_rifle", 1.12),
         ] {
-            let bytes = std::fs::read(dir.join(format!("{gun}.glb"))).expect(gun);
+            let Ok(bytes) = std::fs::read(dir.join(format!("{gun}.glb"))) else {
+                eprintln!("건너뜀 — {gun} 없음");
+                return;
+            };
             let model = Model::from_glb(&bytes).expect("glb");
             let tip = far_tip(&model.vertices);
             // 총구는 앞(+X)에, 길이는 설명과 비슷하게, 높이는 손잡이 근처

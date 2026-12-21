@@ -7,6 +7,8 @@ members = [
     "crates/nexus-platform",
     "crates/nexus-render",
     "crates/nexus-render-wgpu",
+    "crates/nexus-ui",
+    "apps/ui-designer",
     "hyper_trigger",
 ]
 
@@ -26,6 +28,7 @@ nexus-core        = { path = "crates/nexus-core" }
 nexus-platform    = { path = "crates/nexus-platform" }
 nexus-render      = { path = "crates/nexus-render" }
 nexus-render-wgpu = { path = "crates/nexus-render-wgpu" }
+nexus-ui          = { path = "crates/nexus-ui" }
 
 # ── 외부 의존 ────────────────────────────────────────────────────────────────
 # egui / egui-wgpu 는 반드시 같은 마이너 버전이어야 한다 (nexus-render-wgpu 의 `ui` 피처).
@@ -45,6 +48,10 @@ gltf              = { version = "1.4", default-features = false, features = ["ut
 rodio             = { version = "0.23", default-features = false, features = ["playback", "vorbis", "wav"] }
 # 시스템 폰트 글자 래스터. egui(epaint) 가 이미 쓰는 크레이트다.
 ab_glyph          = "0.2"
+# 직렬화 (UI RON 파일 · 바인딩 카탈로그 JSON · 명세 JSON).
+serde             = { version = "1.0.230", features = ["derive"] }
+serde_json        = "1.0.157"
+ron               = "0.12"
 
 # 워크스페이스 공통 린트. 크레이트별 개별 설정은 두지 않는다.
 # clippy 를 -D warnings 로 돌리는 것을 전제로 한다 — warn 도 사실상 오류다.

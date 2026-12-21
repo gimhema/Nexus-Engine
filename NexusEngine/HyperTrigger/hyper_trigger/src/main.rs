@@ -14,6 +14,7 @@ mod perf;
 mod project;
 mod render;
 mod sim;
+mod sky;
 mod spec;
 
 use nexus_platform::WindowConfig;

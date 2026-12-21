@@ -43,6 +43,9 @@ const SYSTEM: &str = "\
 - 지형: 축 정렬 상자(blocks)만. 바닥·벽·기둥·계단·다리·건물·엄폐물을 모두 상자로 쌓습니다. 회전·경사는 없습니다.
   계단은 높이 0.4m 이하 단을 이어 붙이면 걸어서 오릅니다. 그보다 높은 단은 점프(jump_speed)로 오릅니다.
 - 플레이어: 걷기·점프·즉발(히트스캔) 사격. 무기는 숫자키 1~9 로 바꿉니다.
+- 이동 능력(player.moves): 달리기(Shift), 회피(Ctrl — 짧게 미끄러지며 그동안 적 탄을 피함), 공중 점프(air_jumps — 1 이면 더블 점프),
+  호버(hover_seconds — 공중에서 Space 를 누르고 있으면 떠 있음), 그래플(grapple_range — E 로 조준한 상자에 갈고리를 걸고 끌려감).
+  레벨을 능력에 맞게 짜십시오 — 그래플이 있으면 높은 곳·건너편 발판을, 호버·더블 점프가 있으면 넓은 틈을 둡니다. 없는 능력은 0.
 - 적: 플레이어를 보면(시선이 상자에 막히지 않으면) 다가와 사거리 안에서 쏩니다. speed 0 이면 포탑.
 - 목표: KillAll(모두 처치) / Reach(지점 도달) / Survive(시간 버티기).
 - 조명: 해(environment.sun — 높이·방향·색·세기, 실내·밤은 세기 0), 하늘 주변광(environment.ambient), 점광원(lights),
@@ -52,6 +55,9 @@ const SYSTEM: &str = "\
   노을은 해를 낮게(10~20도) 주황색으로, 안개 낀 날은 fog 를 가깝게 둡니다.
 - 모델: 적은 봇 모델로 그립니다 — bot_training(연습용·약한 적), bot_trooper(기본 병사), bot_heavy(중장갑·엘리트, 체력을 높게).
   무기마다 1인칭 모델을 고릅니다 — weapon_pistol·weapon_smg·weapon_assault_rifle·weapon_shotgun·weapon_sniper_rifle (성능에 맞게).
+  재장전 방식(reload_style)은 모델에 맞춥니다 — 권총 Pistol, 기관단총·소총 Mag, 산탄총 Pump, 저격 Bolt.
+- 소품(props): 요청 맨 앞에 적힌 소품 모델로 장식·엄폐물을 놓습니다(화로·상자·기둥·나무·바위 등). solid 면 막히고 총알도 막습니다.
+  키(height)는 실제 크기로 — 통 1m, 기둥 3~4m, 나무 5~8m. 목록에 없는 이름은 쓰지 마십시오.
 - 화풍(environment.style): 기본은 Comic — 굵은 잉크 외곽선, 끊긴 명암 단계(bands), 그늘의 빗금(hatching),
   푸르거나 보랏빛 그늘색(shade_tint), 살짝 높인 채도. 사용자가 사실적·부드러운 그림을 원할 때만 Clean 으로.
   코믹은 색이 선명할수록 살아납니다 — 블록·적 색을 탁하게 섞지 말고 또렷한 색 몇 가지로 나누십시오.
@@ -112,7 +118,8 @@ impl Generator {
         if self.pending.is_some() {
             return false;
         }
-        let text = request_text(current, history, prompt, fresh);
+        let props = crate::models::prop_catalog();
+        let text = request_text(current, history, prompt, fresh, &props);
         let (tx, rx) = channel();
         let started = Instant::now();
         let spawned = std::thread::Builder::new()
@@ -167,8 +174,14 @@ pub fn request_text(
     history: &[(String, String)],
     prompt: &str,
     fresh: bool,
+    props: &[String],
 ) -> String {
     let mut text = String::new();
+    if !props.is_empty() {
+        text.push_str("쓸 수 있는 소품 모델(props[].model): ");
+        text.push_str(&props.join(", "));
+        text.push_str("\n\n");
+    }
     let skip = history.len().saturating_sub(HISTORY_LIMIT);
     if history.len() > skip {
         text.push_str("지금까지의 요청과 결과 (오래된 것부터):\n");
@@ -260,13 +273,20 @@ mod tests {
         let history: Vec<(String, String)> = (0..10)
             .map(|i| (format!("요청{i}"), format!("결과{i}")))
             .collect();
-        let text = request_text(&spec, &history, "  적을 두 배로  ", false);
+        let text = request_text(&spec, &history, "  적을 두 배로  ", false, &[]);
         assert!(text.contains("\"title\": \"연습장\""));
         assert!(text.ends_with("요청: 적을 두 배로"));
         assert!(!text.contains("요청3"), "오래된 것은 뺀다");
         assert!(text.contains("요청4") && text.contains("결과9"));
 
-        let fresh = request_text(&spec, &[], "사막 기지", true);
+        let fresh = request_text(
+            &spec,
+            &[],
+            "사막 기지",
+            true,
+            &[String::from("dungeon_brazier")],
+        );
+        assert!(fresh.starts_with("쓸 수 있는 소품 모델(props[].model): dungeon_brazier"));
         assert!(
             !fresh.contains("\"title\""),
             "새로 만들 때는 지금 명세를 보내지 않는다"

@@ -67,6 +67,8 @@ const FACES: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
 pub struct BakeInput {
     boxes: Vec<Aabb>,
     colors: Vec<[f32; 3]>,
+    /// 그림자만 드리우는 상자 (소품) — 면을 만들지 않고, 지형 면을 묻힌 것으로 치지도 않는다.
+    occluders: Vec<Aabb>,
     lights: Vec<LightSpec>,
     sun: SunSpec,
     ambient: [f32; 3],
@@ -98,6 +100,7 @@ impl BakeInput {
                 .map(|b| Aabb::from_center(Vec3::from(b.center), Vec3::from(b.size)))
                 .collect(),
             colors: spec.blocks.iter().map(|b| b.color).collect(),
+            occluders: Vec::new(),
             lights: spec.lights.clone(),
             sun: env.sun.clone(),
             ambient: env.ambient,
@@ -105,6 +108,19 @@ impl BakeInput {
             cell: cell.clamp(0.25, 4.0),
             key,
         }
+    }
+}
+
+impl BakeInput {
+    /// 소품의 그림자 상자를 더한다 — 열쇠에도 들어가 상자가 바뀌면 다시 굽는다.
+    #[must_use]
+    pub fn with_occluders(mut self, boxes: Vec<Aabb>) -> Self {
+        for b in &boxes {
+            let r = |v: Vec3| (v * 100.0).round().to_array();
+            self.key.push_str(&format!("{:?}{:?}", r(b.min), r(b.max)));
+        }
+        self.occluders = boxes;
+        self
     }
 }
 
@@ -124,8 +140,16 @@ pub struct Baked {
 #[must_use]
 pub fn bake(input: &BakeInput, cancel: &AtomicBool) -> Option<Baked> {
     let started = Instant::now();
+    // 묻힌 면은 지형끼리만 본다(소품 상자가 지형 면을 지우면 안 된다), 빛은 소품까지 가린다
     let bvh = Bvh::build(&input.boxes);
-    let ctx = Ctx::new(input, &bvh);
+    let shading = if input.occluders.is_empty() {
+        None
+    } else {
+        let mut all = input.boxes.clone();
+        all.extend(input.occluders.iter().copied());
+        Some(Bvh::build(&all))
+    };
+    let ctx = Ctx::new(input, shading.as_ref().unwrap_or(&bvh), &bvh);
 
     // 면 목록 — 묻힌 면은 뺀다
     let mut jobs = Vec::new();
@@ -245,6 +269,9 @@ impl Face {
 /// 굽는 동안 바뀌지 않는 것.
 struct Ctx<'a> {
     bvh: &'a Bvh,
+    /// 지형만 — 소품 상자 안에 들어간 지형 점은 이것으로 빛을 잰다 (안 그러면 새까매진다).
+    terrain: &'a Bvh,
+    occluders: &'a [Aabb],
     sky: Vec3,
     sun_dir: Vec3,
     sun: Vec3,
@@ -255,7 +282,7 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    fn new(input: &BakeInput, bvh: &'a Bvh) -> Self {
+    fn new(input: &'a BakeInput, bvh: &'a Bvh, terrain: &'a Bvh) -> Self {
         let sun = if input.sun.intensity > 0.0 && input.sun.elevation_deg > -5.0 {
             linear(input.sun.color) * input.sun.intensity * SUN_GAIN
         } else {
@@ -263,6 +290,8 @@ impl<'a> Ctx<'a> {
         };
         Self {
             bvh,
+            terrain,
+            occluders: &input.occluders,
             sky: linear(input.ambient),
             sun_dir: Vec3::from(input.sun.direction()).normalize_or(Vec3::Z),
             sun,
@@ -291,7 +320,13 @@ impl<'a> Ctx<'a> {
                     + f.u * a.clamp(edge_u, f.du - edge_u)
                     + f.v * b.clamp(edge_v, f.dv - edge_v)
                     + f.n * NORMAL_EPS;
-                let light = self.light_at(sample, f.n, f.u, f.v);
+                // 소품 상자가 벽을 파고든 자리 — 지형만으로 잰다
+                let inside = self
+                    .occluders
+                    .iter()
+                    .any(|o| sample.cmpge(o.min).all() && sample.cmple(o.max).all());
+                let bvh = if inside { self.terrain } else { self.bvh };
+                let light = self.light_at(bvh, sample, f.n, f.u, f.v);
                 out.push(MeshVertex {
                     pos: pos.to_array(),
                     normal: f.n.to_array(),
@@ -305,7 +340,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// 한 점(면에서 조금 띄운 표본)의 빛 — 선형 RGB.
-    fn light_at(&self, p: Vec3, n: Vec3, u: Vec3, v: Vec3) -> Vec3 {
+    fn light_at(&self, bvh: &Bvh, p: Vec3, n: Vec3, u: Vec3, v: Vec3) -> Vec3 {
         // 하늘·AO — 반구 광선을 위치 해시만큼 돌려 정점마다 줄무늬가 겹치지 않게
         let spin = hash(p) * std::f32::consts::TAU;
         let (s, c) = spin.sin_cos();
@@ -313,7 +348,7 @@ impl<'a> Ctx<'a> {
         let mut ambient = Vec3::ZERO;
         for d in &self.hemisphere {
             let dir = ru * d.x + rv * d.y + n * d.z;
-            ambient += match self.bvh.nearest(p, dir, FAR) {
+            ambient += match bvh.nearest(p, dir, FAR) {
                 None => self.sky,
                 Some(t) => self.sky * (BOUNCE * (t / AO_RADIUS).min(1.0)),
             };
@@ -322,7 +357,7 @@ impl<'a> Ctx<'a> {
 
         // 해
         let ndl = n.dot(self.sun_dir);
-        if ndl > 0.0 && self.sun != Vec3::ZERO && !self.bvh.occluded(p, self.sun_dir, FAR) {
+        if ndl > 0.0 && self.sun != Vec3::ZERO && !bvh.occluded(p, self.sun_dir, FAR) {
             light += self.sun * ndl;
         }
 
@@ -335,7 +370,7 @@ impl<'a> Ctx<'a> {
             }
             let dir = to / d;
             let wrap = ((n.dot(dir) + 0.25) / 1.25).max(0.0);
-            if wrap <= 0.0 || self.bvh.occluded(p, dir, d - 0.05) {
+            if wrap <= 0.0 || bvh.occluded(p, dir, d - 0.05) {
                 continue;
             }
             let t = 1.0 - d / radius;
@@ -793,6 +828,31 @@ mod tests {
         let behind = top_light(&baked, 2.0, 0.0, 0.0);
         assert!(lit > 0.5, "광원 쪽은 밝다: {lit}");
         assert!(behind < 1e-4, "벽 너머는 빛이 없다: {behind}");
+    }
+
+    #[test]
+    fn a_prop_occluder_shadows_the_floor_without_adding_faces() {
+        let spec = scene(vec![block([0.0, 0.0, -0.5], [20.0, 20.0, 1.0])]);
+        let plain = BakeInput::from_spec(&spec, (AO_RAYS, CELL));
+        let cancel = AtomicBool::new(false);
+        let open = bake(&plain, &cancel).unwrap();
+        let prop = Aabb {
+            min: Vec3::new(-1.0, -1.0, 0.0),
+            max: Vec3::new(1.0, 1.0, 3.0),
+        };
+        let with = plain.clone().with_occluders(vec![prop]);
+        assert_ne!(with.key, plain.key, "상자가 바뀌면 다시 굽는다");
+        let shadowed = bake(&with, &cancel).unwrap();
+        assert_eq!(shadowed.faces, open.faces, "소품은 면을 만들지 않는다");
+        // 소품 바로 옆 바닥이 더 어둡다 (구석 어둠 + 그림자)
+        let near = |b: &Baked| {
+            b.vertices
+                .iter()
+                .filter(|v| v.normal[2] > 0.9 && Vec3::from(v.pos).truncate().length() < 1.6)
+                .map(|v| v.light[0])
+                .sum::<f32>()
+        };
+        assert!(near(&shadowed) < near(&open) * 0.95);
     }
 
     #[test]

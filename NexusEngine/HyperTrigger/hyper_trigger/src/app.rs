@@ -23,7 +23,8 @@
 //! | `HT_PROJECT=<폴더>` | 이 프로젝트를 연다 (`--project` 와 같다) |
 //! | `HT_PLAY=1` | 열자마자 플레이 |
 //! | `HT_TURN=<도>` | 플레이 시작 시 시점을 이만큼 돌린다 (+ 가 왼쪽) |
-//! | `HT_FIRE=1` | 플레이 중 계속 쏜다 |
+//! | `HT_FIRE=1` · `HT_AIM=1` | 플레이 중 계속 쏜다 · 계속 정조준 |
+//! | `HT_SPRINT=1` · `HT_GRAPPLE=1` | 계속 앞으로 달린다 · 플레이 시작에 그래플을 한 번 건다 |
 //! | `HT_SCREENSHOT=out.png` · `HT_SCREENSHOT_FRAME=30` | 그 프레임을 PNG 로 저장하고 끝낸다 |
 //! | `HT_PERF=1` · `HT_PERF_LOG=perf.csv` | 성능 표시를 켜고 시작 · 1초마다 CSV 한 줄 (저사양 기계 측정용) |
 //! | `HT_QUALITY=low\|high` · `HT_DYNRES=0` · `HT_SCALE=0.6` | 품질 강제 · 동적 해상도 끔 · 렌더 배율 고정 |
@@ -153,6 +154,11 @@ pub struct HyperApp {
     cursor_locked: bool,
     auto_turn: f32,
     auto_fire: bool,
+    /// `HT_AIM` — 플레이 중 늘 정조준 (창 없이 확인용).
+    auto_aim: bool,
+    /// `HT_SPRINT` — 플레이 중 늘 앞으로 달린다 · `HT_GRAPPLE` — 플레이를 시작하면 그래플을 한 번 건다 (창 없이 확인용).
+    auto_sprint: bool,
+    auto_grapple: bool,
     /// 굽는 중인 일.
     baking: Option<BakeJob>,
     /// 올려 둔 구운 지형과 그 입력 열쇠.
@@ -174,6 +180,8 @@ pub struct HyperApp {
     /// 명세의 화풍을 따른다 (보기 메뉴 — 끄면 비교용 부드러운 명암).
     style_on: bool,
     adapter: String,
+    /// 하늘 메쉬와 그것을 만든 명세 열쇠 (`sky::key`).
+    sky: Option<(MeshId, String)>,
     /// 올라간 3D 모델과 이번 프레임의 관절 행렬.
     models: ModelLibrary,
     joints: Vec<nexus_core::Mat4>,
@@ -209,6 +217,9 @@ impl HyperApp {
             .unwrap_or(0.0)
             .to_radians();
         app.auto_fire = std::env::var_os("HT_FIRE").is_some();
+        app.auto_aim = std::env::var_os("HT_AIM").is_some();
+        app.auto_sprint = std::env::var_os("HT_SPRINT").is_some();
+        app.auto_grapple = std::env::var_os("HT_GRAPPLE").is_some();
         match project::from_launch() {
             Ok(Some(dir)) => app.open_project(&dir),
             Ok(None) => app.launcher = Some(Launcher::new(None)),
@@ -265,7 +276,22 @@ impl HyperApp {
     /// 지금 명세의 구운 지형이 없고 굽는 중도 아니면 굽기 시작한다 — 돌던 것이 다른 명세면 그만두게 한다.
     fn ensure_bake(&mut self) {
         let Some(p) = &self.project else { return };
-        let input = BakeInput::from_spec(&p.spec, self.quality.bake());
+        // 소품 그림자 — 모델을 읽어 상자를 안 소품만 (가로는 조금 줄여 둥근 소품이 네모 그림자를 덜 드리우게)
+        let occluders = self
+            .world
+            .iter()
+            .flat_map(|w| &w.props)
+            .filter_map(|p| p.bounds)
+            .map(|b| {
+                let c = (b.min + b.max) * 0.5;
+                let half = (b.max - b.min) * 0.5 * Vec3::new(0.8, 0.8, 1.0);
+                crate::sim::Aabb {
+                    min: c - half,
+                    max: c + half,
+                }
+            })
+            .collect();
+        let input = BakeInput::from_spec(&p.spec, self.quality.bake()).with_occluders(occluders);
         self.bake_key.clone_from(&input.key);
         let done = self
             .baked
@@ -349,7 +375,13 @@ impl HyperApp {
             .enemies
             .iter()
             .map(|e| e.model.as_str())
-            .chain(project.spec.weapons.iter().map(|w| w.model.as_str()));
+            .chain(world.props.iter().map(|p| p.model.as_str()))
+            .chain(project.spec.weapons.iter().map(|w| w.model.as_str()))
+            .chain([
+                render::VIEWMODEL_HANDS,
+                render::GRAPPLE_LAUNCHER,
+                render::GRAPPLE_HOOK,
+            ]);
         for name in names {
             if let Some(note) = self.models.ensure(renderer, &project.dir, name) {
                 notes.push(note);
@@ -357,6 +389,56 @@ impl HyperApp {
         }
         for note in notes {
             self.notify(note, true);
+        }
+        self.fit_to_models();
+    }
+
+    /// 하늘 메쉬 — 하늘에 영향을 주는 명세 값이 바뀌면 다시 만든다.
+    fn ensure_sky(&mut self) {
+        let (Some(renderer), Some(project)) = (self.renderer.as_mut(), self.project.as_ref())
+        else {
+            return;
+        };
+        let key = crate::sky::key(&project.spec);
+        if self.sky.as_ref().is_some_and(|(_, k)| *k == key) {
+            return;
+        }
+        if let Some((old, _)) = self.sky.take() {
+            let _ = renderer.unload_mesh(old);
+        }
+        let (v, i) = crate::sky::geometry(&project.spec);
+        let part = crate::sky::part(i.len() as u32);
+        match renderer.load_mesh(&render::cube_desc("sky", &v, &i, &[part])) {
+            Ok(mesh) => self.sky = Some((mesh, key)),
+            Err(e) => self.notify(format!("하늘을 올리지 못함 — {e}"), true),
+        }
+    }
+
+    /// 판정을 모델 크기에 맞춘다 — 적의 몸 폭, 소품의 상자. 월드를 다시 세우면 다시 맞춘다(싸다).
+    fn fit_to_models(&mut self) {
+        let Some(world) = self.world.as_mut() else {
+            return;
+        };
+        let mut new_props = false;
+        for e in &mut world.enemies {
+            if let Some(m) = self.models.get(&e.model) {
+                e.fit_width(m.half_width(e.height));
+            }
+        }
+        for i in 0..world.props.len() {
+            let p = &world.props[i];
+            if p.bounds.is_some() {
+                continue;
+            }
+            if let Some(m) = self.models.get(&p.model) {
+                let (min, max) = m.world_bounds(p.pos, p.yaw, p.height);
+                world.set_prop_box(i, crate::sim::Aabb { min, max });
+                new_props = true;
+            }
+        }
+        // 소품 상자를 새로 알았으면 그림자를 다시 굽는다 (같은 상자면 열쇠가 같아 그대로)
+        if new_props {
+            self.ensure_bake();
         }
     }
 
@@ -638,7 +720,18 @@ impl HyperApp {
             (Some(Mode::Play), Some(w)) => Camera3d {
                 pos: w.player.prev_pos.lerp(w.player.pos, alpha) + Vec3::Z * EYE_HEIGHT,
                 yaw: w.player.yaw,
-                pitch: w.player.pitch,
+                pitch: w.player.view_pitch(),
+                // 정조준 — 시야를 당긴다 (저격은 크게)
+                fov_y: self.observe_cam.fov_y
+                    * (1.0 + (w.weapon().map_or(1.0, crate::sim::aim_zoom) - 1.0) * w.player.aim)
+                    * (1.0 + 0.08 * w.player.sprint)
+                    // 그래플에 끌려가는 동안 시야를 넓혀 속도감
+                    * (1.0
+                        + if w.player.grapple.is_some() && w.player.grapple_fly <= 0.0 {
+                            0.12 * (w.player.grapple_time * 4.0).min(1.0)
+                        } else {
+                            0.0
+                        }),
                 ..self.observe_cam
             },
             _ => self.observe_cam,
@@ -744,6 +837,11 @@ struct UiView<'a> {
     style: bool,
     /// 성능 표시 — 켜져 있으면 줄들.
     perf: Option<Vec<String>>,
+}
+
+/// 저격 조준경을 띄우는가 — 저격 배율 무기로 깊이 조준했을 때.
+fn scope_on(w: &World) -> bool {
+    w.player.aim > 0.85 && w.weapon().is_some_and(|wp| crate::sim::aim_zoom(wp) < 0.5)
 }
 
 fn main_ui(
@@ -1013,14 +1111,106 @@ fn hud(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         );
     }
     let c = rect.center();
+    // 저격 조준경 — 깊이 조준하면 총 대신 둥근 시야
+    let scoped = scope_on(w);
+    if scoped {
+        let r = rect.height().min(rect.width()) * 0.46;
+        let dark = egui::Color32::from_black_alpha(250);
+        // 원 밖을 검게 — 원에서 화면 끝 너머까지 이어지는 고리 메쉬 (선 굵기 기능은 이만큼 두꺼우면 틈이 생긴다)
+        let far = rect.width().hypot(rect.height());
+        let mut ring = egui::Mesh::default();
+        let segs = 96u32;
+        for i in 0..=segs {
+            let t = i as f32 / segs as f32 * std::f32::consts::TAU;
+            let d = egui::vec2(t.cos(), t.sin());
+            ring.colored_vertex(c + d * r, dark);
+            ring.colored_vertex(c + d * far, dark);
+        }
+        for i in 0..segs {
+            let k = i * 2;
+            ring.add_triangle(k, k + 1, k + 3);
+            ring.add_triangle(k, k + 3, k + 2);
+        }
+        painter.add(egui::Shape::mesh(ring));
+        painter.circle_stroke(c, r, egui::Stroke::new(3.0, egui::Color32::BLACK));
+        let line = egui::Stroke::new(1.5, egui::Color32::from_black_alpha(230));
+        painter.line_segment([c - egui::vec2(r, 0.0), c + egui::vec2(r, 0.0)], line);
+        painter.line_segment([c - egui::vec2(0.0, r), c + egui::vec2(0.0, r)], line);
+        painter.circle_filled(c, 2.0, egui::Color32::from_rgb(230, 40, 40));
+    }
     let cross = if w.player.hit_marker > 0.0 {
         egui::Color32::from_rgb(255, 90, 80)
     } else {
         egui::Color32::from_white_alpha(220)
     };
-    for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-        let d = egui::vec2(dx, dy);
-        painter.line_segment([c + d * 4.0, c + d * 11.0], egui::Stroke::new(2.0, cross));
+    // 정조준하면 조준점이 점으로 오므라든다
+    let open = 1.0 - w.player.aim;
+    if !scoped {
+        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let d = egui::vec2(dx, dy);
+            painter.line_segment(
+                [c + d * (1.0 + 3.0 * open), c + d * (2.0 + 9.0 * open)],
+                egui::Stroke::new(2.0, cross),
+            );
+        }
+    }
+
+    // 그래플 — 사거리 안에 걸 곳이 있으면 조준점 둘레에 고리
+    if !scoped && w.grapple_target().is_some() {
+        painter.circle_stroke(
+            c,
+            16.0,
+            egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 220, 255)),
+        );
+    }
+    // 이동 능력 — 체력 막대 위: 회피 준비, 공중 점프, 그래플, 호버 연료
+    {
+        let m = &w.player.moves;
+        let mut parts = Vec::new();
+        if m.dodge_distance > 0.0 {
+            parts.push(if w.player.dodge_cooldown <= 0.0 {
+                String::from("회피 ●")
+            } else {
+                format!("회피 {:.1}", w.player.dodge_cooldown)
+            });
+        }
+        if m.air_jumps > 0 {
+            let left = if w.player.on_ground {
+                m.air_jumps
+            } else {
+                w.player.air_jumps
+            };
+            parts.push(format!("공중 점프 {left}"));
+        }
+        if m.grapple_range > 0.0 {
+            parts.push(String::from(if w.player.grapple.is_some() {
+                "그래플 ◆"
+            } else {
+                "그래플 E"
+            }));
+        }
+        if !parts.is_empty() {
+            label(
+                rect.left_bottom() + egui::vec2(16.0, -64.0),
+                egui::Align2::LEFT_BOTTOM,
+                &parts.join("   "),
+                14.0,
+                egui::Color32::from_rgb(170, 210, 240),
+            );
+        }
+        if m.hover_seconds > 0.0 && w.player.hover_fuel < m.hover_seconds - 1e-3 {
+            let f = (w.player.hover_fuel / m.hover_seconds).clamp(0.0, 1.0);
+            let bar = egui::Rect::from_min_size(
+                rect.left_bottom() + egui::vec2(16.0, -46.0),
+                egui::vec2(220.0, 5.0),
+            );
+            painter.rect_filled(bar, 2.0, egui::Color32::from_black_alpha(150));
+            painter.rect_filled(
+                egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * f, bar.height())),
+                2.0,
+                egui::Color32::from_rgb(120, 220, 255),
+            );
+        }
     }
 
     // 체력
@@ -1056,6 +1246,30 @@ fn hud(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         15.0,
         text,
     );
+    // 탄 — 탄창이 있는 무기만
+    if let Some(wpn) = w.weapon()
+        && wpn.magazine > 0
+    {
+        let ammo = w.player.ammo.get(w.player.weapon).copied().unwrap_or(0);
+        let line = if w.player.reload > 0.0 {
+            String::from("재장전…")
+        } else {
+            format!("{ammo} / {}", wpn.magazine)
+        };
+        let color = if ammo == 0 || w.player.reload > 0.0 {
+            egui::Color32::from_rgb(240, 190, 80)
+        } else {
+            text
+        };
+        let rows = w.weapons.len() as f32;
+        label(
+            rect.right_bottom() + egui::vec2(-16.0, -22.0 - rows * 19.0),
+            egui::Align2::RIGHT_BOTTOM,
+            &line,
+            24.0,
+            color,
+        );
+    }
 
     // 목표
     let progress = match w.goal.kind {
@@ -1317,8 +1531,14 @@ impl App for HyperApp {
                     self.set_mode(Mode::Observe);
                     return;
                 }
-                if pressed(KeyCode::KeyR) {
+                // R — 게임이 끝났으면 처음부터, 진행 중이면 재장전
+                let over = self
+                    .world
+                    .as_ref()
+                    .is_some_and(|w| w.state != crate::sim::State::Playing);
+                if over && pressed(KeyCode::KeyR) {
                     self.rebuild_world();
+                    return;
                 }
                 // 커서가 풀렸으면(창 밖으로 포커스를 잃었다 돌아옴) 뷰를 눌러 다시 잠근다
                 if !self.cursor_locked && input.button_pressed(MouseButton::Left) {
@@ -1343,16 +1563,28 @@ impl App for HyperApp {
                     KeyCode::Digit8,
                     KeyCode::Digit9,
                 ];
+                let grapple_once = std::mem::take(&mut self.auto_grapple);
                 let controls = Controls {
                     walk: Vec2::new(
-                        axis(KeyCode::KeyW, KeyCode::KeyS),
+                        if self.auto_sprint {
+                            1.0
+                        } else {
+                            axis(KeyCode::KeyW, KeyCode::KeyS)
+                        },
                         axis(KeyCode::KeyA, KeyCode::KeyD),
                     ),
                     jump: key(KeyCode::Space),
+                    jump_pressed: pressed(KeyCode::Space),
+                    sprint: key(KeyCode::ShiftLeft) || key(KeyCode::ShiftRight) || self.auto_sprint,
+                    dodge: pressed(KeyCode::ControlLeft) || pressed(KeyCode::KeyC),
+                    grapple: pressed(KeyCode::KeyE) || grapple_once,
                     fire: (self.cursor_locked && input.button_held(MouseButton::Left))
                         || self.auto_fire,
                     turn: -look * LOOK_SENSITIVITY,
                     select: digits.iter().position(|&d| pressed(d)),
+                    reload: pressed(KeyCode::KeyR),
+                    aim: (self.cursor_locked && input.button_held(MouseButton::Right))
+                        || self.auto_aim,
                 };
                 if let Some(w) = self.world.as_mut() {
                     w.step(dt, &controls);
@@ -1402,6 +1634,7 @@ impl App for HyperApp {
         self.commands.clear();
         self.view_cam = self.frame_camera(alpha);
         self.ensure_models();
+        self.ensure_sky();
         self.joints.clear();
         // 필드 단위로 빌린다 — 아래에서 self.commands 를 고쳐 쓰므로
         let (baked, probes) = match &self.baked {
@@ -1424,6 +1657,8 @@ impl App for HyperApp {
                     live_lights: self.quality.live_lights(),
                     models: &self.models,
                     style: self.style_on,
+                    sky: self.sky.as_ref().map(|(m, _)| *m),
+                    high: self.quality == Quality::High,
                 },
                 meshes,
                 &mut self.commands,

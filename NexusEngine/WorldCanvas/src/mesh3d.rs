@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::path::{Path, PathBuf};
 
-use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec2, Vec3};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -62,6 +62,26 @@ struct ModelSrc {
     colliders: Vec<ColliderSrc>,
     #[serde(default)]
     springs: Vec<SpringSrc>,
+    #[serde(default)]
+    points: Vec<PointSrc>,
+}
+
+/// 이름 붙은 소켓 점 — glTF 빈 노드(empty node)로 내보낸다.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PointSrc {
+    name: String,
+    /// 모델 좌표 위치.
+    at: V3,
+    /// 앞(+Z) 방향 (선택).
+    #[serde(default)]
+    facing: Option<V3>,
+    /// 위(+Y) 방향 (선택).
+    #[serde(default)]
+    up: Option<V3>,
+    /// 붙일 뼈 이름 (선택 — 없으면 씬 루트).
+    #[serde(default)]
+    bone: Option<String>,
 }
 
 /// 구 충돌체 — 스프링 본(머리카락 등)이 파고들지 않게.
@@ -3418,6 +3438,47 @@ impl Builder {
                 "joints": (1..=src.bones.len()).collect::<Vec<_>>(),
                 "inverseBindMatrices": ibm_acc,
             }));
+        }
+
+        // 이름 붙은 소켓 점 — 메쉬 없는 빈 노드로 남긴다.
+        for p in &src.points {
+            let (local_pos, parent_node) = if let Some(bname) = &p.bone {
+                let &bi = self.bone_index.get(bname).ok_or_else(|| {
+                    Error::new(format!("소켓 점 {}: 없는 뼈 {bname}", p.name))
+                })?;
+                (v(p.at) - heads[bi], Some(bi + 1))
+            } else {
+                (v(p.at), None)
+            };
+            let mut n = json!({
+                "name": p.name,
+                "translation": local_pos.to_array(),
+            });
+            if p.facing.is_some() || p.up.is_some() {
+                let z = p.facing.map_or(Vec3::Z, v).normalize_or(Vec3::Z);
+                let up_hint = p.up.map_or(Vec3::Y, v).normalize_or(Vec3::Y);
+                let up_hint = if z.dot(up_hint).abs() > 0.999 {
+                    Vec3::X
+                } else {
+                    up_hint
+                };
+                let x = up_hint.cross(z).normalize_or(Vec3::X);
+                let y = z.cross(x).normalize_or(Vec3::Y);
+                let q = Quat::from_mat3(&Mat3::from_cols(x, y, z));
+                n["rotation"] = json!([q.x, q.y, q.z, q.w]);
+            }
+            let idx = nodes.len();
+            nodes.push(n);
+            if let Some(pnode) = parent_node {
+                let arr = nodes[pnode]
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("children")
+                    .or_insert_with(|| json!([]));
+                arr.as_array_mut().unwrap().push(json!(idx));
+            } else {
+                scene_nodes.push(idx);
+            }
         }
 
         let mut animations = Vec::new();

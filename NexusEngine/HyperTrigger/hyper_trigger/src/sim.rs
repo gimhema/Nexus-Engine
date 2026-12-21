@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 use nexus_core::{Vec2, Vec3};
 
-use crate::spec::{GameSpec, GoalKind, GoalSpec, WeaponSpec};
+use crate::spec::{GameSpec, GoalKind, GoalSpec, MoveSpec, WeaponSpec};
 
 /// 중력 가속도 (m/s²) — 실제(9.8)보다 세게: 게임에서 점프가 둥둥 뜨지 않게.
 pub const GRAVITY: f32 = 20.0;
@@ -181,6 +181,18 @@ pub struct Controls {
     pub turn: Vec2,
     /// 무기 바꾸기 (0 부터).
     pub select: Option<usize>,
+    /// 재장전 (눌린 tick 에 true).
+    pub reload: bool,
+    /// 정조준 (누르고 있는 동안).
+    pub aim: bool,
+    /// 점프 키가 이번 tick 에 눌렸나 — 공중 점프는 새로 누를 때만 (`jump` 는 누르고 있는 동안).
+    pub jump_pressed: bool,
+    /// 달리기 (누르고 있는 동안).
+    pub sprint: bool,
+    /// 회피 (눌린 tick 에 true).
+    pub dodge: bool,
+    /// 그래플 걸기/풀기 (눌린 tick 에 true).
+    pub grapple: bool,
 }
 
 /// 플레이어.
@@ -205,7 +217,70 @@ pub struct Player {
     pub hit_marker: f32,
     /// 총구 섬광 (초).
     pub muzzle: f32,
+    /// 무기마다 탄창에 남은 탄 (탄창 0 = 무한인 무기는 늘 0).
+    pub ammo: Vec<u32>,
+    /// 재장전 남은 시간 (초, 0 = 안 함)과 전체 길이.
+    pub reload: f32,
+    pub reload_total: f32,
+    /// 반동 (1 = 막 쏨, 0 으로 줄어든다) — 1인칭 총 움직임용.
+    pub recoil: f32,
+    /// 마지막으로 쏜 시각 (월드 시간) — 1인칭 손 애니메이션용.
+    pub fired_at: f32,
+    /// 반동으로 들린 시점 (라디안, 위 +). 쏠 때마다 쌓이고 저절로 돌아온다 — 조준에도 들어간다.
+    pub kick: f32,
+    /// 정조준 정도 (0 = 허리, 1 = 조준) — 시야 좁힘·퍼짐·걸음·손 자세.
+    pub aim: f32,
+    /// 이번 재장전에서 넣을 탄 수 (펌프식 손 동작이 한 발씩 넣는 횟수).
+    pub reload_shells: u32,
+    /// 무기를 꺼낸 시각 (월드 시간) — 꺼내기 동작.
+    pub equip_at: f32,
+    /// 이동 능력 (명세).
+    pub moves: MoveSpec,
+    /// 달리는 정도 (0..1) — 속도·시야·1인칭 총 자세.
+    pub sprint: f32,
+    /// 회피 남은 시간 (초, 0 = 안 함), 방향, 재사용 대기.
+    pub dodge: f32,
+    pub dodge_dir: Vec3,
+    pub dodge_cooldown: f32,
+    /// 남은 공중 점프.
+    pub air_jumps: u32,
+    /// 호버 연료 (초)와 지금 떠 있나.
+    pub hover_fuel: f32,
+    pub hovering: bool,
+    /// 그래플 갈고리가 걸린 곳 (월드)과 걸린 지 얼마나 됐나.
+    pub grapple: Option<Vec3>,
+    pub grapple_time: f32,
+    /// 갈고리가 아직 날아가는 남은 시간 (초) — 0 이 되어 박혀야 당기기 시작한다.
+    pub grapple_fly: f32,
+    /// 그래플을 쏜 시각·놓은 시각 (월드 시간) — 1인칭 손 동작.
+    pub grapple_fired_at: f32,
+    pub grapple_released_at: f32,
+    /// 땅 점프·공중 점프·착지 시각과 착지 때 떨어지던 속도 (m/s) — 1인칭 손 동작.
+    pub jumped_at: f32,
+    pub air_jumped_at: f32,
+    pub landed_at: f32,
+    pub land_speed: f32,
+    /// 바꾸기 전 무기 — 넣기 동작 동안 그 총을 그린다 (`equip_at` = 바꾼 시각).
+    pub prev_weapon: usize,
 }
+
+/// 갈고리가 날아가는 속도 (m/s).
+pub const HOOK_SPEED: f32 = 90.0;
+/// 무기를 바꾸면 이만큼 못 쏜다 (초) — 넣기 + 꺼내기 동작 길이.
+pub const SWITCH_TIME: f32 = 0.6;
+
+/// 적의 탄창 (발)과 교체 시간 (초).
+pub const ENEMY_MAGAZINE: u32 = 6;
+pub const ENEMY_RELOAD: f32 = 1.5;
+
+/// 회피 한 번의 길이 (초) — 그동안 거리를 고르게 미끄러지고 적 탄을 피한다.
+pub const DODGE_TIME: f32 = 0.22;
+/// 그래플이 끌어당기는 가속 (m/s²)과 최고 속도 (m/s).
+pub const GRAPPLE_PULL: f32 = 42.0;
+pub const GRAPPLE_SPEED: f32 = 24.0;
+/// 그래플을 놓는 거리 (m)와 시간 (초).
+pub const GRAPPLE_RELEASE: f32 = 1.4;
+pub const GRAPPLE_MAX_TIME: f32 = 4.0;
 
 impl Player {
     /// 눈 위치.
@@ -214,13 +289,31 @@ impl Player {
         self.pos + Vec3::Z * EYE_HEIGHT
     }
 
+    /// 반동을 더한 시점 높이 (라디안).
+    #[must_use]
+    pub fn view_pitch(&self) -> f32 {
+        (self.pitch + self.kick).clamp(-1.55, 1.55)
+    }
+
     /// 보는 방향.
     #[must_use]
     pub fn forward(&self) -> Vec3 {
         let (sy, cy) = self.yaw.sin_cos();
-        let (sp, cp) = self.pitch.sin_cos();
+        let (sp, cp) = self.view_pitch().sin_cos();
         Vec3::new(cy * cp, sy * cp, sp)
     }
+}
+
+/// 소품 하나 (겉모습 모델). 막히는 소품의 상자는 앱이 모델을 읽은 뒤 [`World::set_prop_box`] 로 준다.
+#[derive(Clone, Debug)]
+pub struct Prop {
+    pub model: String,
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub height: f32,
+    pub solid: bool,
+    /// 판정 상자 — 아직 모르면(모델을 읽기 전·없음) `None`.
+    pub bounds: Option<Aabb>,
 }
 
 /// 적 하나.
@@ -247,6 +340,13 @@ pub struct Enemy {
     pub died_at: Option<f32>,
     /// 이번 tick 에 걸었나.
     pub moving: bool,
+    /// 모델에 맞춘 판정 반폭 (m) — 없으면 키의 0.2배.
+    fit: Option<f32>,
+    /// 플레이어를 처음 알아본 시각 (월드 시간) — 발견 동작.
+    pub alerted_at: f32,
+    /// 탄창 교체가 끝나는 시각 — 그 전에는 쏘지 않는다 (재장전 동작).
+    pub reload_until: f32,
+    shots: u32,
     speed: f32,
     damage: u32,
     attack_range: f32,
@@ -265,7 +365,26 @@ impl Enemy {
 
     #[must_use]
     pub fn half(&self) -> f32 {
-        self.height * 0.2
+        self.fit.unwrap_or(self.height * 0.2)
+    }
+
+    /// 판정 반폭을 모델 크기에 맞춘다 (앱이 모델을 읽은 뒤). 터무니없는 값은 키에 비례해 자른다.
+    pub fn fit_width(&mut self, half: f32) {
+        if half.is_finite() && half > 0.0 {
+            self.fit = Some(half.clamp(self.height * 0.1, self.height * 0.4));
+        }
+    }
+
+    /// 손에 든 총의 총구 자리 (궤적이 나가는 곳 — 겉모습만, 판정은 눈에서).
+    #[must_use]
+    pub fn muzzle(&self) -> Vec3 {
+        let (s, c) = self.yaw.sin_cos();
+        let fwd = Vec3::new(c, s, 0.0);
+        let right = Vec3::new(s, -c, 0.0);
+        self.pos
+            + Vec3::Z * (self.height * 0.6)
+            + fwd * (self.height * 0.3)
+            + right * (self.height * 0.17)
     }
 
     #[must_use]
@@ -286,6 +405,8 @@ pub struct Tracer {
     pub life: f32,
     /// 플레이어가 쏜 것인가 (색이 다르다).
     pub mine: bool,
+    /// 쏜 적 번호 — 그릴 때 그 적 모델의 총구 소켓에서 낸다.
+    pub shooter: Option<usize>,
 }
 
 /// 판의 상태.
@@ -299,11 +420,13 @@ pub enum State {
 /// 세운 월드.
 #[derive(Debug)]
 pub struct World {
+    /// 막는 상자 — 앞쪽 `block_colors.len()` 개가 지형, 그 뒤가 막히는 소품.
     pub blocks: Vec<Aabb>,
     pub block_colors: Vec<[f32; 3]>,
     grid: Grid,
     pub player: Player,
     pub enemies: Vec<Enemy>,
+    pub props: Vec<Prop>,
     pub weapons: Vec<WeaponSpec>,
     pub goal: GoalSpec,
     pub tracers: Vec<Tracer>,
@@ -342,6 +465,33 @@ impl World {
             hurt: 0.0,
             hit_marker: 0.0,
             muzzle: 0.0,
+            ammo: spec.weapons.iter().map(|w| w.magazine).collect(),
+            reload: 0.0,
+            reload_total: 0.0,
+            recoil: 0.0,
+            fired_at: f32::NEG_INFINITY,
+            kick: 0.0,
+            aim: 0.0,
+            reload_shells: 0,
+            equip_at: 0.0,
+            moves: p.moves.clone(),
+            sprint: 0.0,
+            dodge: 0.0,
+            dodge_dir: Vec3::ZERO,
+            dodge_cooldown: 0.0,
+            air_jumps: p.moves.air_jumps,
+            hover_fuel: p.moves.hover_seconds,
+            hovering: false,
+            grapple: None,
+            grapple_time: 0.0,
+            grapple_fly: 0.0,
+            grapple_fired_at: f32::NEG_INFINITY,
+            grapple_released_at: f32::NEG_INFINITY,
+            jumped_at: f32::NEG_INFINITY,
+            air_jumped_at: f32::NEG_INFINITY,
+            landed_at: f32::NEG_INFINITY,
+            land_speed: 0.0,
+            prev_weapon: 0,
         };
         let enemies = spec
             .enemies
@@ -363,6 +513,10 @@ impl World {
                 hit_at: f32::NEG_INFINITY,
                 died_at: None,
                 moving: false,
+                fit: None,
+                alerted_at: f32::NEG_INFINITY,
+                reload_until: f32::NEG_INFINITY,
+                shots: 0,
                 speed: e.speed,
                 damage: e.damage,
                 attack_range: e.attack_range,
@@ -380,6 +534,18 @@ impl World {
             blocks,
             player,
             enemies,
+            props: spec
+                .props
+                .iter()
+                .map(|p| Prop {
+                    model: p.model.clone(),
+                    pos: Vec3::from(p.pos),
+                    yaw: p.yaw_deg.to_radians(),
+                    height: p.height,
+                    solid: p.solid,
+                    bounds: None,
+                })
+                .collect(),
             weapons: spec.weapons.clone(),
             goal: spec.goal.clone(),
             tracers: Vec::new(),
@@ -395,6 +561,38 @@ impl World {
     #[must_use]
     pub fn enemies_left(&self) -> usize {
         self.enemies.iter().filter(|e| e.alive()).count()
+    }
+
+    /// 소품 `i` 의 판정 상자를 정한다 (모델 크기). 막히는 소품이면 막는 상자에 넣는다.
+    pub fn set_prop_box(&mut self, i: usize, bounds: Aabb) {
+        let Some(prop) = self.props.get_mut(i) else {
+            return;
+        };
+        if prop.bounds == Some(bounds) {
+            return;
+        }
+        prop.bounds = Some(bounds);
+        // 지형 뒤를 막히는 소품으로 다시 채우고 격자를 새로 — 모델을 처음 읽을 때 한 번씩이라 싸다
+        self.blocks.truncate(self.block_colors.len());
+        self.blocks.extend(
+            self.props
+                .iter()
+                .filter(|p| p.solid)
+                .filter_map(|p| p.bounds),
+        );
+        self.grid = Grid::build(&self.blocks);
+    }
+
+    /// 지금 조준한 곳에 그래플을 걸 수 있으면 그 점 — HUD 표시용.
+    #[must_use]
+    pub fn grapple_target(&self) -> Option<Vec3> {
+        let p = &self.player;
+        if p.moves.grapple_range <= 0.0 || p.grapple.is_some() {
+            return None;
+        }
+        let (eye, dir, range) = (p.eye(), p.forward(), p.moves.grapple_range);
+        let (t, _) = self.trace(eye, dir, range, None);
+        (t < range - 1e-3).then(|| eye + dir * t)
     }
 
     /// 지금 든 무기.
@@ -417,6 +615,8 @@ impl World {
         p.hurt = (p.hurt - dt).max(0.0);
         p.hit_marker = (p.hit_marker - dt).max(0.0);
         p.muzzle = (p.muzzle - dt).max(0.0);
+        p.recoil *= (-dt * 12.0).exp();
+        p.kick *= (-dt * 14.0).exp();
         for e in &mut self.enemies {
             e.flash = (e.flash - dt).max(0.0);
         }
@@ -430,6 +630,26 @@ impl World {
     }
 
     fn step_player(&mut self, dt: f32, c: &Controls) {
+        let now = self.time;
+        // 그래플 — 걸려 있으면 풀고, 아니면 조준한 곳(상자·적)에 사거리 안이면 건다
+        if c.grapple {
+            let p = &self.player;
+            if p.grapple.is_some() {
+                self.player.grapple = None;
+                self.player.grapple_released_at = now;
+            } else if p.moves.grapple_range > 0.0 && p.health > 0 {
+                let (eye, dir, range) = (p.eye(), p.forward(), p.moves.grapple_range);
+                let (t, _) = self.trace(eye, dir, range, None);
+                if t < range - 1e-3 {
+                    let p = &mut self.player;
+                    p.grapple = Some(eye + dir * (t - 0.05));
+                    p.grapple_time = 0.0;
+                    p.grapple_fly = (t / HOOK_SPEED).max(0.05);
+                    p.grapple_fired_at = now;
+                    p.dodge = 0.0;
+                }
+            }
+        }
         let p = &mut self.player;
         p.yaw = (p.yaw + c.turn.x).rem_euclid(std::f32::consts::TAU);
         p.pitch = (p.pitch + c.turn.y).clamp(-1.55, 1.55);
@@ -437,8 +657,11 @@ impl World {
             && slot < self.weapons.len()
             && slot != p.weapon
         {
+            p.prev_weapon = p.weapon;
             p.weapon = slot;
-            p.cooldown = p.cooldown.max(0.15);
+            p.cooldown = p.cooldown.max(SWITCH_TIME);
+            p.reload = 0.0; // 바꾸면 재장전은 취소
+            p.equip_at = now;
         }
 
         // 걷기 — 땅에서는 바로 그 속도, 공중에서는 조금씩만 바꾼다
@@ -446,19 +669,120 @@ impl World {
         let fwd = Vec3::new(cy, sy, 0.0);
         let left = Vec3::new(-sy, cy, 0.0);
         let walk = c.walk.clamp_length_max(1.0);
-        let wish = (fwd * walk.x + left * walk.y) * p.speed;
-        let blend = if p.on_ground {
+        let m = p.moves.clone();
+        // 땅에 닿으면 공중 점프·호버 연료가 다시 찬다 (연료는 1초에 가득)
+        if p.on_ground {
+            p.air_jumps = m.air_jumps;
+            p.hover_fuel = (p.hover_fuel + m.hover_seconds * dt).min(m.hover_seconds);
+        }
+        p.dodge_cooldown = (p.dodge_cooldown - dt).max(0.0);
+        // 달리기 — 앞으로 갈 때만, 그래플·회피 중이 아닐 때. 달리면 정조준이 풀린다
+        let sprint_target = if c.sprint
+            && walk.x > 0.1
+            && m.sprint_speed > p.speed
+            && p.grapple.is_none()
+            && p.dodge <= 0.0
+        {
             1.0
         } else {
-            (dt * 4.0).min(1.0)
+            0.0
         };
-        p.vel.x += (wish.x - p.vel.x) * blend;
-        p.vel.y += (wish.y - p.vel.y) * blend;
-        if c.jump && p.on_ground && p.jump > 0.0 {
+        p.sprint += (sprint_target - p.sprint) * (dt * 10.0).min(1.0);
+        // 정조준 — 재장전·달리기 중에는 풀린다. 조준하면 걸음이 느려진다
+        let aim_target = if c.aim && p.reload <= 0.0 && sprint_target < 0.5 {
+            1.0
+        } else {
+            0.0
+        };
+        p.aim += (aim_target - p.aim) * (dt * 12.0).min(1.0);
+        let speed = p.speed + (m.sprint_speed.max(p.speed) - p.speed) * p.sprint;
+        let wish = (fwd * walk.x + left * walk.y) * speed * (1.0 - 0.45 * p.aim);
+
+        // 회피 — 누르는 방향(없으면 뒤로)으로 짧게 미끄러진다. 그동안 적 탄을 피한다
+        if c.dodge
+            && p.dodge <= 0.0
+            && p.dodge_cooldown <= 0.0
+            && m.dodge_distance > 0.0
+            && p.grapple.is_none()
+        {
+            let dir = (fwd * walk.x + left * walk.y).normalize_or(-fwd);
+            p.dodge = DODGE_TIME;
+            p.dodge_dir = dir;
+            p.dodge_cooldown = m.dodge_cooldown;
+            p.sprint = 0.0;
+        }
+        if p.dodge > 0.0 {
+            p.dodge = (p.dodge - dt).max(0.0);
+            let v = p.dodge_dir * (m.dodge_distance / DODGE_TIME);
+            p.vel.x = v.x;
+            p.vel.y = v.y;
+        } else {
+            // 땅에서는 바로 그 속도, 공중에서는 조금씩, 그래플에 끌려가는 동안은 거의 안 바뀐다
+            let blend = if p.grapple.is_some() {
+                (dt * 1.5).min(1.0)
+            } else if p.on_ground {
+                1.0
+            } else if p.hovering {
+                (dt * 6.0).min(1.0)
+            } else {
+                (dt * 4.0).min(1.0)
+            };
+            p.vel.x += (wish.x - p.vel.x) * blend;
+            p.vel.y += (wish.y - p.vel.y) * blend;
+        }
+
+        // 점프 — 땅에서는 누르고 있어도, 공중 점프는 새로 누를 때만. 그래플 중에 누르면 놓고 뛰어오른다
+        if p.grapple.is_some() && c.jump_pressed {
+            p.grapple = None;
+            p.grapple_released_at = now;
+            p.vel.z = p.vel.z.max(p.jump);
+        } else if c.jump && p.on_ground && p.jump > 0.0 {
             p.vel.z = p.jump;
             p.on_ground = false;
+            p.jumped_at = now;
+        } else if c.jump_pressed && !p.on_ground && p.air_jumps > 0 && p.jump > 0.0 {
+            p.vel.z = p.jump * 0.92;
+            p.air_jumps -= 1;
+            p.air_jumped_at = now;
         }
-        p.vel.z -= GRAVITY * dt;
+
+        // 호버 — 공중에서 점프를 누르고 있고 내려오는 중이면 떠 있는다 (연료를 쓴다)
+        p.hovering = !p.on_ground
+            && c.jump
+            && !c.jump_pressed
+            && p.grapple.is_none()
+            && p.vel.z <= 0.5
+            && p.hover_fuel > 0.0
+            && m.hover_seconds > 0.0;
+        if p.hovering {
+            p.hover_fuel = (p.hover_fuel - dt).max(0.0);
+        }
+
+        // 그래플 — 갈고리 쪽으로 끌어당긴다. 가까워지거나 오래되면 놓는다
+        // 갈고리가 날아가는 동안은 당기지 않는다 (박혀야 당긴다)
+        let pulling = p.grapple.is_some() && p.grapple_fly <= 0.0;
+        if p.grapple.is_some() && p.grapple_fly > 0.0 {
+            p.grapple_fly = (p.grapple_fly - dt).max(0.0);
+        } else if let Some(anchor) = p.grapple {
+            p.grapple_time += dt;
+            let to = anchor - p.eye();
+            let d = to.length();
+            if d < GRAPPLE_RELEASE || p.grapple_time > GRAPPLE_MAX_TIME {
+                p.grapple = None;
+                p.grapple_released_at = now;
+            } else {
+                p.vel += to / d * (GRAPPLE_PULL * dt);
+                p.vel = p.vel.clamp_length_max(GRAPPLE_SPEED);
+            }
+        }
+        if p.hovering {
+            // 거의 멈춰 떠 있게 — 아주 천천히 내려온다
+            p.vel.z += (-0.3 - p.vel.z) * (dt * 8.0).min(1.0);
+        } else if !pulling {
+            p.vel.z -= GRAVITY * dt;
+        } else {
+            p.vel.z -= GRAVITY * 0.35 * dt;
+        }
 
         let delta = p.vel * dt;
         let was_grounded = p.on_ground;
@@ -473,6 +797,11 @@ impl World {
             was_grounded,
         );
         p.pos = moved.pos;
+        // 착지 — 공중에 있다가 땅에 닿은 순간 (손 동작의 세기용으로 떨어지던 속도도)
+        if moved.ground && !was_grounded && p.vel.z < -2.0 {
+            p.landed_at = now;
+            p.land_speed = -p.vel.z;
+        }
         p.on_ground = moved.ground;
         if moved.ground || (moved.ceiling && p.vel.z > 0.0) {
             p.vel.z = 0.0;
@@ -484,16 +813,47 @@ impl World {
             return;
         }
 
+        // 재장전 — 탄창이 있는 무기만. 끝나면 가득
+        let magazine = self.weapons.get(p.weapon).map_or(0, |w| w.magazine);
+        let ammo = p.ammo.get(p.weapon).copied().unwrap_or(0);
+        if p.reload > 0.0 {
+            p.reload -= dt;
+            if p.reload <= 0.0 {
+                p.reload = 0.0;
+                if let Some(a) = p.ammo.get_mut(p.weapon) {
+                    *a = magazine;
+                }
+            }
+        } else if magazine > 0 && ammo < magazine && (c.reload || (c.fire && ammo == 0)) {
+            let total = self.weapons.get(p.weapon).map_or(1.0, |w| w.reload_seconds);
+            p.reload = total.max(0.05);
+            p.reload_total = p.reload;
+            p.reload_shells = magazine - ammo;
+        }
+
         // 쏘기
         p.cooldown = (p.cooldown - dt).max(0.0);
+        let loaded = magazine == 0 || p.ammo.get(p.weapon).is_some_and(|&a| a > 0);
         if c.fire
             && p.cooldown <= 0.0
+            && p.reload <= 0.0
+            && loaded
             && p.health > 0
             && let Some(w) = self.weapons.get(p.weapon).cloned()
         {
             p.cooldown = 1.0 / w.fire_rate;
             p.muzzle = 0.05;
+            p.recoil = 1.0;
+            p.fired_at = now;
+            if magazine > 0
+                && let Some(a) = p.ammo.get_mut(p.weapon)
+            {
+                *a -= 1;
+            }
             self.fire_player(&w);
+            // 반동은 쏜 다음에 — 첫 발은 조준한 곳으로 간다
+            let p = &mut self.player;
+            p.kick = (p.kick + recoil_kick(&w) * (1.0 - 0.5 * p.aim)).min(0.2);
         }
     }
 
@@ -502,7 +862,9 @@ impl World {
         let fwd = self.player.forward();
         let mut hit_any = false;
         for _ in 0..w.pellets {
-            let dir = spread(fwd, w.spread_deg.to_radians(), &mut self.rng);
+            // 정조준하면 덜 퍼진다
+            let cone = w.spread_deg.to_radians() * (1.0 - 0.75 * self.player.aim);
+            let dir = spread(fwd, cone, &mut self.rng);
             let (t, target) = self.trace(eye, dir, w.range, None);
             let end = eye + dir * t;
             // 궤적은 총구(눈 조금 아래 오른쪽, 1인칭 총 끝 — render.rs 와 맞춘다)에서
@@ -513,6 +875,7 @@ impl World {
                 to: end,
                 life: TRACER_LIFE,
                 mine: true,
+                shooter: None,
             });
             if let Some(i) = target {
                 hit_any = true;
@@ -613,8 +976,12 @@ impl World {
             if self.enemies[i].sight_timer <= 0.0 {
                 self.enemies[i].sight_timer += SIGHT_INTERVAL;
                 let sees = dist <= SIGHT_RANGE && self.clear_line(eye, target);
+                let now = self.time;
                 let e = &mut self.enemies[i];
                 e.sees_player = sees;
+                if sees && !e.alert {
+                    e.alerted_at = now;
+                }
                 if sees {
                     e.alert = true;
                 }
@@ -660,15 +1027,27 @@ impl World {
 
             // 쏘기
             e.cooldown -= dt;
-            if e.alert && e.sees_player && dist <= e.attack_range && e.cooldown <= 0.0 {
+            if e.alert
+                && e.sees_player
+                && dist <= e.attack_range
+                && e.cooldown <= 0.0
+                && self.time >= e.reload_until
+            {
                 e.cooldown = 1.0 / e.fire_rate;
                 e.shot_at = self.time;
+                // 몇 발마다 탄창 교체 — 플레이어가 치고 들어갈 틈
+                e.shots += 1;
+                if e.shots >= ENEMY_MAGAZINE {
+                    e.shots = 0;
+                    e.reload_until = self.time + ENEMY_RELOAD;
+                }
                 let chance = e.accuracy * (1.0 - 0.5 * (dist / e.attack_range).min(1.0));
                 let damage = e.damage as i32;
-                let from = e.eye();
+                let from = e.muzzle();
                 let name = e.name.clone();
                 let roll = next_f32(&mut self.rng);
-                let hit = roll < chance;
+                // 회피 중에는 맞지 않는다
+                let hit = roll < chance && self.player.dodge <= 0.0;
                 let to = if hit {
                     target
                 } else {
@@ -685,6 +1064,7 @@ impl World {
                     to,
                     life: TRACER_LIFE,
                     mine: false,
+                    shooter: Some(i),
                 });
                 if hit {
                     let p = &mut self.player;
@@ -826,6 +1206,32 @@ fn move_body(
 }
 
 /// 방향을 원뿔 `angle`(라디안) 안에서 흔든다.
+/// 한 발에 시점이 들리는 양 (라디안) — 산탄총·저격은 크게, 기관단총은 작게.
+#[must_use]
+pub fn recoil_kick(w: &WeaponSpec) -> f32 {
+    if w.pellets > 1 {
+        0.06
+    } else if w.fire_rate <= 1.5 {
+        0.07
+    } else if w.fire_rate >= 10.0 {
+        0.008
+    } else {
+        0.012
+    }
+}
+
+/// 정조준 때 시야각 배율 — 저격은 크게 당긴다.
+#[must_use]
+pub fn aim_zoom(w: &WeaponSpec) -> f32 {
+    if w.model == "weapon_sniper_rifle"
+        || (w.pellets <= 1 && w.range >= 100.0 && w.fire_rate <= 1.5)
+    {
+        0.3
+    } else {
+        0.72
+    }
+}
+
 fn spread(dir: Vec3, angle: f32, rng: &mut u64) -> Vec3 {
     if angle <= 0.0 {
         return dir;
@@ -971,6 +1377,342 @@ mod tests {
         assert_eq!(world.enemies_left(), 0);
         assert_eq!(world.state, State::Won);
         assert!(world.log.iter().any(|l| l.contains("표적 처치")));
+    }
+
+    #[test]
+    fn an_empty_magazine_reloads_and_switching_cancels_it() {
+        let mut spec = empty_spec();
+        spec.weapons[0].magazine = 3;
+        spec.weapons[0].reload_seconds = 0.5;
+        spec.weapons[0].fire_rate = 30.0;
+        let mut world = World::from_spec(&spec, 1);
+        let fire = Controls {
+            fire: true,
+            ..Controls::default()
+        };
+        run(&mut world, 12, fire);
+        assert_eq!(world.player.ammo[0], 0);
+        assert!(
+            world.player.reload > 0.0,
+            "빈 탄창으로 쏘면 재장전이 시작된다"
+        );
+        run(&mut world, 10, fire);
+        assert_eq!(world.player.ammo[0], 0, "재장전 중에는 쏘지 않는다");
+        assert!(world.player.reload > 0.0);
+        run(&mut world, 30, Controls::default());
+        assert_eq!(world.player.ammo[0], 3, "다 끝나면 가득");
+
+        // 하나 쏘고 R → 재장전, 무기를 바꾸면 취소
+        run(&mut world, 1, fire);
+        world.step(
+            DT,
+            &Controls {
+                reload: true,
+                ..Controls::default()
+            },
+        );
+        assert!(world.player.reload > 0.0);
+        world.step(
+            DT,
+            &Controls {
+                select: Some(1),
+                ..Controls::default()
+            },
+        );
+        assert_eq!(world.player.reload, 0.0);
+        assert!(world.player.recoil < 1.0, "반동은 줄어든다");
+    }
+
+    #[test]
+    fn recoil_lifts_the_view_and_settles_and_aiming_slows_and_tightens() {
+        let mut spec = empty_spec();
+        spec.weapons[0].fire_rate = 10.0;
+        let mut world = World::from_spec(&spec, 1);
+        run(&mut world, 3, Controls::default());
+        world.step(
+            DT,
+            &Controls {
+                fire: true,
+                ..Controls::default()
+            },
+        );
+        let kicked = world.player.kick;
+        assert!(
+            kicked > 0.0 && world.player.forward().z > 0.0,
+            "쏘면 시점이 들린다"
+        );
+        run(&mut world, 60, Controls::default());
+        assert!(world.player.kick < kicked * 0.01, "저절로 돌아온다");
+
+        let aim = Controls {
+            aim: true,
+            walk: Vec2::new(1.0, 0.0),
+            ..Controls::default()
+        };
+        run(&mut world, 30, aim);
+        assert!(world.player.aim > 0.95);
+        let speed = Vec2::new(world.player.vel.x, world.player.vel.y).length();
+        assert!(
+            speed < spec.player.move_speed * 0.6,
+            "조준하면 느리다: {speed}"
+        );
+        assert!(aim_zoom(&spec.weapons[0]) < 1.0);
+    }
+
+    #[test]
+    fn sprinting_is_faster_and_only_forward() {
+        let spec = empty_spec();
+        let speed_after = |c: Controls| {
+            let mut w = World::from_spec(&spec, 1);
+            run(&mut w, 10, Controls::default());
+            run(&mut w, 30, c);
+            Vec2::new(w.player.vel.x, w.player.vel.y).length()
+        };
+        let walk = Controls {
+            walk: Vec2::new(1.0, 0.0),
+            ..Controls::default()
+        };
+        let sprint = Controls {
+            sprint: true,
+            ..walk
+        };
+        let back = Controls {
+            walk: Vec2::new(-1.0, 0.0),
+            sprint: true,
+            ..Controls::default()
+        };
+        assert!(speed_after(sprint) > speed_after(walk) * 1.4);
+        assert!(
+            (speed_after(back) - spec.player.move_speed).abs() < 0.2,
+            "뒤로는 달리지 않는다"
+        );
+    }
+
+    #[test]
+    fn a_dodge_slides_its_distance_then_waits_for_cooldown() {
+        let spec = empty_spec();
+        let mut w = World::from_spec(&spec, 1);
+        run(&mut w, 10, Controls::default());
+        let start = w.player.pos;
+        let dodge = Controls {
+            dodge: true,
+            walk: Vec2::new(0.0, 1.0),
+            ..Controls::default()
+        };
+        w.step(DT, &dodge);
+        run(&mut w, 20, Controls::default());
+        let moved = w.player.pos - start;
+        let d = spec.player.moves.dodge_distance;
+        assert!(
+            moved.y > d * 0.85 && moved.x.abs() < 0.2,
+            "왼쪽으로 {d}m 안팎: {moved}"
+        );
+        // 대기 중에는 다시 안 된다
+        let before = w.player.pos;
+        w.step(DT, &dodge);
+        run(&mut w, 20, Controls::default());
+        assert!((w.player.pos - before).length() < 0.5);
+    }
+
+    #[test]
+    fn air_jumps_add_height_once_and_refill_on_landing() {
+        let spec = empty_spec();
+        let apex = |extra_presses: usize| {
+            let mut w = World::from_spec(&spec, 1);
+            run(&mut w, 10, Controls::default());
+            w.step(
+                DT,
+                &Controls {
+                    jump: true,
+                    jump_pressed: true,
+                    ..Controls::default()
+                },
+            );
+            let mut top = w.player.pos.z;
+            for tick in 0..120 {
+                let press = tick == 15 || (extra_presses > 1 && tick == 30);
+                w.step(
+                    DT,
+                    &Controls {
+                        jump: press,
+                        jump_pressed: press && tick < 15 * extra_presses + 1,
+                        ..Controls::default()
+                    },
+                );
+                top = top.max(w.player.pos.z);
+            }
+            (top, w.player.on_ground, w.player.air_jumps)
+        };
+        let (single, ..) = apex(0);
+        let (double, landed, refilled) = apex(1);
+        let (triple, ..) = apex(2);
+        assert!(
+            double > single + 0.5,
+            "더블 점프가 더 높다 {single} → {double}"
+        );
+        assert!((triple - double).abs() < 0.05, "공중 점프는 한 번뿐");
+        assert!(landed && refilled == spec.player.moves.air_jumps);
+    }
+
+    #[test]
+    fn hovering_holds_the_player_up_while_fuel_lasts() {
+        let mut spec = empty_spec();
+        spec.player.moves.air_jumps = 0;
+        let airtime = |hold: bool| {
+            let mut w = World::from_spec(&spec, 1);
+            run(&mut w, 10, Controls::default());
+            w.step(
+                DT,
+                &Controls {
+                    jump: true,
+                    jump_pressed: true,
+                    ..Controls::default()
+                },
+            );
+            let mut ticks = 0;
+            while !w.player.on_ground && ticks < 600 {
+                w.step(
+                    DT,
+                    &Controls {
+                        jump: hold,
+                        ..Controls::default()
+                    },
+                );
+                ticks += 1;
+            }
+            (ticks, w.player.hover_fuel)
+        };
+        let (plain, _) = airtime(false);
+        let (hover, fuel) = airtime(true);
+        let seconds = spec.player.moves.hover_seconds;
+        assert!(
+            hover as f32 * DT > plain as f32 * DT + seconds * 0.8,
+            "{plain} → {hover} ticks"
+        );
+        assert!(fuel < 0.1, "연료를 다 썼다");
+    }
+
+    #[test]
+    fn a_grapple_pulls_toward_the_wall_and_lets_go_near_it() {
+        let mut spec = empty_spec();
+        spec.blocks.push(block([12.0, 0.0, 4.0], [1.0, 8.0, 8.0]));
+        let mut w = World::from_spec(&spec, 1);
+        run(&mut w, 10, Controls::default());
+        assert!(w.grapple_target().is_some(), "정면 벽이 사거리 안");
+        w.step(
+            DT,
+            &Controls {
+                grapple: true,
+                ..Controls::default()
+            },
+        );
+        assert!(w.player.grapple.is_some());
+        run(&mut w, 90, Controls::default());
+        assert!(w.player.pos.x > 9.0, "벽 쪽으로 끌려갔다: {}", w.player.pos);
+        assert!(w.player.grapple.is_none(), "가까워지면 놓는다");
+        // 허공에는 걸리지 않는다
+        let mut open = World::from_spec(&empty_spec(), 1);
+        open.player.pitch = 0.6;
+        open.step(
+            DT,
+            &Controls {
+                grapple: true,
+                ..Controls::default()
+            },
+        );
+        assert!(open.player.grapple.is_none());
+    }
+
+    #[test]
+    fn enemies_pause_to_reload_and_the_hook_flies_before_pulling() {
+        let mut spec = empty_spec();
+        let mut e = one_enemy([8.0, 0.0, 0.0]);
+        e.fire_rate = 20.0;
+        e.attack_range = 15.0;
+        e.health = 1000;
+        spec.enemies.push(e);
+        spec.player.health = 100_000;
+        let mut w = World::from_spec(&spec, 3);
+        let mut first_reload = None;
+        for _ in 0..600 {
+            w.step(DT, &Controls::default());
+            if w.enemies[0].reload_until > w.time && first_reload.is_none() {
+                first_reload = Some(w.time);
+            }
+        }
+        let started = first_reload.expect("탄창을 다 쓰면 갈아 끼운다");
+        assert!(w.enemies[0].alerted_at.is_finite() && w.enemies[0].alerted_at <= started);
+        assert!(
+            w.tracers.iter().all(|t| t.shooter == Some(0)),
+            "적 궤적은 쏜 적을 안다"
+        );
+
+        // 갈고리는 날아가는 동안 당기지 않는다
+        let mut spec = empty_spec();
+        spec.blocks.push(block([30.0, 0.0, 4.0], [1.0, 8.0, 8.0]));
+        let mut w = World::from_spec(&spec, 1);
+        run(&mut w, 10, Controls::default());
+        let x = w.player.pos.x;
+        w.step(
+            DT,
+            &Controls {
+                grapple: true,
+                ..Controls::default()
+            },
+        );
+        assert!(w.player.grapple_fly > 0.2, "30m 면 0.3초쯤 날아간다");
+        run(&mut w, 5, Controls::default());
+        assert!((w.player.pos.x - x).abs() < 0.05, "아직 끌려가지 않는다");
+    }
+
+    #[test]
+    fn a_solid_prop_blocks_once_its_box_is_known() {
+        let mut spec = empty_spec();
+        spec.props.push(crate::spec::PropSpec {
+            model: String::from("crate"),
+            pos: [3.0, 0.0, 0.0],
+            yaw_deg: 0.0,
+            height: 2.0,
+            solid: true,
+        });
+        let mut world = World::from_spec(&spec, 1);
+        let walk = Controls {
+            walk: Vec2::new(1.0, 0.0),
+            ..Controls::default()
+        };
+        world.set_prop_box(
+            0,
+            Aabb {
+                min: Vec3::new(2.5, -1.0, 0.0),
+                max: Vec3::new(3.5, 1.0, 2.0),
+            },
+        );
+        assert_eq!(world.blocks.len(), 2, "지형 하나 + 소품 하나");
+        run(&mut world, 120, walk);
+        assert!(
+            world.player.pos.x < 2.6,
+            "소품 앞에서 멈춘다: {}",
+            world.player.pos
+        );
+        // 같은 상자를 다시 줘도 늘지 않는다
+        let same = world.props[0].bounds.unwrap();
+        world.set_prop_box(0, same);
+        assert_eq!(world.blocks.len(), 2);
+    }
+
+    #[test]
+    fn an_enemy_hitbox_follows_the_model_width_within_limits() {
+        let mut spec = empty_spec();
+        spec.enemies.push(one_enemy([10.0, 0.0, 0.0]));
+        let mut world = World::from_spec(&spec, 1);
+        let e = &mut world.enemies[0];
+        let h = e.height;
+        e.fit_width(0.5);
+        assert!((e.half() - 0.5).abs() < 1e-6);
+        e.fit_width(99.0);
+        assert!((e.half() - h * 0.4).abs() < 1e-6);
+        let m = e.muzzle();
+        assert!(m.z > 0.5 && m.x > e.pos.x, "총구는 가슴 높이 앞");
     }
 
     #[test]

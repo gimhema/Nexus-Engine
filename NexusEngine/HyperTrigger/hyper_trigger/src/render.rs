@@ -13,7 +13,7 @@
 use nexus_core::glam::Mat3;
 use nexus_core::{Camera3d, Mat4, Quat, Vec3};
 use nexus_render::{
-    Cel, DrawLayer, Fog, Ink, Lighting, MeshAlpha, MeshDesc, MeshId, MeshPart, MeshVertex,
+    Bloom, Cel, DrawLayer, Fog, Ink, Lighting, MeshAlpha, MeshDesc, MeshId, MeshPart, MeshVertex,
     PointLight, RenderCommand, TextureId,
 };
 
@@ -231,6 +231,199 @@ pub struct Frame<'a> {
     pub models: &'a ModelLibrary,
     /// 명세의 화풍을 따른다 — 끄면(비교용) 코믹이어도 부드러운 명암.
     pub style: bool,
+    /// 하늘 메쉬 (`sky.rs`) — 없으면 배경색만.
+    pub sky: Option<MeshId>,
+    /// 높음 품질 — 잉크 흔들림·번짐을 켠다 (낮음은 끈다).
+    pub high: bool,
+}
+
+/// 1인칭 손 모델 — 엔진 모델 폴더의 이 이름이 있으면 총을 쥔 손을 그린다.
+pub const VIEWMODEL_HANDS: &str = "fps_dragonkin_hands";
+/// 왼 손목 그래플 장치와 갈고리 모델 (그래플 능력이 있을 때).
+pub const GRAPPLE_LAUNCHER: &str = "fps_grapple_launcher";
+pub const GRAPPLE_HOOK: &str = "grapple_hook";
+
+/// 1인칭 한 장면 — 손이 재생할 `(클립, 시각)`과, 넣는 중이라 바꾸기 전 총을 그려야 하는지.
+/// 어느 팔을 총 소켓에 IK 로 붙일지는 클립이 그 팔 뼈를 움직이는지로 정한다 (움직이면 클립대로).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewmodelFrame {
+    hands: (Option<&'static str>, f32),
+    holstering: bool,
+}
+
+/// 1인칭 손 동작 고르기 — 그래플 → 회피(방향별) → 재장전(방식별, 늘임) → 넣기·꺼내기 → 사격(정조준이면 fire_ads, 볼트식은 이어서 볼트)
+/// → 착지 → 점프·공중 점프 → 호버·낙하 → 달리기 → 걷기 → 대기. 없는 클립은 건너뛴다.
+fn viewmodel_frame(
+    duration: &dyn Fn(&str) -> Option<f32>,
+    p: &crate::sim::Player,
+    style: crate::spec::ReloadStyle,
+    now: f32,
+) -> ViewmodelFrame {
+    use crate::spec::ReloadStyle;
+    let play = |hands: (Option<&'static str>, f32)| ViewmodelFrame {
+        hands,
+        holstering: false,
+    };
+    let once = |name: &'static str, since: f32| -> Option<ViewmodelFrame> {
+        let d = duration(name)?;
+        (0.0..d).contains(&since).then(|| play((Some(name), since)))
+    };
+    let looped = |name: &'static str, t: f32| -> Option<ViewmodelFrame> {
+        let d = duration(name)?.max(1e-3);
+        Some(play((Some(name), t.rem_euclid(d))))
+    };
+    // 그래플 — 쏘기 → 버티기, 놓은 뒤 거두기
+    if p.grapple.is_some() {
+        let since = now - p.grapple_fired_at;
+        if let Some(f) = once("grapple_fire", since) {
+            return f;
+        }
+        let fire = duration("grapple_fire").unwrap_or(0.0);
+        if let Some(f) = looped("grapple_hold", since - fire) {
+            return f;
+        }
+    } else if let Some(f) = once("grapple_release", now - p.grapple_released_at) {
+        return f;
+    }
+    // 회피 — 몸 기준 왼쪽·오른쪽·뒤 (앞은 뒤 동작)
+    if p.dodge > 0.0 {
+        let (s, c) = p.yaw.sin_cos();
+        let side = p.dodge_dir.dot(Vec3::new(-s, c, 0.0));
+        let ahead = p.dodge_dir.dot(Vec3::new(c, s, 0.0));
+        let name = if side.abs() > ahead.abs() {
+            if side > 0.0 {
+                "dodge_left"
+            } else {
+                "dodge_right"
+            }
+        } else {
+            "dodge_back"
+        };
+        if let Some(d) = duration(name) {
+            let t = (1.0 - p.dodge / crate::sim::DODGE_TIME).clamp(0.0, 1.0);
+            return play((Some(name), t * d));
+        }
+    }
+    // 재장전 — 방식별, 재장전 시간에 맞춰 늘인다
+    if p.reload > 0.0 && p.reload_total > 0.0 {
+        let t = (1.0 - p.reload / p.reload_total).clamp(0.0, 1.0);
+        let stretch = |name: &'static str| duration(name).map(|d| play((Some(name), t * d)));
+        let frame = match style {
+            ReloadStyle::Mag => stretch("reload_mag"),
+            ReloadStyle::Pistol => stretch("reload_pistol"),
+            ReloadStyle::Bolt => stretch("reload_bolt"),
+            ReloadStyle::Pump => {
+                // 시작 → 한 발 넣기 × 넣을 탄 수 → 펌프 당기기, 전체를 재장전 시간에 맞춘다
+                match (
+                    duration("reload_pump_start"),
+                    duration("reload_pump_insert"),
+                    duration("reload_pump_end"),
+                ) {
+                    (Some(ds), Some(di), Some(de)) => {
+                        let n = p.reload_shells.max(1) as f32;
+                        let mut at = t * (ds + n * di + de);
+                        Some(if at < ds {
+                            play((Some("reload_pump_start"), at))
+                        } else {
+                            at -= ds;
+                            if at < n * di {
+                                play((Some("reload_pump_insert"), at % di))
+                            } else {
+                                play((Some("reload_pump_end"), (at - n * di).min(de)))
+                            }
+                        })
+                    }
+                    _ => None,
+                }
+            }
+        };
+        if let Some(f) = frame {
+            return f;
+        }
+    }
+    // 무기 바꾸기 — 바꾸기 전 총을 넣고(holster), 새 총을 꺼낸다(equip)
+    if p.equip_at > 0.0 {
+        let since = now - p.equip_at;
+        let holster = duration("holster").unwrap_or(0.0);
+        if (0.0..holster).contains(&since) {
+            return ViewmodelFrame {
+                hands: (Some("holster"), since),
+                holstering: true,
+            };
+        }
+        if let Some(f) = once("equip", since - holster) {
+            return f;
+        }
+    }
+    // 사격 — 정조준이면 작은 반동, 볼트식은 이어서 볼트 당기기
+    let shot = now - p.fired_at;
+    let fire_name = if p.aim > 0.5 && duration("fire_ads").is_some() {
+        "fire_ads"
+    } else {
+        "fire"
+    };
+    if let Some(f) = once(fire_name, shot) {
+        return f;
+    }
+    if style == ReloadStyle::Bolt {
+        let d = duration(fire_name).unwrap_or(0.0);
+        if let Some(f) = once("bolt_cycle", shot - d) {
+            return f;
+        }
+    }
+    // 착지 → 점프 → 호버·낙하 → 달리기 → 걷기 → 대기
+    if let Some(f) = once("land", now - p.landed_at) {
+        return f;
+    }
+    if let Some(f) =
+        once("air_jump", now - p.air_jumped_at).or_else(|| once("jump", now - p.jumped_at))
+    {
+        return f;
+    }
+    if p.hovering
+        && let Some(f) = looped("hover", now)
+    {
+        return f;
+    }
+    if !p.on_ground
+        && p.vel.z < -1.5
+        && let Some(f) = looped("fall", now)
+    {
+        return f;
+    }
+    if p.sprint > 0.5
+        && let Some(f) = looped("sprint", now)
+    {
+        return f;
+    }
+    let walking = p.on_ground && Vec3::new(p.vel.x, p.vel.y, 0.0).length() > 0.5;
+    for name in [if walking { "walk" } else { "idle" }, "idle"] {
+        if let Some(f) = looped(name, now) {
+            return f;
+        }
+    }
+    play((None, 0.0))
+}
+
+/// 1인칭 손의 팔 사슬 — (위팔, 아래팔, 손, 손바닥 소켓, 총 소켓).
+const ARMS: [(&str, &str, &str, &str, &str); 2] = [
+    ("upper_arm_r", "forearm_r", "hand_r", "palm_r", "grip_r"),
+    ("upper_arm_l", "forearm_l", "hand_l", "palm_l", "grip_l"),
+];
+
+/// 1인칭 총의 움직임 — 총 공간 회전과 (앞, 옆, 위) 밀림 (m).
+/// 반동: 뒤로 밀리며 총구가 들린다. 재장전: 아래로 내려가며 총구가 숙여졌다가 돌아온다.
+fn gun_motion(p: &crate::sim::Player) -> (Quat, Vec3) {
+    let kick = p.recoil.clamp(0.0, 1.0);
+    let mut pitch = kick * 0.12; // 총 공간 -Y 축 회전 = 총구가 위로
+    let mut offset = Vec3::new(-kick * 0.05, 0.0, kick * 0.01);
+    if p.reload > 0.0 && p.reload_total > 0.0 {
+        let t = 1.0 - p.reload / p.reload_total;
+        let dip = (t * std::f32::consts::PI).sin();
+        pitch -= dip * 0.7;
+        offset += Vec3::new(-dip * 0.05, 0.0, -dip * 0.16);
+    }
+    (Quat::from_rotation_y(-pitch), offset)
 }
 
 /// 화풍 → 셀 셰이딩.
@@ -244,7 +437,14 @@ fn cel_of(style: &StyleSpec) -> Cel {
 }
 
 /// 화풍 → 잉크 외곽선. 굵기는 1080p 기준이라 뷰포트 높이에 맞춰 늘이고 줄인다.
-fn ink_of(style: &StyleSpec, fog: &FogSpec, camera: &Camera3d, view_height: u32) -> Ink {
+fn ink_of(
+    style: &StyleSpec,
+    fog: &FogSpec,
+    camera: &Camera3d,
+    view_height: u32,
+    high: bool,
+) -> Ink {
+    let (right, up, _) = camera.basis();
     // 먼 곳은 깊이 잡음이 커서 옅게 — 안개가 있으면 안개보다 먼저 사라진다
     let end = if fog.enabled() {
         fog.end.min(90.0)
@@ -262,6 +462,11 @@ fn ink_of(style: &StyleSpec, fog: &FogSpec, camera: &Camera3d, view_height: u32)
         near: camera.near,
         far: camera.far,
         half_fov_y: camera.fov_y * 0.5,
+        eye: camera.pos,
+        right,
+        up,
+        wobble: if high { 1.0 } else { 0.0 },
+        inner: 0.8,
     }
 }
 
@@ -364,6 +569,16 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         up,
     });
 
+    // 하늘 — 카메라를 따라다니는 돔, 배경 층(늘 뒤, 안개 없음)
+    if let Some(sky) = f.sky {
+        out.push(RenderCommand::SetLayer(DrawLayer::Backdrop));
+        out.push(draw_tinted(
+            sky,
+            Mat4::from_translation(f.camera.pos),
+            [1.0; 4],
+        ));
+    }
+
     let w = f.world;
     // 조명은 늘 켠다 — 반구 주변광(하늘 ↔ 땅)과 안개가 여기 실린다.
     // 주변광은 캐릭터용이다 — 구운 지형은 정점의 빛을 쓰고 이 값을 보지 않는다.
@@ -384,8 +599,12 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     }));
     if comic {
         out.push(RenderCommand::SetInk(ink_of(
-            &env.style, &env.fog, f.camera, height,
+            &env.style, &env.fog, f.camera, height, f.high,
         )));
+    }
+    // 번짐 — 높음 품질만 (총구 섬광·궤적·바이저처럼 스스로 빛나는 것)
+    if f.high {
+        out.push(RenderCommand::SetBloom(Bloom { strength: 0.9 }));
     }
     // 명세 광원 — 구운 뒤에는 지형(정점)과 캐릭터(프로브) 모두 이미 품고 있으니 보내지 않는다.
     // 굽기 전에만 캐릭터·큐브용으로 가까운 것을 실시간으로.
@@ -455,8 +674,31 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         });
     }
 
+    // 소품 — 모델만 (없으면 그리지 않는다). 밝기는 그 자리의 프로브, 발밑에 둥근 그림자
+    for p in &w.props {
+        let Some(model) = f.models.get(&p.model) else {
+            continue;
+        };
+        let factor = probe_factor(f.probes, p.pos + Vec3::Z * (p.height * 0.5), character);
+        let [r, g, b] = lit_color([1.0; 3], factor);
+        out.push(draw_tinted(
+            model.mesh,
+            model.transform(p.pos, p.yaw, p.height),
+            [r, g, b, 1.0],
+        ));
+        let size = model.half_width(p.height) * 4.5;
+        out.push(RenderCommand::DrawMesh {
+            mesh: meshes.shadow,
+            transform: boxed(p.pos + Vec3::Z * 0.015, Vec3::new(size, size, 1.0)),
+            tint: [1.0; 4],
+            joints: None,
+            dye: [1.0; 4],
+        });
+    }
+
     // 적 — 모델이 있으면 스킨 메쉬(상태별 클립), 없으면 상자(몸통 + 머리, 쓰러지면 눕는다).
-    // 밝기는 그 자리의 프로브를 따른다.
+    // 밝기는 그 자리의 프로브를 따른다. 모델의 총구 소켓 자리를 모아 두었다가 적 궤적을 거기서 낸다.
+    let mut enemy_muzzles: Vec<Option<Vec3>> = vec![None; w.enemies.len()];
     for (index, e) in w.enemies.iter().enumerate() {
         let pos = e.prev_pos.lerp(e.pos, f.alpha);
         let half = e.half();
@@ -475,10 +717,18 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
                         hit_at: e.hit_at,
                         died_at: e.died_at,
                         phase: index as f32 * 0.37,
+                        alerted_at: e.alerted_at,
+                        reload_until: e.reload_until,
+                        chasing: e.alert,
                     },
                 );
                 let at = joints.len() as u32;
                 joints.extend(model.pose(clip, time));
+                enemy_muzzles[index] = model.node("muzzle", clip, time).map(|m| {
+                    model
+                        .transform(pos, e.yaw, e.height)
+                        .transform_point3(m.w_axis.truncate())
+                });
                 Some(at)
             } else {
                 None
@@ -586,14 +836,188 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         .weapon()
         .filter(|_| holding)
         .and_then(|wp| f.models.get(&wp.model));
+    // 1인칭 손 — 총과 원점(손잡이)이 같다. 손 애니메이션의 뿌리 관절이 총도 움직인다(대기·걷기·사격·재장전).
+    let hands = f
+        .models
+        .get(VIEWMODEL_HANDS)
+        .filter(|m| holding && m.skinned());
+    let style = w
+        .weapon()
+        .map_or(crate::spec::ReloadStyle::Mag, |wp| wp.reload_style);
+    let vm = hands.map(|m| viewmodel_frame(&|n| m.clip_duration(n), &w.player, style, w.time));
+    // 넣는 중이면 바꾸기 전 총을 그린다
+    let gun_model = match vm {
+        Some(v) if v.holstering => w
+            .weapons
+            .get(w.player.prev_weapon)
+            .and_then(|wp| f.models.get(&wp.model))
+            .filter(|_| holding),
+        _ => gun_model,
+    };
+    // 손의 뿌리 관절(vm_root) — 대기·걷기·반동이 총도 움직인다
+    let hands_root = match (hands, vm) {
+        (Some(m), Some(v)) => m
+            .node("vm_root", v.hands.0, v.hands.1)
+            .unwrap_or(Mat4::IDENTITY),
+        _ => Mat4::IDENTITY,
+    };
+    // 총의 부품 클립 — 손 클립과 같은 이름이 총에도 있으면 같은 시각으로 (정조준 반동은 총의 fire)
+    let gun_clip = match (gun_model, vm) {
+        (Some(g), Some(v)) => match v.hands.0 {
+            Some(name) if g.clip_duration(name).is_some() => (Some(name), v.hands.1),
+            Some("fire_ads") if g.clip_duration("fire").is_some() => (Some("fire"), v.hands.1),
+            _ => (None, 0.0),
+        },
+        _ => (None, 0.0),
+    };
+    // 총 소켓 (총 공간) — 펌프·볼트에 붙은 소켓은 총 클립을 따라 움직인다
+    let socket = |name: &str| {
+        gun_model
+            .and_then(|g| g.node(name, gun_clip.0, gun_clip.1))
+            .map(|m| m.w_axis.truncate())
+    };
+    let (right, up, fwd) = f.camera.basis();
+    // 손이 없으면 반동·재장전을 코드로 흉내 낸다
+    let (pose, offset) = if hands.is_some() {
+        (Quat::IDENTITY, Vec3::ZERO)
+    } else {
+        gun_motion(&w.player)
+    };
+    // 손잡이 자리 — 허리 사격은 화면 오른쪽 아래(긴 총은 개머리가 눈 뒤로 빠져 화면 밖이 된다).
+    // 정조준하면 총의 조준선 소켓(sight)이 시선 한가운데에 온다 — 소켓이 없으면 총의 가장 높은 곳이 시선 바로 아래.
+    let a = w.player.aim.clamp(0.0, 1.0);
+    let hip = f.camera.pos + right * 0.17 - up * 0.2 + fwd * 0.36;
+    let aimed = match socket("sight") {
+        // 총 공간 (앞 x, 왼쪽 y, 위 z) → 조준선이 눈 앞 `relief` m 에 오게. 손잡이는 눈보다 0.2m 앞 이상
+        Some(s) => {
+            let relief = (s.x + 0.2).max(0.16);
+            f.camera.pos + fwd * (relief - s.x) + right * s.y - up * s.z
+        }
+        None => {
+            let top = gun_model.map_or(0.06, |m| m.top());
+            f.camera.pos - up * (top + 0.012) + fwd * 0.32
+        }
+    };
+    // 달리기 — 총을 아래·안쪽으로 비껴 든다 (손 모델에 sprint 클립이 있으면 그것이 한다)
+    let run = if hands.is_some_and(|m| m.clip_duration("sprint").is_some()) {
+        0.0
+    } else {
+        w.player.sprint.clamp(0.0, 1.0)
+    };
+    let grip = hip.lerp(aimed, a) + up * (offset.z - 0.06 * run) + fwd * (offset.x - 0.04 * run)
+        - right * (0.04 * run);
+    let sprint_pose = Quat::from_rotation_z(0.55 * run) * Quat::from_rotation_y(0.3 * run);
+    let view_base = Mat4::from_rotation_translation(
+        Quat::from_mat3(&Mat3::from_cols(fwd, -right, up)) * pose * sprint_pose,
+        grip,
+    );
     let gun_view = gun_model.map(|model| {
-        let (right, up, fwd) = f.camera.basis();
-        let rot = Quat::from_mat3(&Mat3::from_cols(fwd, -right, up));
-        // 손잡이 자리 — 화면 오른쪽 아래. 긴 총은 개머리가 눈 뒤로 빠져 화면 밖이 된다
-        let grip = f.camera.pos + right * 0.17 - up * 0.2 + fwd * (0.36 - kick);
-        let transform = Mat4::from_rotation_translation(rot, grip);
-        (model, transform, transform.transform_point3(model.tip()))
+        let transform = view_base * hands_root;
+        let muzzle = socket("muzzle").unwrap_or_else(|| model.tip());
+        (model, transform, transform.transform_point3(muzzle))
     });
+    // 손 관절 — 총 소켓(grip_r·grip_l)에 손바닥이 닿게 IK (손 모델 공간 = view_base, 총 = view_base × 뿌리)
+    let hands_pose = match (hands, vm) {
+        (Some(m), Some(v)) => {
+            let target = |name: &str| socket(name).map(|s| hands_root.transform_point3(s));
+            let mut chains = Vec::new();
+            for (upper, fore, hand, palm, grip) in ARMS {
+                // 클립이 이 팔을 움직이면(재장전·그래플…) 클립대로, 아니면 총 손잡이에 붙인다
+                let animated = v
+                    .hands
+                    .0
+                    .is_some_and(|c| [upper, fore, hand].iter().any(|b| m.clip_moves(c, b)));
+                if !animated && let Some(t) = target(grip) {
+                    chains.push(nexus_assets::IkChain {
+                        root: upper,
+                        mid: fore,
+                        effector: palm,
+                        target: t,
+                    });
+                }
+            }
+            Some(m.pose_ik(v.hands.0, v.hands.1, &chains))
+        }
+        _ => None,
+    };
+
+    // 손목 그래플 장치 — 손의 forearm_l 을 따라간다 (장치 원점 = forearm_l 머리, 손 모델 공간 = view_base)
+    let launcher = f
+        .models
+        .get(GRAPPLE_LAUNCHER)
+        .filter(|_| holding && w.player.moves.grapple_range > 0.0);
+    let launcher_tf = match (launcher, hands, &hands_pose) {
+        (Some(_), Some(h), Some(pose)) => h
+            .joint_index("forearm_l")
+            .and_then(|j| pose.get(j))
+            .zip(h.node("forearm_l", None, 0.0))
+            .map(|(skin, bind)| view_base * *skin * Mat4::from_translation(bind.w_axis.truncate())),
+        _ => None,
+    };
+    let hook_origin = launcher_tf.zip(launcher).and_then(|(tf, l)| {
+        l.node("hook_origin", None, 0.0)
+            .map(|o| tf.transform_point3(o.w_axis.truncate()))
+    });
+
+    // 그래플 — 갈고리가 날아가 박히고, 줄은 날아가는 동안 출렁이다 당기면 팽팽해진다
+    if let Some(anchor) = w.player.grapple.filter(|_| f.playing) {
+        let p = &w.player;
+        let from = hook_origin
+            .or(gun_view.map(|(_, _, tip)| tip))
+            .unwrap_or(f.camera.pos - up * 0.25 + right * 0.15);
+        let fly_total = (anchor.distance(from) / crate::sim::HOOK_SPEED).max(0.05);
+        let progress = if p.grapple_fly > 0.0 {
+            (1.0 - p.grapple_fly / fly_total).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let hook_at = from.lerp(anchor, progress);
+        let tension = if p.grapple_fly > 0.0 {
+            0.0
+        } else {
+            (p.grapple_time * 4.0).min(1.0)
+        };
+        let slack = 1.0 - tension;
+        let len = hook_at.distance(from);
+        let wave = (w.time * 28.0).sin();
+        let side = (hook_at - from).cross(Vec3::Z).normalize_or_zero();
+        const SEGS: usize = 10;
+        let point = |i: usize| {
+            let t = i as f32 / SEGS as f32;
+            let bow = 4.0 * t * (1.0 - t);
+            from.lerp(hook_at, t) - Vec3::Z * (slack * len * 0.07 * bow)
+                + side * (slack * len * 0.02 * bow * wave)
+        };
+        for i in 0..SEGS {
+            if let Some(m) = beam(point(i), point(i + 1), 0.014) {
+                out.push(draw(meshes.lit, m, [0.1, 0.1, 0.12]));
+            }
+        }
+        let dir = (hook_at - from).normalize_or(fwd);
+        let rot = Quat::from_rotation_arc(Vec3::X, dir);
+        match f.models.get(GRAPPLE_HOOK) {
+            // 갈고리 원점은 줄이 묶이는 뒤끝 — 박힌 뒤에는 앞쪽이 벽 속으로 들어가게
+            Some(hook) => out.push(draw_tinted(
+                hook.mesh,
+                Mat4::from_rotation_translation(rot, hook_at - dir * (0.1 * progress)),
+                [1.0; 4],
+            )),
+            None => out.push(draw(
+                meshes.glow,
+                Mat4::from_scale_rotation_translation(Vec3::splat(0.12), rot, hook_at),
+                [0.5, 0.85, 1.0],
+            )),
+        }
+        // 박히는 순간 번쩍
+        if p.grapple_fly <= 0.0 && p.grapple_time < 0.15 {
+            let k = 1.0 - p.grapple_time / 0.15;
+            out.push(draw(
+                meshes.glow,
+                Mat4::from_scale_rotation_translation(Vec3::splat(0.35 * k), rot, anchor),
+                [1.0, 0.9, 0.6],
+            ));
+        }
+    }
 
     // 탄 궤적
     for t in &w.tracers {
@@ -602,8 +1026,9 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         } else {
             [1.0, 0.35, 0.25]
         };
-        let from = match gun_view {
-            Some((_, _, tip)) if t.mine => tip,
+        let from = match (gun_view, t.shooter) {
+            (Some((_, _, tip)), _) if t.mine => tip,
+            (_, Some(i)) => enemy_muzzles.get(i).copied().flatten().unwrap_or(t.from),
             _ => t.from,
         };
         if let Some(m) = beam(from, t.to, 0.012) {
@@ -612,7 +1037,9 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     }
 
     // 1인칭 총 — 표시 층이라 늘 앞
-    if holding {
+    // 저격 조준경을 들여다보는 동안은 총·손을 그리지 않는다 (HUD 가 둥근 시야를 그린다)
+    let scoped = w.player.aim > 0.85 && w.weapon().is_some_and(|wp| crate::sim::aim_zoom(wp) < 0.5);
+    if holding && !scoped {
         out.push(RenderCommand::SetLayer(DrawLayer::Overlay));
         let (right, up, fwd) = f.camera.basis();
         let rot = Quat::from_mat3(&Mat3::from_cols(fwd, -right, up));
@@ -625,13 +1052,34 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         if muzzle_on {
             eye += Vec3::new(1.0, 0.8, 0.45);
         }
+        if let (Some(model), Some(pose)) = (hands, hands_pose) {
+            let at = joints.len() as u32;
+            joints.extend(pose);
+            out.push(RenderCommand::DrawMesh {
+                mesh: model.mesh,
+                transform: view_base,
+                tint: tint(lit_color([1.0; 3], eye)),
+                joints: Some(at),
+                dye: [1.0; 4],
+            });
+        }
+        if let (Some(l), Some(tf)) = (launcher, launcher_tf) {
+            out.push(draw_tinted(l.mesh, tf, tint(lit_color([1.0; 3], eye))));
+        }
         if let Some((model, transform, tip)) = gun_view {
-            // 모델 총 — 그림 색 그대로, 눈 자리 밝기만 곱한다
-            out.push(draw_tinted(
-                model.mesh,
+            // 모델 총 — 그림 색 그대로, 눈 자리 밝기만 곱한다. 펌프·볼트가 있는 총은 그 클립 자세로
+            let gun_joints = model.skinned().then(|| {
+                let at = joints.len() as u32;
+                joints.extend(model.pose(gun_clip.0, gun_clip.1));
+                at
+            });
+            out.push(RenderCommand::DrawMesh {
+                mesh: model.mesh,
                 transform,
-                tint(lit_color([1.0; 3], eye)),
-            ));
+                tint: tint(lit_color([1.0; 3], eye)),
+                joints: gun_joints,
+                dye: [1.0; 4],
+            });
             if muzzle_on {
                 out.push(draw(
                     meshes.glow,
@@ -712,6 +1160,8 @@ mod tests {
                     live_lights: 4,
                     models: &ModelLibrary::default(),
                     style: true,
+                    sky: None,
+                    high: true,
                 },
                 meshes,
                 &mut out,
@@ -748,6 +1198,8 @@ mod tests {
                     live_lights: 4,
                     models: &ModelLibrary::default(),
                     style,
+                    sky: None,
+                    high: true,
                 },
                 Meshes {
                     lit: MeshId::from_index(0),
@@ -784,6 +1236,105 @@ mod tests {
         let mut clean = world_spec.clone();
         clean.environment.style = crate::spec::StyleSpec::clean();
         assert_eq!(run(&clean, true), (None, None));
+    }
+
+    #[test]
+    fn the_viewmodel_picks_clips_for_every_state() {
+        use crate::spec::ReloadStyle;
+        let clips = |n: &str| match n {
+            "idle" => Some(2.0),
+            "walk" | "sprint" => Some(0.6),
+            "fire" => Some(0.2),
+            "fire_ads" => Some(0.15),
+            "equip" => Some(0.5),
+            "holster" => Some(0.3),
+            "reload_mag" | "reload_pistol" | "reload_bolt" => Some(2.0),
+            "reload_pump_start" | "reload_pump_end" => Some(0.5),
+            "reload_pump_insert" => Some(0.4),
+            "bolt_cycle" => Some(0.6),
+            "grapple_fire" => Some(0.25),
+            "grapple_hold" => Some(0.6),
+            "grapple_release" => Some(0.3),
+            "dodge_left" | "dodge_right" | "dodge_back" => Some(0.22),
+            "jump" | "air_jump" => Some(0.3),
+            "land" => Some(0.25),
+            "hover" => Some(1.0),
+            "fall" => Some(0.8),
+            _ => None,
+        };
+        let spec = GameSpec::starter();
+        let fresh = World::from_spec(&spec, 1).player;
+        let mut p = fresh.clone();
+        let at = |p: &crate::sim::Player, style| viewmodel_frame(&clips, p, style, 5.0).hands;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("idle"));
+
+        // 탄창 재장전 절반 → 클립 절반
+        p.reload = 1.0;
+        p.reload_total = 2.0;
+        assert_eq!(at(&p, ReloadStyle::Mag), (Some("reload_mag"), 1.0));
+        // 펌프 3발 — 시작 0.5 + 넣기 0.4×3 + 끝 0.5 를 재장전 시간에 맞춘다
+        p.reload_shells = 3;
+        p.reload = 0.1;
+        assert_eq!(at(&p, ReloadStyle::Pump).0, Some("reload_pump_end"));
+        p.reload = 1.0;
+        let insert = at(&p, ReloadStyle::Pump);
+        assert_eq!(insert.0, Some("reload_pump_insert"));
+        assert!((insert.1 - 0.2).abs() < 1e-4, "{insert:?}");
+
+        // 볼트식 — 쏜 뒤 볼트, 정조준이면 작은 반동
+        let mut p = fresh.clone();
+        p.fired_at = 4.7;
+        assert_eq!(at(&p, ReloadStyle::Bolt).0, Some("bolt_cycle"));
+        p.fired_at = 4.95;
+        p.aim = 1.0;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("fire_ads"));
+
+        // 무기 바꾸기 — 넣기(바꾸기 전 총) → 꺼내기
+        let mut p = fresh.clone();
+        p.equip_at = 4.9;
+        let f = viewmodel_frame(&clips, &p, ReloadStyle::Mag, 5.0);
+        assert!(f.holstering && f.hands.0 == Some("holster"));
+        p.equip_at = 4.6;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("equip"));
+
+        // 그래플 — 쏘기 → 버티기, 놓으면 거두기
+        let mut p = fresh.clone();
+        p.grapple = Some(Vec3::X);
+        p.grapple_fired_at = 4.9;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("grapple_fire"));
+        p.grapple_fired_at = 4.0;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("grapple_hold"));
+        p.grapple = None;
+        p.grapple_released_at = 4.9;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("grapple_release"));
+
+        // 회피 — 몸 기준 왼쪽(yaw 0 이면 +Y)
+        let mut p = fresh.clone();
+        p.yaw = 0.0;
+        p.dodge = 0.1;
+        p.dodge_dir = Vec3::Y;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("dodge_left"));
+        p.dodge_dir = -Vec3::X;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("dodge_back"));
+
+        // 착지 → 공중 점프 → 호버 → 낙하 → 달리기
+        let mut p = fresh.clone();
+        p.landed_at = 4.9;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("land"));
+        let mut p = fresh.clone();
+        p.on_ground = false;
+        p.air_jumped_at = 4.9;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("air_jump"));
+        p.air_jumped_at = f32::NEG_INFINITY;
+        p.hovering = true;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("hover"));
+        p.hovering = false;
+        p.vel.z = -5.0;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("fall"));
+        let mut p = fresh.clone();
+        p.on_ground = true;
+        p.sprint = 1.0;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("sprint"));
     }
 
     #[test]
@@ -828,6 +1379,8 @@ mod tests {
                 live_lights: 4,
                 models: &ModelLibrary::default(),
                 style: true,
+                sky: None,
+                high: true,
             },
             Meshes {
                 lit: MeshId::from_index(0),

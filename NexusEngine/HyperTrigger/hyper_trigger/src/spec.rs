@@ -42,6 +42,8 @@ pub struct GameSpec {
     /// 플레이어가 서 있을 바닥 상자를 반드시 넣는다 (윗면 z = 0 이 기본 바닥).
     pub blocks: Vec<BlockSpec>,
     pub enemies: Vec<EnemySpec>,
+    /// 소품 — 모델 하나씩 (화로·상자·나무·기둥…). 엄폐물·장식. 최대 200개.
+    pub props: Vec<PropSpec>,
     /// 점광원. 어두운 장면(ambient 가 낮을 때)에서 분위기를 만든다.
     pub lights: Vec<LightSpec>,
     pub goal: GoalSpec,
@@ -193,6 +195,50 @@ pub struct PlayerSpec {
     pub move_speed: f32,
     /// 점프 초속도 (m/s, 보통 5~7). 0 이면 점프 없음.
     pub jump_speed: f32,
+    /// 이동 능력 — 달리기·회피·공중 점프·호버·그래플.
+    pub moves: MoveSpec,
+}
+
+/// 이동 능력. 0 이면 그 능력이 없다.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoveSpec {
+    /// 달리기 속도 (m/s, Shift — 앞으로 갈 때만, 보통 걷기의 1.5~1.8배). 0 이면 없음.
+    pub sprint_speed: f32,
+    /// 회피 거리 (m, Ctrl — 누르는 방향으로 순간 이동하듯 미끄러지고 그동안 적 탄을 피한다, 보통 4~6). 0 이면 없음.
+    pub dodge_distance: f32,
+    /// 회피 재사용 대기 (초, 보통 0.8~1.5).
+    pub dodge_cooldown: f32,
+    /// 공중 점프 횟수 (0 = 없음, 1 = 더블 점프, 최대 5). 땅에 닿으면 다시 찬다.
+    pub air_jumps: u32,
+    /// 호버 연료 (초, 공중에서 Space 를 누르고 있으면 떠 있는다, 땅에서 다시 찬다). 0 이면 없음.
+    pub hover_seconds: f32,
+    /// 그래플 사거리 (m, E — 조준한 벽·천장에 갈고리를 걸고 끌려간다). 0 이면 없음.
+    pub grapple_range: f32,
+}
+
+impl MoveSpec {
+    /// 걷기 속도에 맞춘 기본값 — 예전 파일(이동 능력이 없던 형식)을 읽을 때. 호버·그래플은 없다.
+    #[must_use]
+    pub fn basic(move_speed: f32) -> Self {
+        Self {
+            sprint_speed: move_speed * 1.6,
+            dodge_distance: 4.5,
+            dodge_cooldown: 1.0,
+            air_jumps: 1,
+            hover_seconds: 0.0,
+            grapple_range: 0.0,
+        }
+    }
+
+    /// 시작 게임 — 모든 능력을 켠다.
+    #[must_use]
+    pub fn all(move_speed: f32) -> Self {
+        Self {
+            hover_seconds: 1.5,
+            grapple_range: 35.0,
+            ..Self::basic(move_speed)
+        }
+    }
 }
 
 /// 무기 하나 — 모두 즉발(히트스캔).
@@ -215,7 +261,67 @@ pub struct WeaponSpec {
     /// "weapon_pistol"(권총), "weapon_smg"(기관단총), "weapon_assault_rifle"(돌격소총),
     /// "weapon_shotgun"(펌프 산탄총), "weapon_sniper_rifle"(볼트액션 저격소총).
     pub model: String,
+    /// 탄창 크기 (0 = 무한 — 재장전 없음). 권총 12, 기관단총 30, 소총 30, 산탄총 6, 저격 5 정도.
+    pub magazine: u32,
+    /// 재장전 시간 (초). 권총 1.2, 기관단총 1.6, 소총 1.8, 산탄총 2.4, 저격 2.6 정도.
+    pub reload_seconds: f32,
+    /// 재장전 방식 — 손 동작이 달라진다. 권총 Pistol, 기관단총·소총 Mag, 펌프 산탄총 Pump, 볼트 저격 Bolt.
+    pub reload_style: ReloadStyle,
 }
+
+/// 재장전 방식 (1인칭 손 동작).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ReloadStyle {
+    /// 탄창 갈아 끼우기.
+    Mag,
+    /// 권총 — 탄창 + 슬라이드.
+    Pistol,
+    /// 펌프 — 한 발씩 넣고 펌프 당기기.
+    Pump,
+    /// 볼트 — 쏠 때마다 볼트를 당긴다.
+    Bolt,
+}
+
+/// 모델에 어울리는 재장전 방식.
+#[must_use]
+pub fn reload_style_for(model: &str) -> ReloadStyle {
+    match model {
+        "weapon_pistol" => ReloadStyle::Pistol,
+        "weapon_shotgun" => ReloadStyle::Pump,
+        "weapon_sniper_rifle" => ReloadStyle::Bolt,
+        _ => ReloadStyle::Mag,
+    }
+}
+
+/// 모델에 어울리는 `(탄창, 재장전 초)` — 탄창이 없던 예전 파일을 읽을 때.
+#[must_use]
+pub fn magazine_for(model: &str) -> (u32, f32) {
+    match model {
+        "weapon_pistol" => (12, 1.2),
+        "weapon_smg" => (30, 1.6),
+        "weapon_shotgun" => (6, 2.4),
+        "weapon_sniper_rifle" => (5, 2.6),
+        _ => (30, 1.8),
+    }
+}
+
+/// 소품 하나 — 겉모습은 모델, 막히는 소품은 모델 크기만 한 상자로 판정한다.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PropSpec {
+    /// 모델 이름 — 요청 끝에 적힌 "쓸 수 있는 소품 모델" 중에서.
+    pub model: String,
+    /// 발밑 [x, y, z] (m) — 상자 윗면 위에.
+    pub pos: [f32; 3],
+    /// 돌린 방향 (도, 0 = +X, 반시계 +).
+    pub yaw_deg: f32,
+    /// 키 (m) — 모델을 이 높이로 늘이고 줄인다.
+    pub height: f32,
+    /// 막힘 — true 면 지나갈 수 없고 총알도 막는다(엄폐물).
+    pub solid: bool,
+}
+
+/// 소품 수 상한.
+pub const MAX_PROPS: usize = 200;
 
 /// 무기 성능에 어울리는 모델 — 모델 이름이 없던 예전 파일을 읽을 때.
 #[must_use]
@@ -384,6 +490,7 @@ impl GameSpec {
                 health: 100,
                 move_speed: 6.0,
                 jump_speed: 6.0,
+                moves: MoveSpec::all(6.0),
             },
             weapons: vec![
                 WeaponSpec {
@@ -395,6 +502,9 @@ impl GameSpec {
                     pellets: 1,
                     color: [0.2, 0.22, 0.25],
                     model: String::from("weapon_assault_rifle"),
+                    magazine: 30,
+                    reload_seconds: 1.8,
+                    reload_style: ReloadStyle::Mag,
                 },
                 WeaponSpec {
                     name: String::from("산탄총"),
@@ -405,6 +515,9 @@ impl GameSpec {
                     pellets: 8,
                     color: [0.42, 0.28, 0.18],
                     model: String::from("weapon_shotgun"),
+                    magazine: 6,
+                    reload_seconds: 2.4,
+                    reload_style: ReloadStyle::Pump,
                 },
             ],
             blocks,
@@ -413,6 +526,7 @@ impl GameSpec {
                 enemy("연습 봇 2", [14.0, -6.0, 0.0], "bot_training"),
                 enemy("경비 봇", [12.0, 0.0, 2.0], "bot_trooper"),
             ],
+            props: Vec::new(),
             lights: Vec::new(),
             goal: GoalSpec {
                 kind: GoalKind::KillAll,
@@ -448,6 +562,24 @@ impl GameSpec {
                 self.lights.len()
             ));
             self.lights.truncate(MAX_LIGHTS);
+        }
+        if self.props.len() > MAX_PROPS {
+            notes.push(format!("소품 {}개 중 {MAX_PROPS}개만 씀", self.props.len()));
+            self.props.truncate(MAX_PROPS);
+        }
+        let before = self.props.len();
+        self.props
+            .retain(|p| !p.model.is_empty() && model_name_ok(&p.model));
+        if self.props.len() < before {
+            notes.push(format!(
+                "모델 이름이 잘못된 소품 {}개를 뺌",
+                before - self.props.len()
+            ));
+        }
+        for p in &mut self.props {
+            p.pos = point(p.pos);
+            p.yaw_deg = finite(p.yaw_deg, 0.0);
+            p.height = finite(p.height, 1.0).clamp(0.1, 30.0);
         }
         if self.weapons.len() > MAX_WEAPONS {
             self.weapons.truncate(MAX_WEAPONS);
@@ -490,12 +622,21 @@ impl GameSpec {
         p.health = p.health.max(1);
         p.move_speed = finite(p.move_speed, 6.0).clamp(0.5, 30.0);
         p.jump_speed = finite(p.jump_speed, 6.0).clamp(0.0, 30.0);
+        let m = &mut p.moves;
+        m.sprint_speed = finite(m.sprint_speed, 0.0).clamp(0.0, 40.0);
+        m.dodge_distance = finite(m.dodge_distance, 0.0).clamp(0.0, 20.0);
+        m.dodge_cooldown = finite(m.dodge_cooldown, 1.0).clamp(0.1, 30.0);
+        m.air_jumps = m.air_jumps.min(5);
+        m.hover_seconds = finite(m.hover_seconds, 0.0).clamp(0.0, 30.0);
+        m.grapple_range = finite(m.grapple_range, 0.0).clamp(0.0, 200.0);
         for w in &mut self.weapons {
             w.fire_rate = finite(w.fire_rate, 2.0).clamp(0.1, 30.0);
             w.range = finite(w.range, 50.0).clamp(1.0, 2.0 * WORLD_LIMIT);
             w.spread_deg = finite(w.spread_deg, 0.0).clamp(0.0, 45.0);
             w.pellets = w.pellets.clamp(1, 32);
             w.color = color(w.color);
+            w.magazine = w.magazine.min(500);
+            w.reload_seconds = finite(w.reload_seconds, 1.5).clamp(0.1, 10.0);
             if !model_name_ok(&w.model) {
                 notes.push(format!(
                     "{}: 모델 이름 {:?} 을 쓸 수 없어 상자 총으로",
@@ -570,6 +711,26 @@ impl GameSpec {
 /// serde 기본값(`#[serde(default)]`)을 쓰지 않는 이유: 그러면 스키마에서 필수가 빠져 모델이 그 필드를 생략할 수 있다.
 /// 스키마는 늘 전부 필수로 두고, 옛 파일만 여기서 고친다.
 fn upgrade(value: &mut serde_json::Value) {
+    // 이동 능력 (2026-12-22 추가) — 걷기 속도에 맞춘 기본(달리기·회피·더블 점프)
+    if let Some(player) = value
+        .get_mut("player")
+        .and_then(serde_json::Value::as_object_mut)
+        && !player.contains_key("moves")
+    {
+        let speed = player
+            .get("move_speed")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(6.0) as f32;
+        player.insert(
+            "moves".into(),
+            serde_json::to_value(MoveSpec::basic(speed)).unwrap_or_default(),
+        );
+    }
+    // 소품 (2026-12-21 추가)
+    if let Some(root) = value.as_object_mut() {
+        root.entry("props")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    }
     // 적 모델 (2026-12-20 추가) — 없으면 상자
     if let Some(enemies) = value
         .get_mut("enemies")
@@ -597,16 +758,35 @@ fn upgrade(value: &mut serde_json::Value) {
             .iter_mut()
             .filter_map(serde_json::Value::as_object_mut)
         {
-            if w.contains_key("model") {
-                continue;
+            if !w.contains_key("model") {
+                let num =
+                    |k: &str, d: f64| w.get(k).and_then(serde_json::Value::as_f64).unwrap_or(d);
+                let name = weapon_model_for(
+                    num("pellets", 1.0) as u32,
+                    num("fire_rate", 2.0) as f32,
+                    num("range", 50.0) as f32,
+                );
+                w.insert("model".into(), serde_json::Value::String(name.to_owned()));
             }
-            let num = |k: &str, d: f64| w.get(k).and_then(serde_json::Value::as_f64).unwrap_or(d);
-            let name = weapon_model_for(
-                num("pellets", 1.0) as u32,
-                num("fire_rate", 2.0) as f32,
-                num("range", 50.0) as f32,
-            );
-            w.insert("model".into(), serde_json::Value::String(name.to_owned()));
+            // 탄창 (2026-12-21 추가) — 모델에 맞게
+            if !w.contains_key("magazine") {
+                let model = w
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let (mag, secs) = magazine_for(model);
+                w.insert("magazine".into(), serde_json::json!(mag));
+                w.insert("reload_seconds".into(), serde_json::json!(secs));
+            }
+            // 재장전 방식 (2026-12-22 추가) — 모델에 맞게
+            if !w.contains_key("reload_style") {
+                let model = w
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let style = serde_json::to_value(reload_style_for(model)).unwrap_or_default();
+                w.insert("reload_style".into(), style);
+            }
         }
     }
     let Some(env) = value
@@ -729,16 +909,67 @@ mod tests {
     }
 
     #[test]
+    fn old_files_get_basic_moves_and_moves_are_clamped() {
+        let mut value = serde_json::to_value(GameSpec::starter()).unwrap();
+        value["player"].as_object_mut().unwrap().remove("moves");
+        let (spec, _) = GameSpec::from_json(&value.to_string()).unwrap();
+        let m = &spec.player.moves;
+        assert!((m.sprint_speed - 6.0 * 1.6).abs() < 1e-4);
+        assert_eq!(
+            (m.air_jumps, m.hover_seconds, m.grapple_range),
+            (1, 0.0, 0.0)
+        );
+        assert!(
+            GameSpec::starter().player.moves.grapple_range > 0.0,
+            "시작 게임은 다 켠다"
+        );
+
+        let mut spec = GameSpec::starter();
+        spec.player.moves.air_jumps = 99;
+        spec.player.moves.dodge_cooldown = f32::NAN;
+        spec.sanitize();
+        assert_eq!(spec.player.moves.air_jumps, 5);
+        assert!((spec.player.moves.dodge_cooldown - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn props_are_optional_in_old_files_and_bad_ones_are_dropped() {
+        let mut value = serde_json::to_value(GameSpec::starter()).unwrap();
+        value.as_object_mut().unwrap().remove("props");
+        let (spec, _) = GameSpec::from_json(&value.to_string()).unwrap();
+        assert!(spec.props.is_empty());
+
+        let mut spec = GameSpec::starter();
+        let prop = |model: &str| PropSpec {
+            model: model.to_owned(),
+            pos: [0.0; 3],
+            yaw_deg: f32::NAN,
+            height: 900.0,
+            solid: true,
+        };
+        spec.props = vec![prop("dungeon_brazier"), prop("../x"), prop("")];
+        let notes = spec.sanitize();
+        assert_eq!(spec.props.len(), 1, "{notes:?}");
+        assert_eq!((spec.props[0].yaw_deg, spec.props[0].height), (0.0, 30.0));
+    }
+
+    #[test]
     fn old_files_get_bots_and_weapon_models() {
         let mut value = serde_json::to_value(GameSpec::starter()).unwrap();
         value["enemies"][0]["model"] = serde_json::json!("dragonkin");
         for w in value["weapons"].as_array_mut().unwrap() {
-            w.as_object_mut().unwrap().remove("model");
+            let w = w.as_object_mut().unwrap();
+            w.remove("model");
+            w.remove("magazine");
+            w.remove("reload_seconds");
+            w.remove("reload_style");
         }
         let (spec, _) = GameSpec::from_json(&value.to_string()).unwrap();
         assert_eq!(spec.enemies[0].model, "bot_trooper", "용인 → 봇");
         let models: Vec<&str> = spec.weapons.iter().map(|w| w.model.as_str()).collect();
         assert_eq!(models, ["weapon_assault_rifle", "weapon_shotgun"]);
+        assert_eq!(spec.weapons[1].magazine, 6, "탄창도 모델에 맞게");
+        assert_eq!(spec.weapons[1].reload_style, ReloadStyle::Pump);
         assert_eq!(weapon_model_for(1, 1.0, 200.0), "weapon_sniper_rifle");
         assert_eq!(weapon_model_for(1, 12.0, 60.0), "weapon_smg");
         assert_eq!(weapon_model_for(1, 3.0, 50.0), "weapon_pistol");
