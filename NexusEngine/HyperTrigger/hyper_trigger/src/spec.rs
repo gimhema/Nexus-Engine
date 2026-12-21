@@ -57,6 +57,64 @@ pub struct Environment {
     pub ambient: [f32; 3],
     pub sun: SunSpec,
     pub fog: FogSpec,
+    pub style: StyleSpec,
+}
+
+/// 화풍.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum Look {
+    /// 코믹 잉크 — 굵은 외곽선, 끊긴 명암 단계, 그늘의 빗금 (기본).
+    Comic,
+    /// 부드러운 명암, 외곽선 없음.
+    Clean,
+}
+
+/// 그리는 방식 — 코믹 잉크 화풍의 손잡이. `look` 이 Clean 이면 나머지는 쓰지 않는다.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StyleSpec {
+    pub look: Look,
+    /// 외곽선 색, sRGB 0..1. 보통 거의 검정 [0.06,0.05,0.08].
+    pub ink_color: [f32; 3],
+    /// 외곽선 굵기 (1080p 화면 기준 픽셀, 1~6). 3 이 굵직한 코믹.
+    pub ink_width: f32,
+    /// 밝기 단계 수 (2~5). 3 이 기본, 2 는 강한 명암.
+    pub bands: u32,
+    /// 가장 어두운 그늘의 빗금 진하기 (0 = 없음, 1 = 진함).
+    pub hatching: f32,
+    /// 가장 어두운 그늘에 곱하는 색, sRGB 0..1. 푸른·보랏빛 그늘이면 코믹스럽다 [0.72,0.7,0.92]. 흰색이면 틀지 않음.
+    pub shade_tint: [f32; 3],
+    /// 채도 배수 (0.5~1.8). 코믹은 1.15 안팎.
+    pub saturation: f32,
+}
+
+impl StyleSpec {
+    /// 코믹 잉크 기본값.
+    #[must_use]
+    pub fn comic() -> Self {
+        Self {
+            look: Look::Comic,
+            ink_color: [0.06, 0.05, 0.08],
+            ink_width: 3.0,
+            bands: 3,
+            hatching: 0.7,
+            shade_tint: [0.72, 0.7, 0.92],
+            saturation: 1.15,
+        }
+    }
+
+    /// 부드러운 명암 — 화풍이 생기기 전의 모습 (예전 파일을 읽을 때 이것을 넣는다).
+    #[must_use]
+    pub fn clean() -> Self {
+        Self {
+            look: Look::Clean,
+            ..Self::comic()
+        }
+    }
+
+    #[must_use]
+    pub fn comic_on(&self) -> bool {
+        self.look == Look::Comic
+    }
 }
 
 /// 해(또는 달) — 방향이 있는 빛. 지형이 그림자를 드리운다.
@@ -151,8 +209,28 @@ pub struct WeaponSpec {
     pub spread_deg: f32,
     /// 한 번에 나가는 알 수 (산탄총 6~10, 나머지 1).
     pub pellets: u32,
-    /// 총 색 (화면 오른쪽 아래 총 모형), sRGB 0..1.
+    /// 총 색 (모델이 없을 때 그리는 상자 총), sRGB 0..1.
     pub color: [f32; 3],
+    /// 1인칭 총 모델 이름. 빈 문자열이면 상자 총. 성능에 맞는 것을 고른다:
+    /// "weapon_pistol"(권총), "weapon_smg"(기관단총), "weapon_assault_rifle"(돌격소총),
+    /// "weapon_shotgun"(펌프 산탄총), "weapon_sniper_rifle"(볼트액션 저격소총).
+    pub model: String,
+}
+
+/// 무기 성능에 어울리는 모델 — 모델 이름이 없던 예전 파일을 읽을 때.
+#[must_use]
+pub fn weapon_model_for(pellets: u32, fire_rate: f32, range: f32) -> &'static str {
+    if pellets > 1 {
+        "weapon_shotgun"
+    } else if range >= 100.0 && fire_rate <= 1.5 {
+        "weapon_sniper_rifle"
+    } else if fire_rate >= 10.0 {
+        "weapon_smg"
+    } else if fire_rate >= 4.0 {
+        "weapon_assault_rifle"
+    } else {
+        "weapon_pistol"
+    }
 }
 
 /// 축 정렬 상자 — 지형 한 조각.
@@ -187,8 +265,10 @@ pub struct EnemySpec {
     pub height: f32,
     /// 몸 색, sRGB 0..1 (상자로 그릴 때).
     pub color: [f32; 3],
-    /// 겉모습 모델 — 프로젝트 `assets/models/<이름>.glb`. 빈 문자열이면 상자. 판정은 모델과 상관없이 상자다.
-    /// 지금 있는 모델: "dragonkin"(용인 — 꼬리·뿔이 있는 인간형 전사).
+    /// 겉모습 모델 이름. 빈 문자열이면 상자. 판정은 모델과 상관없이 상자다.
+    /// 있는 모델: "bot_training"(연습용 봇 — 흰·주황 장갑, 한 바퀴로 굴러다님, 1.76m),
+    /// "bot_trooper"(이족 보행 경비 봇 — 회색 장갑·붉은 바이저, 기본 병사, 1.82m),
+    /// "bot_heavy"(중장갑 헤비 봇 — 두꺼운 장갑·노란 경고 띠, 탱커·엘리트, 1.94m).
     pub model: String,
 }
 
@@ -269,7 +349,7 @@ impl GameSpec {
                 color: crate_c,
             });
         }
-        let enemy = |name: &str, pos: [f32; 3]| EnemySpec {
+        let enemy = |name: &str, pos: [f32; 3], model: &str| EnemySpec {
             name: name.to_owned(),
             pos,
             health: 60,
@@ -280,7 +360,7 @@ impl GameSpec {
             accuracy: 0.45,
             height: 1.8,
             color: [0.78, 0.24, 0.22],
-            model: String::from("dragonkin"),
+            model: model.to_owned(),
         };
         Self {
             title: String::from("연습장"),
@@ -296,6 +376,7 @@ impl GameSpec {
                     start: 30.0,
                     end: 140.0,
                 },
+                style: StyleSpec::comic(),
             },
             player: PlayerSpec {
                 spawn: [-15.0, 0.0, 0.0],
@@ -313,6 +394,7 @@ impl GameSpec {
                     spread_deg: 0.8,
                     pellets: 1,
                     color: [0.2, 0.22, 0.25],
+                    model: String::from("weapon_assault_rifle"),
                 },
                 WeaponSpec {
                     name: String::from("산탄총"),
@@ -322,13 +404,14 @@ impl GameSpec {
                     spread_deg: 6.0,
                     pellets: 8,
                     color: [0.42, 0.28, 0.18],
+                    model: String::from("weapon_shotgun"),
                 },
             ],
             blocks,
             enemies: vec![
-                enemy("경비병 1", [14.0, 6.0, 0.0]),
-                enemy("경비병 2", [14.0, -6.0, 0.0]),
-                enemy("경비병 3", [12.0, 0.0, 2.0]),
+                enemy("연습 봇 1", [14.0, 6.0, 0.0], "bot_training"),
+                enemy("연습 봇 2", [14.0, -6.0, 0.0], "bot_training"),
+                enemy("경비 봇", [12.0, 0.0, 2.0], "bot_trooper"),
             ],
             lights: Vec::new(),
             goal: GoalSpec {
@@ -394,6 +477,13 @@ impl GameSpec {
         env.fog.color = color(env.fog.color);
         env.fog.start = finite(env.fog.start, 0.0).clamp(0.0, 5000.0);
         env.fog.end = finite(env.fog.end, 0.0).clamp(0.0, 5000.0);
+        let st = &mut env.style;
+        st.ink_color = color(st.ink_color);
+        st.ink_width = finite(st.ink_width, 3.0).clamp(1.0, 6.0);
+        st.bands = st.bands.clamp(2, 5);
+        st.hatching = finite(st.hatching, 0.7).clamp(0.0, 1.0);
+        st.shade_tint = color(st.shade_tint);
+        st.saturation = finite(st.saturation, 1.0).clamp(0.5, 1.8);
         let p = &mut self.player;
         p.spawn = point(p.spawn);
         p.yaw_deg = finite(p.yaw_deg, 0.0);
@@ -406,6 +496,13 @@ impl GameSpec {
             w.spread_deg = finite(w.spread_deg, 0.0).clamp(0.0, 45.0);
             w.pellets = w.pellets.clamp(1, 32);
             w.color = color(w.color);
+            if !model_name_ok(&w.model) {
+                notes.push(format!(
+                    "{}: 모델 이름 {:?} 을 쓸 수 없어 상자 총으로",
+                    w.name, w.model
+                ));
+                w.model.clear();
+            }
         }
         for b in &mut self.blocks {
             b.center = point(b.center);
@@ -482,8 +579,34 @@ fn upgrade(value: &mut serde_json::Value) {
             .iter_mut()
             .filter_map(serde_json::Value::as_object_mut)
         {
-            e.entry("model")
+            let model = e
+                .entry("model")
                 .or_insert_with(|| serde_json::Value::String(String::new()));
+            // 용인을 쓰던 적은 봇으로 (2026-12-21 — 적 모델이 봇으로 바뀌었다)
+            if model.as_str() == Some("dragonkin") {
+                *model = serde_json::Value::String(String::from("bot_trooper"));
+            }
+        }
+    }
+    // 무기 모델 (2026-12-21 추가) — 없으면 성능에 맞는 것으로
+    if let Some(weapons) = value
+        .get_mut("weapons")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for w in weapons
+            .iter_mut()
+            .filter_map(serde_json::Value::as_object_mut)
+        {
+            if w.contains_key("model") {
+                continue;
+            }
+            let num = |k: &str, d: f64| w.get(k).and_then(serde_json::Value::as_f64).unwrap_or(d);
+            let name = weapon_model_for(
+                num("pellets", 1.0) as u32,
+                num("fire_rate", 2.0) as f32,
+                num("range", 50.0) as f32,
+            );
+            w.insert("model".into(), serde_json::Value::String(name.to_owned()));
         }
     }
     let Some(env) = value
@@ -496,6 +619,13 @@ fn upgrade(value: &mut serde_json::Value) {
         env.insert(
             "sun".into(),
             serde_json::to_value(SunSpec::day()).unwrap_or_default(),
+        );
+    }
+    // 화풍 (2026-12-21 추가) — 예전 파일은 그때 모습(부드러운 명암) 그대로
+    if !env.contains_key("style") {
+        env.insert(
+            "style".into(),
+            serde_json::to_value(StyleSpec::clean()).unwrap_or_default(),
         );
     }
     if !env.contains_key("fog") {
@@ -591,11 +721,27 @@ mod tests {
 
         let mut spec = GameSpec::starter();
         spec.enemies[0].model = String::from("../../secret");
-        spec.enemies[1].model = String::from("Dragonkin");
+        spec.enemies[1].model = String::from("Bot_Trooper");
         let notes = spec.sanitize();
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(spec.enemies[0].model.is_empty() && spec.enemies[1].model.is_empty());
-        assert_eq!(spec.enemies[2].model, "dragonkin");
+        assert_eq!(spec.enemies[2].model, "bot_trooper");
+    }
+
+    #[test]
+    fn old_files_get_bots_and_weapon_models() {
+        let mut value = serde_json::to_value(GameSpec::starter()).unwrap();
+        value["enemies"][0]["model"] = serde_json::json!("dragonkin");
+        for w in value["weapons"].as_array_mut().unwrap() {
+            w.as_object_mut().unwrap().remove("model");
+        }
+        let (spec, _) = GameSpec::from_json(&value.to_string()).unwrap();
+        assert_eq!(spec.enemies[0].model, "bot_trooper", "용인 → 봇");
+        let models: Vec<&str> = spec.weapons.iter().map(|w| w.model.as_str()).collect();
+        assert_eq!(models, ["weapon_assault_rifle", "weapon_shotgun"]);
+        assert_eq!(weapon_model_for(1, 1.0, 200.0), "weapon_sniper_rifle");
+        assert_eq!(weapon_model_for(1, 12.0, 60.0), "weapon_smg");
+        assert_eq!(weapon_model_for(1, 3.0, 50.0), "weapon_pistol");
     }
 
     #[test]
@@ -614,6 +760,32 @@ mod tests {
     }
 
     #[test]
+    fn an_old_file_keeps_its_clean_look_and_styles_are_clamped() {
+        let mut value = serde_json::to_value(GameSpec::starter()).unwrap();
+        value["environment"]
+            .as_object_mut()
+            .unwrap()
+            .remove("style");
+        let (spec, _) = GameSpec::from_json(&value.to_string()).unwrap();
+        assert_eq!(spec.environment.style.look, Look::Clean);
+        assert!(
+            GameSpec::starter().environment.style.comic_on(),
+            "새 게임은 코믹"
+        );
+
+        let mut spec = GameSpec::starter();
+        let st = &mut spec.environment.style;
+        st.ink_width = 40.0;
+        st.bands = 0;
+        st.hatching = f32::NAN;
+        st.saturation = 9.0;
+        spec.sanitize();
+        let st = &spec.environment.style;
+        assert_eq!((st.ink_width, st.bands, st.saturation), (6.0, 2, 1.8));
+        assert!((st.hatching - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
     fn every_field_is_required_in_the_schema() {
         // 선택 필드가 생기면 모델이 그 필드를 빼먹을 수 있다 — 예전 파일 호환은 upgrade 가 맡는다.
         let schema = serde_json::to_value(schemars::schema_for!(GameSpec)).unwrap();
@@ -624,7 +796,7 @@ mod tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        for field in ["sky_color", "ambient", "sun", "fog"] {
+        for field in ["sky_color", "ambient", "sun", "fog", "style"] {
             assert!(required.contains(&field), "{field}: {required:?}");
         }
     }

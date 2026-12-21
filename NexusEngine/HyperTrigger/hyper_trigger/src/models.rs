@@ -1,8 +1,9 @@
-//! 3D 모델 — WorldCanvas 가 만든 `.glb` 를 적의 겉모습으로 쓴다.
+//! 3D 모델 — WorldCanvas 가 만든 `.glb` 를 적의 겉모습과 1인칭 총으로 쓴다.
 //!
 //! | | |
 //! |---|---|
-//! | 위치 | 프로젝트 `assets/models/<이름>.glb` — 명세 `EnemySpec::model` 이 이름을 적는다. 없으면 상자로 그리고 한 번 알린다 |
+//! | 위치 | 프로젝트 `assets/models/<이름>.glb` 가 먼저, 없으면 엔진 모델 폴더(`HT_MODELS`, 아니면 실행 파일 위쪽의 `assets/models` — 저장소에서는 WorldCanvas `models` 정션). 명세 `EnemySpec::model`·`WeaponSpec::model` 이 이름을 적는다. 둘 다 없으면 상자로 그리고 한 번 알린다 |
+//! | 총 | 모델 공간 +X 가 총구 쪽, 원점이 손잡이. 총구 끝(`LoadedModel::tip`)은 정점에서 찾는다 — 궤적·섬광이 거기서 나간다 |
 //! | 읽기 | `nexus_assets::Model::from_glb` (WorldEditor 와 같은 로더) — 그림을 올리고 메쉬를 올린 뒤 뼈대만 남긴다 |
 //! | 크기 | 명세의 키(`height`)에 맞춰 늘이거나 줄인다. 판정은 여전히 상자다(겉모습만 바뀐다) |
 //! | 애니메이션 | GPU 스키닝 — 적마다 그 시각의 관절 행렬을 프레임 관절 묶음에 이어 붙인다 ([`choose_clip`]) |
@@ -10,7 +11,7 @@
 //! 올리기는 GPU 일이라 **프레임 바깥**(`render` 의 그리기 전)에서 한다. 같은 이름은 한 번만 올린다.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nexus_assets::Model;
 use nexus_core::{Mat4, Quat, Vec3};
@@ -25,9 +26,17 @@ pub struct LoadedModel {
     /// 묶기 자세의 키와 발바닥 높이 (모델 공간, m).
     height: f32,
     min_z: f32,
+    /// 모델 공간에서 +X 로 가장 먼 끝 (총이면 총구).
+    tip: Vec3,
 }
 
 impl LoadedModel {
+    /// 모델 공간의 +X 끝 — 총구.
+    #[must_use]
+    pub fn tip(&self) -> Vec3 {
+        self.tip
+    }
+
     /// 발밑 `feet` 에서 `yaw` 를 보고, 키가 `height` m 가 되게 선 변환.
     #[must_use]
     pub fn transform(&self, feet: Vec3, yaw: f32, height: f32) -> Mat4 {
@@ -121,10 +130,13 @@ impl ModelLibrary {
         if name.is_empty() || self.models.contains_key(name) {
             return None;
         }
-        let path = project
-            .join("assets")
-            .join("models")
-            .join(format!("{name}.glb"));
+        let file = format!("{name}.glb");
+        let own = project.join("assets").join("models").join(&file);
+        let path = if own.is_file() {
+            own
+        } else {
+            engine_models_dir().map_or(own, |dir| dir.join(&file))
+        };
         let result = upload(renderer, &path);
         let note = result.as_ref().err().map(|e| {
             format!(
@@ -140,6 +152,41 @@ impl ModelLibrary {
     pub fn get(&self, name: &str) -> Option<&LoadedModel> {
         self.models.get(name).and_then(Option::as_ref)
     }
+}
+
+/// 엔진 모델 폴더 — `HT_MODELS`, 아니면 실행 파일에서 위로 올라가며 처음 만나는 `assets/models`,
+/// 아니면 빌드한 저장소의 것.
+fn engine_models_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("HT_MODELS") {
+        return Some(PathBuf::from(dir));
+    }
+    let exe = std::env::current_exe().ok();
+    exe.iter()
+        .flat_map(|p| p.ancestors())
+        .map(|p| p.join("assets").join("models"))
+        .find(|p| p.is_dir())
+        .or_else(|| {
+            let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/models");
+            repo.is_dir().then_some(repo)
+        })
+}
+
+/// +X 로 가장 먼 정점들의 가운데 (끝에서 1cm 안).
+fn far_tip(vertices: &[nexus_render::MeshVertex]) -> Vec3 {
+    let max_x = vertices
+        .iter()
+        .map(|v| v.pos[0])
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_x.is_finite() {
+        return Vec3::ZERO;
+    }
+    let (sum, n) = vertices
+        .iter()
+        .filter(|v| v.pos[0] >= max_x - 0.01)
+        .fold((Vec3::ZERO, 0.0), |(s, n), v| {
+            (s + Vec3::from(v.pos), n + 1.0)
+        });
+    Vec3::new(max_x, sum.y / n, sum.z / n)
 }
 
 fn upload(renderer: &mut dyn Renderer, path: &Path) -> Result<LoadedModel, String> {
@@ -165,6 +212,7 @@ fn upload(renderer: &mut dyn Renderer, path: &Path) -> Result<LoadedModel, Strin
         })
         .map_err(|e| e.to_string())?;
     let (height, min_z) = (model.height(), model.min.z);
+    let tip = far_tip(&model.vertices);
     // 뼈대만 남긴다 — 그림·정점은 GPU 에 있다
     model.images.clear();
     model.vertices.clear();
@@ -174,6 +222,7 @@ fn upload(renderer: &mut dyn Renderer, path: &Path) -> Result<LoadedModel, Strin
         skeleton: model,
         height,
         min_z,
+        tip,
     })
 }
 
@@ -242,6 +291,44 @@ mod tests {
         assert_eq!(choose_clip(&no_die, dead), (Some("idle"), 0.0));
         let nothing = |_: &str| None;
         assert_eq!(choose_clip(&nothing, input()), (None, 0.0));
+    }
+
+    #[test]
+    fn the_worldcanvas_bots_and_guns_load() {
+        // 저장소의 WorldCanvas 결과물이 있을 때만 — 없는 머신에서는 건너뛴다
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../WorldCanvas/models");
+        for bot in ["bot_training", "bot_trooper", "bot_heavy"] {
+            let Ok(bytes) = std::fs::read(dir.join(format!("{bot}.glb"))) else {
+                eprintln!("건너뜀 — {bot} 없음");
+                return;
+            };
+            let model = Model::from_glb(&bytes).expect("glb");
+            assert!(model.joint_count() > 0, "{bot}: 스킨 모델");
+            assert!(
+                (1.5..2.2).contains(&model.height()),
+                "{bot}: {}",
+                model.height()
+            );
+            for clip in ["idle", "walk", "attack", "hit", "die"] {
+                assert!(model.clip_duration(clip).is_some(), "{bot}: {clip}");
+            }
+        }
+        for (gun, len) in [
+            ("weapon_pistol", 0.23),
+            ("weapon_smg", 0.54),
+            ("weapon_assault_rifle", 0.78),
+            ("weapon_shotgun", 0.88),
+            ("weapon_sniper_rifle", 1.12),
+        ] {
+            let bytes = std::fs::read(dir.join(format!("{gun}.glb"))).expect(gun);
+            let model = Model::from_glb(&bytes).expect("glb");
+            let tip = far_tip(&model.vertices);
+            // 총구는 앞(+X)에, 길이는 설명과 비슷하게, 높이는 손잡이 근처
+            assert!(tip.x > 0.05, "{gun}: {tip}");
+            let length = tip.x - model.min.x;
+            assert!((length - len).abs() < len * 0.3, "{gun}: 길이 {length}");
+            assert!(tip.z.abs() < 0.15, "{gun}: {tip}");
+        }
     }
 
     #[test]

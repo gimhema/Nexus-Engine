@@ -13,14 +13,14 @@
 use nexus_core::glam::Mat3;
 use nexus_core::{Camera3d, Mat4, Quat, Vec3};
 use nexus_render::{
-    DrawLayer, Fog, Lighting, MeshAlpha, MeshDesc, MeshId, MeshPart, MeshVertex, PointLight,
-    RenderCommand, TextureId,
+    Cel, DrawLayer, Fog, Ink, Lighting, MeshAlpha, MeshDesc, MeshId, MeshPart, MeshVertex,
+    PointLight, RenderCommand, TextureId,
 };
 
 use crate::bake::ProbeGrid;
 use crate::models::ModelLibrary;
 use crate::sim::{State, World};
-use crate::spec::{GameSpec, GoalKind};
+use crate::spec::{FogSpec, GameSpec, GoalKind, StyleSpec};
 
 /// 올려 둔 메쉬.
 #[derive(Clone, Copy, Debug)]
@@ -229,6 +229,40 @@ pub struct Frame<'a> {
     pub live_lights: usize,
     /// 올라간 3D 모델 (적의 겉모습).
     pub models: &'a ModelLibrary,
+    /// 명세의 화풍을 따른다 — 끄면(비교용) 코믹이어도 부드러운 명암.
+    pub style: bool,
+}
+
+/// 화풍 → 셀 셰이딩.
+fn cel_of(style: &StyleSpec) -> Cel {
+    Cel {
+        bands: style.bands,
+        hatch: style.hatching,
+        hatch_spacing: 0.14,
+        shade: style.shade_tint,
+    }
+}
+
+/// 화풍 → 잉크 외곽선. 굵기는 1080p 기준이라 뷰포트 높이에 맞춰 늘이고 줄인다.
+fn ink_of(style: &StyleSpec, fog: &FogSpec, camera: &Camera3d, view_height: u32) -> Ink {
+    // 먼 곳은 깊이 잡음이 커서 옅게 — 안개가 있으면 안개보다 먼저 사라진다
+    let end = if fog.enabled() {
+        fog.end.min(90.0)
+    } else {
+        90.0
+    };
+    Ink {
+        color: style.ink_color,
+        width: style.ink_width * view_height as f32 / 1080.0,
+        silhouette: 0.02,
+        crease_deg: 38.0,
+        fade_start: (end * 0.45).min(40.0),
+        fade_end: end,
+        saturation: style.saturation,
+        near: camera.near,
+        far: camera.far,
+        half_fov_y: camera.fov_y * 0.5,
+    }
 }
 
 /// 굽기 전에 캐릭터를 비추려고 보내는 명세 광원 수 상한 — 렌더러 한도(64)에서 총구 섬광 등의 자리를 남긴다.
@@ -339,13 +373,20 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         start: env.fog.start,
         end: env.fog.end,
     });
+    let comic = f.style && env.style.comic_on();
     out.push(RenderCommand::SetLighting(Lighting {
         ambient: srgb(character),
         steps: 0,
         dither: false,
         ground: Some(srgb(character * 0.45)),
         fog,
+        cel: comic.then(|| cel_of(&env.style)),
     }));
+    if comic {
+        out.push(RenderCommand::SetInk(ink_of(
+            &env.style, &env.fog, f.camera, height,
+        )));
+    }
     // 명세 광원 — 구운 뒤에는 지형(정점)과 캐릭터(프로브) 모두 이미 품고 있으니 보내지 않는다.
     // 굽기 전에만 캐릭터·큐브용으로 가까운 것을 실시간으로.
     if f.probes.is_none() {
@@ -538,6 +579,22 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         }
     }
 
+    // 1인칭 총 모델과 그 총구 (월드) — 내 궤적도 총구에서 나간다
+    let holding = f.playing && w.state != State::Lost;
+    let kick = if w.player.muzzle > 0.0 { 0.04 } else { 0.0 };
+    let gun_model = w
+        .weapon()
+        .filter(|_| holding)
+        .and_then(|wp| f.models.get(&wp.model));
+    let gun_view = gun_model.map(|model| {
+        let (right, up, fwd) = f.camera.basis();
+        let rot = Quat::from_mat3(&Mat3::from_cols(fwd, -right, up));
+        // 손잡이 자리 — 화면 오른쪽 아래. 긴 총은 개머리가 눈 뒤로 빠져 화면 밖이 된다
+        let grip = f.camera.pos + right * 0.17 - up * 0.2 + fwd * (0.36 - kick);
+        let transform = Mat4::from_rotation_translation(rot, grip);
+        (model, transform, transform.transform_point3(model.tip()))
+    });
+
     // 탄 궤적
     for t in &w.tracers {
         let color = if t.mine {
@@ -545,17 +602,20 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         } else {
             [1.0, 0.35, 0.25]
         };
-        if let Some(m) = beam(t.from, t.to, 0.012) {
+        let from = match gun_view {
+            Some((_, _, tip)) if t.mine => tip,
+            _ => t.from,
+        };
+        if let Some(m) = beam(from, t.to, 0.012) {
             out.push(draw(meshes.glow, m, color));
         }
     }
 
     // 1인칭 총 — 표시 층이라 늘 앞
-    if f.playing && w.state != State::Lost {
+    if holding {
         out.push(RenderCommand::SetLayer(DrawLayer::Overlay));
         let (right, up, fwd) = f.camera.basis();
         let rot = Quat::from_mat3(&Mat3::from_cols(fwd, -right, up));
-        let kick = if w.player.muzzle > 0.0 { 0.04 } else { 0.0 };
         let base = f.camera.pos + right * 0.16 - up * 0.15 + fwd * (0.62 - kick);
         // 눈 자리 밝기 — 구웠으면 프로브(그림자·지붕·광원 반영), 아니면 대략
         let mut eye = match f.probes.and_then(|p| p.sample(f.camera.pos)) {
@@ -565,7 +625,23 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         if muzzle_on {
             eye += Vec3::new(1.0, 0.8, 0.45);
         }
-        // 총 색이 아주 어두워도 모양은 보이게 — 바닥값을 둔다
+        if let Some((model, transform, tip)) = gun_view {
+            // 모델 총 — 그림 색 그대로, 눈 자리 밝기만 곱한다
+            out.push(draw_tinted(
+                model.mesh,
+                transform,
+                tint(lit_color([1.0; 3], eye)),
+            ));
+            if muzzle_on {
+                out.push(draw(
+                    meshes.glow,
+                    Mat4::from_scale_rotation_translation(Vec3::splat(0.035), rot, tip),
+                    [1.0, 0.85, 0.4],
+                ));
+            }
+            return;
+        }
+        // 모델이 없는 총 — 상자 둘. 총 색이 아주 어두워도 모양은 보이게 바닥값을 둔다
         let gun = w.weapon().map_or([0.2; 3], |w| w.color).map(|c| c.max(0.3));
         // 밝기는 선형에서 곱하고 sRGB 틴트로 되돌린다
         let lit = crate::bake::linear(gun) * eye;
@@ -635,6 +711,7 @@ mod tests {
                     probes: None,
                     live_lights: 4,
                     models: &ModelLibrary::default(),
+                    style: true,
                 },
                 meshes,
                 &mut out,
@@ -649,6 +726,64 @@ mod tests {
         assert_eq!(count(None), spec.blocks.len() + 3 * 4 + 2);
         // 구운 뒤: 지형은 메쉬 하나
         assert_eq!(count(Some(MeshId::from_index(2))), 1 + 3 * 4 + 2);
+    }
+
+    #[test]
+    fn the_comic_look_sends_ink_and_cel_and_the_switch_turns_them_off() {
+        let world_spec = GameSpec::starter();
+        let world = World::from_spec(&world_spec, 1);
+        let cam = Camera3d::default();
+        let run = |spec: &GameSpec, style: bool| {
+            let mut out = Vec::new();
+            build(
+                &Frame {
+                    world: &world,
+                    spec,
+                    camera: &cam,
+                    playing: false,
+                    alpha: 0.0,
+                    viewport: [0, 0, 1920, 1080],
+                    baked: None,
+                    probes: None,
+                    live_lights: 4,
+                    models: &ModelLibrary::default(),
+                    style,
+                },
+                Meshes {
+                    lit: MeshId::from_index(0),
+                    glow: MeshId::from_index(1),
+                    shadow: MeshId::from_index(3),
+                },
+                &mut out,
+                &mut Vec::new(),
+            );
+            let ink = out.iter().find_map(|c| match c {
+                RenderCommand::SetInk(i) => Some(*i),
+                _ => None,
+            });
+            let cel = out.iter().find_map(|c| match c {
+                RenderCommand::SetLighting(l) => Some(l.cel),
+                _ => None,
+            });
+            (ink, cel.flatten())
+        };
+        let (ink, cel) = run(&world_spec, true);
+        let ink = ink.expect("코믹이면 잉크");
+        assert!(
+            (ink.width - 3.0).abs() < 1e-5,
+            "1080p 에서는 명세 굵기 그대로"
+        );
+        assert_eq!(ink.near, cam.near);
+        assert!(ink.fade_end <= world_spec.environment.fog.end);
+        assert_eq!(cel.map(|c| c.bands), Some(3));
+        assert_eq!(
+            run(&world_spec, false),
+            (None, None),
+            "보기 메뉴에서 끄면 없음"
+        );
+        let mut clean = world_spec.clone();
+        clean.environment.style = crate::spec::StyleSpec::clean();
+        assert_eq!(run(&clean, true), (None, None));
     }
 
     #[test]
@@ -692,6 +827,7 @@ mod tests {
                 probes: None,
                 live_lights: 4,
                 models: &ModelLibrary::default(),
+                style: true,
             },
             Meshes {
                 lit: MeshId::from_index(0),

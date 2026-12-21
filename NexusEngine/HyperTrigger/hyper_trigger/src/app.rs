@@ -27,6 +27,7 @@
 //! | `HT_SCREENSHOT=out.png` · `HT_SCREENSHOT_FRAME=30` | 그 프레임을 PNG 로 저장하고 끝낸다 |
 //! | `HT_PERF=1` · `HT_PERF_LOG=perf.csv` | 성능 표시를 켜고 시작 · 1초마다 CSV 한 줄 (저사양 기계 측정용) |
 //! | `HT_QUALITY=low\|high` · `HT_DYNRES=0` · `HT_SCALE=0.6` | 품질 강제 · 동적 해상도 끔 · 렌더 배율 고정 |
+//! | `HT_STYLE=0` | 명세가 코믹이어도 부드러운 명암으로 (비교용 — 보기 메뉴의 「코믹 화풍」과 같다) |
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -103,6 +104,7 @@ struct Actions {
     set_quality: Option<Quality>,
     toggle_dynres: bool,
     toggle_perf: bool,
+    toggle_style: bool,
     viewport: Option<[u32; 4]>,
 }
 
@@ -169,6 +171,8 @@ pub struct HyperApp {
     perf_log: Option<std::fs::File>,
     /// 성능 표시 (F3).
     show_perf: bool,
+    /// 명세의 화풍을 따른다 (보기 메뉴 — 끄면 비교용 부드러운 명암).
+    style_on: bool,
     adapter: String,
     /// 올라간 3D 모델과 이번 프레임의 관절 행렬.
     models: ModelLibrary,
@@ -341,8 +345,13 @@ impl HyperApp {
             return;
         };
         let mut notes = Vec::new();
-        for e in &world.enemies {
-            if let Some(note) = self.models.ensure(renderer, &project.dir, &e.model) {
+        let names = world
+            .enemies
+            .iter()
+            .map(|e| e.model.as_str())
+            .chain(project.spec.weapons.iter().map(|w| w.model.as_str()));
+        for name in names {
+            if let Some(note) = self.models.ensure(renderer, &project.dir, name) {
                 notes.push(note);
             }
         }
@@ -609,6 +618,9 @@ impl HyperApp {
         if a.toggle_perf {
             self.show_perf = !self.show_perf;
         }
+        if a.toggle_style {
+            self.style_on = !self.style_on;
+        }
     }
 
     fn save_project(&mut self) {
@@ -654,6 +666,7 @@ impl HyperApp {
             baking: self.baking.is_some(),
             quality: self.quality,
             dynres: self.dynres.enabled,
+            style: self.style_on,
             perf: perf_lines,
         };
         let launcher = &mut self.launcher;
@@ -728,6 +741,7 @@ struct UiView<'a> {
     baking: bool,
     quality: Quality,
     dynres: bool,
+    style: bool,
     /// 성능 표시 — 켜져 있으면 줄들.
     perf: Option<Vec<String>>,
 }
@@ -814,6 +828,12 @@ fn main_ui(
                     .clicked()
                 {
                     a.toggle_dynres = true;
+                }
+                if ui
+                    .checkbox(&mut v.style.clone(), "코믹 화풍 (명세가 Comic 일 때)")
+                    .clicked()
+                {
+                    a.toggle_style = true;
                 }
                 if ui.button("성능 표시   F3").clicked() {
                     a.toggle_perf = true;
@@ -1219,6 +1239,7 @@ impl App for HyperApp {
             renderer.set_render_scale(scale);
         }
         self.show_perf = std::env::var_os("HT_PERF").is_some();
+        self.style_on = std::env::var("HT_STYLE").map_or(true, |v| v != "0");
         if let Some(path) = std::env::var_os("HT_PERF_LOG") {
             match std::fs::File::create(&path) {
                 Ok(mut file) => {
@@ -1402,6 +1423,7 @@ impl App for HyperApp {
                     probes,
                     live_lights: self.quality.live_lights(),
                     models: &self.models,
+                    style: self.style_on,
                 },
                 meshes,
                 &mut self.commands,
