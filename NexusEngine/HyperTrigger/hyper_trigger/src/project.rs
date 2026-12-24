@@ -153,7 +153,7 @@ impl Project {
     }
 }
 
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
@@ -302,6 +302,19 @@ pub fn create(parent: &Path, folder: &str, name: &str) -> Result<PathBuf, String
         .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
+/// 엔진에 딸린 샘플 프로젝트(`projects/sample`) — 실행 파일에서 위로 올라가며 찾고, 없으면 빌드한 저장소의 것.
+#[must_use]
+pub fn sample() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    exe.iter()
+        .flat_map(|p| p.ancestors())
+        .chain(std::iter::once(
+            Path::new(env!("CARGO_MANIFEST_DIR")).parent()?,
+        ))
+        .map(|p| p.join("projects").join("sample"))
+        .find(|p| is_project(p))
+}
+
 /// 새 프로젝트를 만들 기본 위치.
 #[must_use]
 pub fn default_parent() -> PathBuf {
@@ -318,7 +331,7 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 /// 사용자 설정 폴더.
-fn config_dir() -> Option<PathBuf> {
+pub fn config_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("HyperTrigger"))
     } else {
@@ -457,6 +470,21 @@ mod tests {
         p.replace(s, None);
         assert!(!p.can_redo(), "새로 바꾸면 다시 하기는 사라진다");
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// 샘플 프로젝트를 시작 게임으로 만든다 — 이미 있으면 거절한다(고친 샘플을 덮지 않게).
+    #[test]
+    #[ignore = "projects/sample 을 새로 쓸 때만"]
+    fn create_sample_project() {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../projects");
+        create(&parent, "sample", "샘플 — 연습장").unwrap();
+    }
+
+    #[test]
+    fn the_sample_project_opens() {
+        let dir = sample().expect("projects/sample 이 저장소에 있다");
+        let text = std::fs::read_to_string(dir.join(GAME_FILE)).unwrap();
+        assert!(GameSpec::from_json(&text).is_ok());
     }
 
     #[test]

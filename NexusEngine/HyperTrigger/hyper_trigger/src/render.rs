@@ -19,7 +19,7 @@ use nexus_render::{
 
 use crate::bake::ProbeGrid;
 use crate::models::ModelLibrary;
-use crate::sim::{State, World};
+use crate::sim::{ImpactKind, JOIN_TIME, MARK_LIFE, Projectile, State, World};
 use crate::spec::{FogSpec, GameSpec, GoalKind, StyleSpec};
 
 /// 올려 둔 메쉬.
@@ -29,6 +29,9 @@ pub struct Meshes {
     pub glow: MeshId,
     /// 블롭 그림자 판.
     pub shadow: MeshId,
+    /// 공 — 이펙트 조각·투사체. 재질 하나라 큐브(면마다 하나, 여섯)보다 싸다.
+    pub ball: MeshId,
+    pub ball_glow: MeshId,
 }
 
 /// 단위 큐브(중심 원점, 한 변 1m) — 면마다 정점 넷(법선이 면마다 달라야 한다).
@@ -209,6 +212,280 @@ fn beam(from: Vec3, to: Vec3, width: f32) -> Option<Mat4> {
         rot,
         (from + to) * 0.5,
     ))
+}
+
+/// 공 (중심 원점, 지름 1m) — 각이 보이는 낮은 조각 수.
+#[must_use]
+pub fn ball_geometry() -> (Vec<MeshVertex>, Vec<u32>) {
+    const RINGS: u32 = 6;
+    const SEGMENTS: u32 = 10;
+    let (template, _) = cube_geometry();
+    let mut vertices = Vec::new();
+    for ring in 0..=RINGS {
+        let (sin, cos) = (std::f32::consts::PI * ring as f32 / RINGS as f32).sin_cos();
+        for seg in 0..=SEGMENTS {
+            let (sa, ca) = (std::f32::consts::TAU * seg as f32 / SEGMENTS as f32).sin_cos();
+            let n = Vec3::new(sin * ca, sin * sa, cos);
+            let mut v = template[0];
+            v.pos = (n * 0.5).to_array();
+            v.normal = n.to_array();
+            vertices.push(v);
+        }
+    }
+    let mut indices = Vec::new();
+    for ring in 0..RINGS {
+        for seg in 0..SEGMENTS {
+            let a = ring * (SEGMENTS + 1) + seg;
+            let b = a + SEGMENTS + 1;
+            indices.extend([a, b, b + 1, a, b + 1, a + 1]);
+        }
+    }
+    (vertices, indices)
+}
+
+/// 공의 재질.
+#[must_use]
+pub fn ball_part(count: u32, glow: bool) -> MeshPart {
+    MeshPart {
+        count,
+        ..cube_part(0, 1.0, glow)
+    }
+}
+
+/// 늘인 공 — `dir` 쪽 길이 `len`, 굵기 `width`.
+fn streak(center: Vec3, dir: Vec3, len: f32, width: f32) -> Mat4 {
+    Mat4::from_scale_rotation_translation(
+        Vec3::new(len, width, width),
+        Quat::from_rotation_arc(Vec3::X, dir.normalize_or(Vec3::X)),
+        center,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+/// 모델이 있는 탄 — 중력을 받는 탄은 구르고, 곧은 탄은 날아가는 쪽을 본다.
+fn draw_projectile(
+    f: &Frame<'_>,
+    meshes: Meshes,
+    character: Vec3,
+    p: &Projectile,
+    (pos, dir): (Vec3, Vec3),
+    model: &crate::models::LoadedModel,
+    eye: Vec3,
+    out: &mut Vec<RenderCommand>,
+) {
+    let age = (p.age - (1.0 - f.alpha) * (p.pos - p.prev_pos).length() / p.vel.length().max(1.0))
+        .max(0.0);
+    let facing = Quat::from_rotation_arc(Vec3::X, dir);
+    let rolls = p.shot.gravity > 0.0;
+    let rot = if rolls {
+        // 앞으로 구르기 — 가로축은 나는 쪽과 위의 수직 (튕겨도 가로축은 그대로라 뒤집히지 않는다)
+        let side = Vec3::Z.cross(dir).normalize_or(Vec3::Y);
+        let flat = side.cross(Vec3::Z).normalize_or(Vec3::X);
+        Quat::from_axis_angle(side, age * 14.0) * Quat::from_rotation_arc(Vec3::X, flat)
+    } else {
+        facing
+    };
+    let transform = Mat4::from_rotation_translation(rot, pos);
+    let light = probe_factor(f.probes, pos, character);
+    let c = p.shot.color;
+    out.push(RenderCommand::DrawMesh {
+        mesh: model.mesh,
+        transform,
+        tint: tint(lit_color([1.0; 3], light)),
+        joints: None,
+        dye: tint(c),
+    });
+    let back = model
+        .node("trail", None, 0.0)
+        .map_or(pos, |t| pos + facing * t.w_axis.truncate());
+    let flown = p.vel.length() * age;
+    // 빛 꼬리 — 로켓은 분사 불꽃처럼 깜빡인다
+    let rocket = !rolls && p.shot.blast_radius > 0.0;
+    let flicker = if rocket {
+        0.8 + 0.3 * (age * 90.0).sin()
+    } else {
+        1.0
+    };
+    let (len, width) = if rolls {
+        (0.5, 0.025)
+    } else if rocket {
+        (0.5 * flicker, 0.09)
+    } else {
+        (0.7, 0.1)
+    };
+    let len = len.min(flown);
+    if len > 0.02 {
+        out.push(draw(
+            meshes.ball_glow,
+            streak(back - dir * (len * 0.5), dir, len, width),
+            if rocket { c } else { c.map(|v| v * 0.7) },
+        ));
+    }
+    // 로켓 연기 — 지나온 길에 부풀며 옅어지는(작아지는) 덩어리
+    if rocket {
+        let puffs = if f.high { 6 } else { 3 };
+        let lit = lit_color([0.7, 0.69, 0.72], light);
+        // 길에 고정된 자리마다 하나 — 탄과 함께 미끄러지지 않게
+        let gap = 0.55;
+        let newest = ((flown - 0.6) / gap).floor();
+        for n in 0..puffs {
+            let at = (newest - n as f32) * gap;
+            if at < 0.0 {
+                break;
+            }
+            let behind = flown - at;
+            let k = behind / (gap * (puffs + 1) as f32);
+            let size = (0.1 + 0.16 * k) * (1.0 - k * k).max(0.0);
+            // 눈앞의 연기는 조준점을 가린다 — 가까우면 그리지 않는다
+            if size > 0.01 && (pos - dir * behind).distance(eye) > 4.0 {
+                out.push(draw(
+                    meshes.ball,
+                    boxed(pos - dir * behind, Vec3::splat(size)),
+                    lit,
+                ));
+            }
+        }
+    }
+}
+
+/// 자국·투사체·맞은 자리 이펙트.
+///
+/// 이펙트는 상태를 들지 않는다 — 조각의 자리와 크기는 씨앗과 나이로만 정해진다. 낮음 품질은 조각을 절반만 낸다.
+fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<RenderCommand>) {
+    let w = f.world;
+    for m in &w.marks {
+        let fade = ((MARK_LIFE - m.age) / 2.0).clamp(0.0, 1.0);
+        out.push(RenderCommand::DrawMesh {
+            mesh: meshes.shadow,
+            transform: Mat4::from_scale_rotation_translation(
+                Vec3::new(m.size, m.size, 1.0),
+                Quat::from_rotation_arc(Vec3::Z, m.normal),
+                m.pos + m.normal * 0.012,
+            ),
+            tint: [1.0, 1.0, 1.0, 0.85 * fade],
+            joints: None,
+            dye: [1.0; 4],
+        });
+    }
+    for p in &w.projectiles {
+        let join = (1.0 - p.age / JOIN_TIME).clamp(0.0, 1.0);
+        let pos = p.prev_pos.lerp(p.pos, f.alpha) + p.offset * join;
+        let d = p.shot.size * 2.0;
+        let dir = p.vel.normalize_or(Vec3::X);
+        if let Some(model) = f.models.get(&p.shot.model) {
+            draw_projectile(
+                f,
+                meshes,
+                character,
+                p,
+                (pos, dir),
+                model,
+                w.player.eye(),
+                out,
+            );
+            continue;
+        }
+        // 꼬리 — 날아온 만큼만 길게, 그 앞에 밝은 알맹이
+        let tail = (p.vel.length() * p.age.min(0.05)).clamp(d, 1.6);
+        out.push(draw(
+            meshes.ball_glow,
+            streak(pos - dir * (tail * 0.5), dir, tail + d, d * 0.8),
+            p.shot.color,
+        ));
+        out.push(draw(
+            meshes.ball_glow,
+            streak(pos, dir, d * 1.1, d),
+            p.shot.color.map(|c| c * 0.4 + 0.6),
+        ));
+    }
+    for i in &w.impacts {
+        let k = (i.age / i.kind.life()).clamp(0.0, 1.0);
+        let rand = |n: u32| {
+            // 씨앗과 조각 번호를 섞은 0..1
+            let mut h = i.seed ^ n.wrapping_mul(0x9E37_79B9);
+            h = (h ^ (h >> 16)).wrapping_mul(0x45D9_F3B5);
+            h = (h ^ (h >> 16)).wrapping_mul(0x45D9_F3B5);
+            (h ^ (h >> 16)) as f32 / u32::MAX as f32
+        };
+        // 면에서 바깥으로 퍼지는 방향
+        let scatter = |n: u32| {
+            let v = Vec3::new(rand(n) - 0.5, rand(n + 50) - 0.5, rand(n + 100) - 0.5);
+            (v.normalize_or(i.normal) + i.normal).normalize_or(i.normal)
+        };
+        let half = |n: u32| if f.high { n } else { n.div_ceil(2) };
+        let lit = |color: [f32; 3]| lit_color(color, probe_factor(f.probes, i.pos, character));
+        let sparks = |count: u32, speed: f32, size: f32, color, out: &mut Vec<_>| {
+            for n in 0..half(count) {
+                let dir = scatter(n);
+                let v = dir * (speed * (0.5 + rand(n + 150))) - Vec3::Z * (6.0 * i.age);
+                let s = size * (1.0 - k);
+                out.push(draw(
+                    meshes.ball_glow,
+                    streak(i.pos + v * i.age, v, s * 6.0, s),
+                    color,
+                ));
+            }
+        };
+        match i.kind {
+            ImpactKind::Wall => {
+                sparks(4, 5.0, 0.03, [1.0, 0.85, 0.45], out);
+                for n in 0..half(4) {
+                    let at = i.pos + scatter(n + 200) * (0.3 * k.sqrt());
+                    let size = (0.06 + 0.06 * rand(n + 250)) * (1.0 - k) * (0.6 + k);
+                    out.push(draw(
+                        meshes.ball,
+                        boxed(at, Vec3::splat(size)),
+                        lit([0.72, 0.7, 0.66]),
+                    ));
+                }
+            }
+            ImpactKind::Enemy => {
+                let flash = 0.22 * (1.0 - k * 3.0).max(0.0);
+                if flash > 0.0 {
+                    out.push(draw(
+                        meshes.ball_glow,
+                        boxed(i.pos, Vec3::splat(flash)),
+                        [1.0, 0.95, 0.8],
+                    ));
+                }
+                sparks(8, 6.0, 0.05, [1.0, 0.6, 0.2], out);
+            }
+            ImpactKind::Blast(r) => {
+                // 흰 불덩이가 부풀었다 꺼지고, 주황 불꽃이 퍼지고, 회색 연기가 남는다
+                let grow = 1.0 - (1.0 - k).powi(3);
+                let core = r * 0.9 * grow * (1.0 - k * 2.2).max(0.0);
+                if core > 0.0 {
+                    out.push(draw(
+                        meshes.ball_glow,
+                        boxed(i.pos, Vec3::splat(core)),
+                        [1.0, 0.95, 0.75],
+                    ));
+                }
+                for n in 0..half(8) {
+                    let at = i.pos + scatter(n) * (r * (0.25 + 0.4 * rand(n + 150)) * grow);
+                    let fire = r * (0.3 + 0.2 * rand(n + 200)) * (1.0 - k * 1.5).max(0.0);
+                    if fire > 0.0 {
+                        out.push(draw(
+                            meshes.ball_glow,
+                            boxed(at, Vec3::splat(fire)),
+                            [1.0, 0.45 + 0.25 * rand(n + 250), 0.12],
+                        ));
+                    }
+                    let up = Vec3::Z * (r * 0.25 * k);
+                    let smoke = r * (0.28 + 0.15 * rand(n + 300)) * (k * 4.0).min(1.0) * (1.0 - k);
+                    out.push(draw(
+                        meshes.ball,
+                        boxed(
+                            at + up + scatter(n + 350) * (r * 0.15),
+                            Vec3::splat(smoke.max(1e-3)),
+                        ),
+                        lit([0.34, 0.32, 0.34]),
+                    ));
+                }
+                sparks(8, r * 4.0, 0.06, [1.0, 0.8, 0.4], out);
+            }
+        }
+    }
 }
 
 /// 그릴 때 필요한 것들.
@@ -644,6 +921,34 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
             baked: false,
         }));
     }
+    // 폭발·투사체의 빛 — 총구 섬광을 뺀 남은 자리만큼, 새 폭발부터
+    let glows = w
+        .impacts
+        .iter()
+        .rev()
+        .filter_map(|i| match i.kind {
+            ImpactKind::Blast(r) => Some((
+                i.pos + i.normal * 0.5,
+                [1.0, 0.65, 0.3],
+                r * 2.5,
+                2.5 * (1.0 - i.age / i.kind.life()),
+            )),
+            _ => None,
+        })
+        .chain(
+            w.projectiles
+                .iter()
+                .map(|p| (p.prev_pos.lerp(p.pos, f.alpha), p.shot.color, 4.0, 0.9)),
+        );
+    for (pos, color, radius, intensity) in glows.take(f.live_lights.saturating_sub(1).min(8)) {
+        out.push(RenderCommand::AddLight(PointLight {
+            pos,
+            color,
+            radius,
+            intensity,
+            baked: false,
+        }));
+    }
     let muzzle_on = f.playing && w.player.muzzle > 0.0;
 
     out.push(RenderCommand::SetLayer(DrawLayer::Object));
@@ -1053,6 +1358,8 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         }
     }
 
+    build_shots(f, meshes, character, out);
+
     // 1인칭 총 — 표시 층이라 늘 앞
     // 저격 조준경을 들여다보는 동안은 총·손을 그리지 않는다 (HUD 가 둥근 시야를 그린다)
     let scoped = w.player.aim > 0.85 && w.weapon().is_some_and(|wp| crate::sim::aim_zoom(wp) < 0.5);
@@ -1153,6 +1460,16 @@ mod tests {
     }
 
     #[test]
+    fn the_ball_faces_point_outward() {
+        let (v, idx) = ball_geometry();
+        for tri in idx.chunks(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(v[tri[i] as usize].pos));
+            // 극의 납작한 삼각형은 넓이가 0
+            assert!((b - a).cross(c - a).dot(a + b + c) > -1e-6);
+        }
+    }
+
+    #[test]
     fn a_frame_draws_every_block_and_enemy() {
         let spec = GameSpec::starter();
         let world = World::from_spec(&spec, 1);
@@ -1161,6 +1478,8 @@ mod tests {
             lit: MeshId::from_index(0),
             glow: MeshId::from_index(1),
             shadow: MeshId::from_index(3),
+            ball: MeshId::from_index(4),
+            ball_glow: MeshId::from_index(5),
         };
         let count = |baked: Option<MeshId>| {
             let mut out = Vec::new();
@@ -1222,6 +1541,8 @@ mod tests {
                     lit: MeshId::from_index(0),
                     glow: MeshId::from_index(1),
                     shadow: MeshId::from_index(3),
+                    ball: MeshId::from_index(4),
+                    ball_glow: MeshId::from_index(5),
                 },
                 &mut out,
                 &mut Vec::new(),
@@ -1418,6 +1739,8 @@ mod tests {
                 lit: MeshId::from_index(0),
                 glow: MeshId::from_index(1),
                 shadow: MeshId::from_index(3),
+                ball: MeshId::from_index(4),
+                ball_glow: MeshId::from_index(5),
             },
             &mut out,
             &mut Vec::new(),

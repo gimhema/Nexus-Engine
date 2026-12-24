@@ -261,7 +261,10 @@ impl ModelLibrary {
 /// 생성 요청에 적는 소품 모델 이름들 — 엔진 모델 폴더의 `.glb` 중 캐릭터·무기·바닥 타일이 아닌 것.
 #[must_use]
 pub fn prop_catalog() -> Vec<String> {
-    const NOT_PROPS: [&str; 7] = [
+    const NOT_PROPS: [&str; 10] = [
+        "fps_",
+        "grapple_",
+        "projectile_",
         "bot_",
         "weapon_",
         "starter_",
@@ -338,9 +341,19 @@ fn upload(renderer: &mut dyn Renderer, path: &Path) -> Result<LoadedModel, Strin
         );
     }
     let mut parts = model.mesh_parts(&textures);
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     // 조준경 렌즈·유리 — 재질 이름에 `lens`·`glass` 가 들어가면 비쳐 보이게 (정조준 때 렌즈 너머가 보이도록)
     for (part, src) in parts.iter_mut().zip(&model.parts) {
         let name = src.name.to_ascii_lowercase();
+        // 탄의 빛나는 부분은 명세의 탄 색으로 물든다 (`DrawMesh::dye`)
+        if name.contains("glow") && file_name.starts_with("projectile_") {
+            part.dyed = true;
+            // 에너지 껍질은 비쳐서 안쪽 알맹이가 보인다
+            if name.contains("shell") {
+                part.alpha = nexus_render::MeshAlpha::Blend { order: 1 };
+                part.color[3] = 0.45;
+            }
+        }
         if name.contains("lens") || name.contains("glass") {
             part.alpha = nexus_render::MeshAlpha::Blend { order: 1 };
             part.color[3] = part.color[3].min(0.22);
@@ -521,6 +534,9 @@ mod tests {
             ("weapon_assault_rifle", 0.78),
             ("weapon_shotgun", 0.88),
             ("weapon_sniper_rifle", 1.12),
+            ("weapon_grenade_launcher", 0.78),
+            ("weapon_rocket_launcher", 0.85),
+            ("weapon_plasma_rifle", 0.78),
         ] {
             let Ok(bytes) = std::fs::read(dir.join(format!("{gun}.glb"))) else {
                 eprintln!("건너뜀 — {gun} 없음");
@@ -533,6 +549,33 @@ mod tests {
             let length = tip.x - model.min.x;
             assert!((length - len).abs() < len * 0.3, "{gun}: 길이 {length}");
             assert!(tip.z.abs() < 0.15, "{gun}: {tip}");
+        }
+    }
+
+    #[test]
+    fn the_worldcanvas_projectiles_fly_forward_from_their_centre() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../WorldCanvas/models");
+        for name in [
+            "projectile_grenade",
+            "projectile_rocket",
+            "projectile_plasma",
+        ] {
+            let Ok(bytes) = std::fs::read(dir.join(format!("{name}.glb"))) else {
+                eprintln!("건너뜀 — {name} 없음");
+                return;
+            };
+            let model = Model::from_glb(&bytes).expect("glb");
+            let middle = (model.min + model.max) * 0.5;
+            assert!(middle.length() < 0.03, "{name}: 원점이 한가운데 {middle}");
+            let trail = model.node("trail", None, 0.0).expect("trail").w_axis;
+            assert!(trail.x < -0.05, "{name}: 꼬리는 뒤에 {trail}");
+            assert!(
+                model
+                    .parts
+                    .iter()
+                    .any(|p| p.name.contains("glow") && p.unlit),
+                "{name}: 빛나는 부분"
+            );
         }
     }
 

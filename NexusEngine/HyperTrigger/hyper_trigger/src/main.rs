@@ -7,6 +7,7 @@
 
 mod app;
 mod bake;
+mod game_ui;
 mod generate;
 mod icon_art;
 mod launcher;
@@ -14,6 +15,7 @@ mod models;
 mod perf;
 mod project;
 mod render;
+mod settings;
 mod sim;
 mod sky;
 mod spec;

@@ -10,6 +10,7 @@ nexus-core.workspace     = true
 nexus-platform.workspace = true
 nexus-render.workspace   = true
 nexus-render-wgpu        = { workspace = true, features = ["ui"] }
+nexus-ui.workspace       = true
 
 egui.workspace       = true
 egui-winit.workspace = true
@@ -22,6 +23,10 @@ schemars   = "1.2.3"
 # Claude API (공식 Rust SDK). 비동기라 요청 스레드 안에서 tokio 런타임 하나를 돌린다.
 anthropic  = { version = "0.3.0", features = ["schemars"] }
 tokio      = { version = "1.54.2", features = ["rt"] }
+
+# 실행 파일 아이콘 (build.rs)
+[build-dependencies]
+png.workspace = true
 
 [lints]
 workspace = true

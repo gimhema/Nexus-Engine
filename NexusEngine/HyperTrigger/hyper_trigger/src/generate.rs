@@ -42,7 +42,11 @@ const SYSTEM: &str = "\
 엔진이 할 수 있는 것 (이것뿐입니다):
 - 지형: 축 정렬 상자(blocks)만. 바닥·벽·기둥·계단·다리·건물·엄폐물을 모두 상자로 쌓습니다. 회전·경사는 없습니다.
   계단은 높이 0.4m 이하 단을 이어 붙이면 걸어서 오릅니다. 그보다 높은 단은 점프(jump_speed)로 오릅니다.
-- 플레이어: 걷기·점프·즉발(히트스캔) 사격. 무기는 숫자키 1~9 로 바꿉니다.
+- 플레이어: 걷기·점프·사격. 무기는 숫자키 1~9 로 바꿉니다.
+- 탄(무기와 적의 shot): speed 0 이면 즉발(히트스캔 — 권총·소총·산탄총·저격). speed 를 주면 눈에 보이게 날아가는 투사체입니다 —
+  로켓(speed 30, blast_radius 4), 유탄(speed 20, gravity 1, bounces 2, blast_radius 4.5), 플라즈마(speed 40, 폭발 없음).
+  폭발은 거리에 따라 줄고 벽 뒤는 막아 주며, 자기 폭발에는 조금 다치고 밀려납니다(로켓 점프).
+  적의 즉발 탄은 명중률로만 정해져 피할 수 없고, 투사체(speed 12~18)는 옆으로 움직여 피할 수 있습니다 — 엘리트·보스·포탑에 어울립니다.
 - 이동 능력(player.moves): 달리기(Shift), 회피(Ctrl — 짧게 미끄러지며 그동안 적 탄을 피함), 공중 점프(air_jumps — 1 이면 더블 점프),
   호버(hover_seconds — 공중에서 Space 를 누르고 있으면 떠 있음), 그래플(grapple_range — E 로 조준한 상자에 갈고리를 걸고 끌려감).
   레벨을 능력에 맞게 짜십시오 — 그래플이 있으면 높은 곳·건너편 발판을, 호버·더블 점프가 있으면 넓은 틈을 둡니다. 없는 능력은 0.
@@ -54,8 +58,10 @@ const SYSTEM: &str = "\
   밤·실내·지하는 ambient 를 낮추고 횃불·등·창문 빛 같은 광원을 넉넉히 두어 분위기를 만드십시오.
   노을은 해를 낮게(10~20도) 주황색으로, 안개 낀 날은 fog 를 가깝게 둡니다.
 - 모델: 적은 봇 모델로 그립니다 — bot_training(연습용·약한 적), bot_trooper(기본 병사), bot_heavy(중장갑·엘리트, 체력을 높게).
-  무기마다 1인칭 모델을 고릅니다 — weapon_pistol·weapon_smg·weapon_assault_rifle·weapon_shotgun·weapon_sniper_rifle (성능에 맞게).
-  재장전 방식(reload_style)은 모델에 맞춥니다 — 권총 Pistol, 기관단총·소총 Mag, 산탄총 Pump, 저격 Bolt.
+  무기마다 1인칭 모델을 고릅니다 — weapon_pistol·weapon_smg·weapon_assault_rifle·weapon_shotgun·weapon_sniper_rifle·
+  weapon_grenade_launcher·weapon_rocket_launcher·weapon_plasma_rifle (성능에 맞게).
+  재장전 방식(reload_style)은 모델에 맞춥니다 — 권총 Pistol, 기관단총·소총·로켓·플라즈마 Mag, 산탄총·유탄 발사기 Pump, 저격 Bolt.
+  투사체는 탄 모델(shot.model)도 고릅니다 — projectile_grenade·projectile_rocket·projectile_plasma. 즉발은 빈 문자열.
 - 소품(props): 요청 맨 앞에 적힌 소품 모델로 장식·엄폐물을 놓습니다(화로·상자·기둥·나무·바위 등). solid 면 막히고 총알도 막습니다.
   키(height)는 실제 크기로 — 통 1m, 기둥 3~4m, 나무 5~8m. 목록에 없는 이름은 쓰지 마십시오.
 - 화풍(environment.style): 기본은 Comic — 굵은 잉크 외곽선, 끊긴 명암 단계(bands), 그늘의 빗금(hatching),

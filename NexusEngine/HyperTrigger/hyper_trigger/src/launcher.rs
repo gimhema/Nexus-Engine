@@ -21,6 +21,8 @@ struct Recent {
 #[derive(Debug)]
 pub struct Launcher {
     recent: Vec<Recent>,
+    /// 엔진에 딸린 샘플 — 최근 목록과 상관없이 늘 보인다.
+    sample: Option<PathBuf>,
     /// 새 프로젝트 — 화면 이름.
     new_name: String,
     /// 새 프로젝트 — 폴더 이름. 이름을 고치면 따라 바뀐다(직접 고치기 전까지).
@@ -39,6 +41,7 @@ impl Launcher {
     pub fn new(note: Option<String>) -> Self {
         let mut launcher = Self {
             recent: Vec::new(),
+            sample: project::sample(),
             new_name: String::from("새 게임"),
             new_folder: String::from("new_game"),
             folder_touched: false,
@@ -93,6 +96,18 @@ impl Launcher {
     fn recent_panel(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
         let mut chosen = None;
         let mut forget = None;
+        if let Some(dir) = &self.sample {
+            ui.strong("샘플 프로젝트");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("열기").clicked() {
+                    chosen = Some(dir.clone());
+                }
+                ui.strong(project::name_of(dir));
+            });
+            ui.weak(dir.display().to_string());
+            ui.add_space(12.0);
+        }
         ui.strong("최근 프로젝트");
         ui.add_space(4.0);
         egui::ScrollArea::vertical()

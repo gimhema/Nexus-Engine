@@ -12,7 +12,8 @@
 //! | | |
 //! |---|---|
 //! | 관찰 | 시뮬레이션이 멈춘 월드를 자유 카메라로 본다 — 오른쪽 버튼 끌기로 둘러보기, WASD·QE 이동, Shift 빠르게 |
-//! | 플레이 | F5. 처음 상태로 다시 세우고 1인칭으로 들어간다. 커서를 잠근다. Esc 로 관찰, 끝나면 R 로 다시 |
+//! | 플레이 | F5 — 게임의 메인 화면부터, Shift+F5 — 바로 전투. 처음 상태로 다시 세운다. Esc 로 일시정지, 끝나면 R 로 다시 |
+//! | 게임 UI | [`crate::game_ui`] — 프로젝트 `ui/` 의 화면. 커서 잠금과 멈춤은 열린 화면이 정한다. F6 으로 다시 읽기 |
 //! | 프롬프트 | 보내면 지금 게임을 고친 명세가 돌아온다 — 한 번이 되돌리기 한 단계([`crate::project::Project`]) |
 //! | 입력 | 게임 조작은 플랫폼 입력(`Input`)으로만 받는다. 글자를 치는 중(egui 가 키보드를 쓰는 중)이면 받지 않는다 |
 //!
@@ -21,9 +22,11 @@
 //! | 변수 | |
 //! |---|---|
 //! | `HT_PROJECT=<폴더>` | 이 프로젝트를 연다 (`--project` 와 같다) |
-//! | `HT_PLAY=1` | 열자마자 플레이 |
+//! | `HT_PLAY=1` | 열자마자 플레이 (메인 화면 없이) |
+//! | `HT_UI_SCREEN=<이름>` | `HT_PLAY` 와 함께 — 이 게임 화면을 띄운다 (main_menu·pause·settings·result) |
 //! | `HT_TURN=<도>` | 플레이 시작 시 시점을 이만큼 돌린다 (+ 가 왼쪽) |
 //! | `HT_FIRE=1` · `HT_AIM=1` | 플레이 중 계속 쏜다 · 계속 정조준 |
+//! | `HT_WEAPON=3` | 플레이 시작에 그 번호의 무기를 든다 |
 //! | `HT_SPRINT=1` · `HT_GRAPPLE=1` | 계속 앞으로 달린다 · 플레이 시작에 그래플을 한 번 건다 |
 //! | `HT_SCREENSHOT=out.png` · `HT_SCREENSHOT_FRAME=30` | 그 프레임을 PNG 로 저장하고 끝낸다 |
 //! | `HT_PERF=1` · `HT_PERF_LOG=perf.csv` | 성능 표시를 켜고 시작 · 1초마다 CSV 한 줄 (저사양 기계 측정용) |
@@ -42,35 +45,25 @@ use nexus_platform::winit::window::CursorGrabMode;
 use nexus_platform::{App, Input, KeyCode, MouseButton, WindowEvent, WindowTarget};
 use nexus_render::{FrameStatus, MeshId, RenderCommand, RenderError, Renderer};
 use nexus_render_wgpu::{TextureCarry, UiFrame, WgpuRenderer, egui};
+use nexus_ui::UiInput;
 
 use crate::bake::{self, BakeInput, ProbeGrid};
+use crate::game_ui::{self, Command, GameUi};
 use crate::generate::{GenEvent, Generator};
 use crate::launcher::Launcher;
 use crate::models::ModelLibrary;
 use crate::perf::{self, DynamicResolution, FrameMeter, FrameStats, Quality};
 use crate::project::{self, Project, Turn};
 use crate::render::{self, Meshes};
+use crate::settings::Settings;
 use crate::sim::{Controls, EYE_HEIGHT, State, World};
-use crate::spec::GoalKind;
 
 /// 오른쪽 프롬프트 창 폭 (논리 포인트).
 const PROMPT_WIDTH: f32 = 360.0;
-/// 마우스 감도 (라디안 / 픽셀).
+/// 마우스 감도 (라디안 / 픽셀) — 플레이 중에는 설정의 배율을 곱한다.
 const LOOK_SENSITIVITY: f32 = 0.0022;
 /// 관찰 카메라 속도 (m/s).
 const FLY_SPEED: f32 = 12.0;
-
-/// 한글 폰트 후보 — WorldEditor 와 같다. `HT_UI_FONT` 로 직접 지정할 수 있다.
-const KOREAN_FONT_CANDIDATES: &[&str] = &[
-    "C:/Windows/Fonts/malgun.ttf",
-    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/nanum/NanumGothic.ttf",
-    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -95,6 +88,9 @@ impl std::fmt::Debug for Ui {
 struct Actions {
     send: bool,
     toggle_play: bool,
+    /// 메인 화면 없이 바로 전투로.
+    play_now: bool,
+    reload_ui: bool,
     restart: bool,
     undo: bool,
     redo: bool,
@@ -122,6 +118,50 @@ struct Shot {
     path: PathBuf,
     frame: u64,
     requested: bool,
+}
+
+/// 게임 UI 가 볼 마우스 — 창 이벤트에서 모아 프레임마다 한 번 넘긴다 (빠른 클릭도 놓치지 않게).
+#[derive(Clone, Copy, Debug, Default)]
+struct Pointer {
+    /// 창 기준 물리 픽셀. 커서가 잠겨 있거나 창 밖이면 `None`.
+    pos: Option<Vec2>,
+    down: bool,
+    pressed: bool,
+    released: bool,
+}
+
+impl Pointer {
+    /// 뷰(`[x, y, 폭, 높이]`) 기준 입력으로 바꾸고 누름·뗌을 비운다.
+    fn take(&mut self, [x, y, w, h]: [u32; 4]) -> UiInput {
+        UiInput {
+            cursor: self
+                .pos
+                .map(|p| p - Vec2::new(x as f32, y as f32))
+                .filter(|p| p.x >= 0.0 && p.y >= 0.0 && p.x < w as f32 && p.y < h as f32),
+            left_down: self.down,
+            left_pressed: std::mem::take(&mut self.pressed),
+            left_released: std::mem::take(&mut self.released),
+            wheel: 0.0,
+        }
+    }
+}
+
+/// 창 기준 물리 픽셀 `pos` 의 누름·휠을 에디터 창(메뉴·패널·펼친 메뉴)이 가져가는가.
+///
+/// egui 의 `egui_wants_pointer_input` 은 쓰지 않는다 — `CentralPanel` 이 남은 자리를 모두 차지해
+/// 3D 뷰 위도 "egui 위" 라고 답하고, 그러면 게임 화면의 버튼이 하나도 눌리지 않는다.
+fn editor_takes_pointer(ctx: &egui::Context, pos: Option<Vec2>, [x, y, w, h]: [u32; 4]) -> bool {
+    if ctx.egui_is_using_pointer() {
+        return true;
+    }
+    let Some(p) = pos else { return false };
+    let ppp = ctx.pixels_per_point();
+    let in_view =
+        p.x >= x as f32 && p.y >= y as f32 && p.x < (x + w) as f32 && p.y < (y + h) as f32;
+    !in_view
+        || ctx
+            .layer_id_at(egui::pos2(p.x / ppp, p.y / ppp))
+            .is_some_and(|l| l.order != egui::Order::Background)
 }
 
 /// 앱 전체.
@@ -152,8 +192,12 @@ pub struct HyperApp {
     exit: bool,
     seed: u64,
     cursor_locked: bool,
+    /// 커서를 막 잠갔다 — 잠그기 전에 쌓인 마우스 이동량을 한 번 버린다 (시점이 튀지 않게).
+    drop_look: bool,
     auto_turn: f32,
     auto_fire: bool,
+    /// 다음 tick 에 이 무기를 든다 (0 부터) — UI 에서 골랐거나 `HT_WEAPON`(1 부터).
+    pick_weapon: Option<usize>,
     /// `HT_AIM` — 플레이 중 늘 정조준 (창 없이 확인용).
     auto_aim: bool,
     /// `HT_SPRINT` — 플레이 중 늘 앞으로 달린다 · `HT_GRAPPLE` — 플레이를 시작하면 그래플을 한 번 건다 (창 없이 확인용).
@@ -185,6 +229,14 @@ pub struct HyperApp {
     /// 올라간 3D 모델과 이번 프레임의 관절 행렬.
     models: ModelLibrary,
     joints: Vec<nexus_core::Mat4>,
+    // ── 게임 UI ──
+    game_ui: Option<GameUi>,
+    pointer: Pointer,
+    settings: Settings,
+    /// 설정 화면에서 고치는 중인 사본 — 적용하면 `settings` 가 되고, 닫으면 버린다.
+    draft: Option<Settings>,
+    /// 저장된 설정을 읽었나 — 그때만 시작할 때 창을 바꾼다.
+    settings_saved: bool,
 }
 
 /// 백그라운드 굽기 하나.
@@ -217,9 +269,17 @@ impl HyperApp {
             .unwrap_or(0.0)
             .to_radians();
         app.auto_fire = std::env::var_os("HT_FIRE").is_some();
+        app.pick_weapon = std::env::var("HT_WEAPON")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1));
         app.auto_aim = std::env::var_os("HT_AIM").is_some();
         app.auto_sprint = std::env::var_os("HT_SPRINT").is_some();
         app.auto_grapple = std::env::var_os("HT_GRAPPLE").is_some();
+        if let Some(saved) = Settings::load() {
+            app.settings = saved;
+            app.settings_saved = true;
+        }
         match project::from_launch() {
             Ok(Some(dir)) => app.open_project(&dir),
             Ok(None) => app.launcher = Some(Launcher::new(None)),
@@ -236,6 +296,8 @@ impl HyperApp {
                 if let Some(target) = &self.target {
                     target.set_title(&format!("HyperTrigger — {}", project.name));
                 }
+                let (game_ui, problems) = GameUi::load(&project.dir, &project.spec, &self.settings);
+                self.game_ui = Some(game_ui);
                 self.project = Some(project);
                 self.launcher = None;
                 self.rebuild_world();
@@ -244,8 +306,12 @@ impl HyperApp {
                 if !notes.is_empty() {
                     self.notify(notes.join(" · "), false);
                 }
+                self.report_ui(&problems);
                 if std::env::var_os("HT_PLAY").is_some() {
-                    self.set_mode(Mode::Play);
+                    self.play_now();
+                    if let Ok(screen) = std::env::var("HT_UI_SCREEN") {
+                        self.show_for_check(&screen);
+                    }
                 }
             }
             Err(e) => match self.launcher.as_mut() {
@@ -269,6 +335,9 @@ impl HyperApp {
         if let Some(p) = &self.project {
             self.seed = self.seed.wrapping_add(1);
             self.world = Some(World::from_spec(&p.spec, self.seed));
+            if let Some(ui) = self.game_ui.as_mut() {
+                ui.note_spec(&p.spec);
+            }
         }
         self.ensure_bake();
     }
@@ -377,6 +446,8 @@ impl HyperApp {
             .map(|e| e.model.as_str())
             .chain(world.props.iter().map(|p| p.model.as_str()))
             .chain(project.spec.weapons.iter().map(|w| w.model.as_str()))
+            .chain(project.spec.weapons.iter().map(|w| w.shot.model.as_str()))
+            .chain(project.spec.enemies.iter().map(|e| e.shot.model.as_str()))
             .chain([
                 render::VIEWMODEL_HANDS,
                 render::GRAPPLE_LAUNCHER,
@@ -466,6 +537,12 @@ impl HyperApp {
                 "(고정)"
             }
         ));
+        if self.mode == Some(Mode::Play)
+            && let Some(ui) = &self.game_ui
+        {
+            let (calls, ms) = ui.cost;
+            lines.push(format!("게임 UI 드로우 콜 {calls} · CPU {ms:.2}ms"));
+        }
         lines.push(self.adapter.clone());
         if !self.bake_note.is_empty() {
             lines.push(self.bake_note.clone());
@@ -549,8 +626,222 @@ impl HyperApp {
                 ui.ctx.memory_mut(|m| m.stop_text_input());
             }
         }
+        if let Some(ui) = self.game_ui.as_mut() {
+            match mode {
+                Mode::Play => ui.show_only("main_menu"),
+                Mode::Observe => ui.clear(),
+            }
+        }
         self.mode = Some(mode);
-        self.lock_cursor(mode == Mode::Play);
+    }
+
+    fn toggle_play(&mut self) {
+        self.set_mode(if self.mode == Some(Mode::Play) {
+            Mode::Observe
+        } else {
+            Mode::Play
+        });
+    }
+
+    /// 메인 화면 없이 바로 전투로. 이미 플레이 중이면 처음부터 다시.
+    fn play_now(&mut self) {
+        if self.mode == Some(Mode::Play) {
+            self.rebuild_world();
+        }
+        self.set_mode(Mode::Play);
+        self.show_hud();
+    }
+
+    fn show_hud(&mut self) {
+        if let Some(ui) = self.game_ui.as_mut() {
+            ui.show_only("hud");
+        }
+    }
+
+    /// `HT_UI_SCREEN` — 창 없이 화면 모양을 확인한다.
+    fn show_for_check(&mut self, screen: &str) {
+        match screen {
+            "main_menu" => {
+                if let Some(ui) = self.game_ui.as_mut() {
+                    ui.show_only(screen);
+                }
+            }
+            // 결과 화면은 월드 상태를 따라 저절로 열린다
+            "result" => {
+                if let Some(w) = self.world.as_mut() {
+                    w.state = State::Won;
+                }
+            }
+            "settings" => {
+                self.open_screen("pause");
+                self.open_screen(screen);
+            }
+            _ => self.open_screen(screen),
+        }
+    }
+
+    fn open_screen(&mut self, name: &str) {
+        if name == "settings" {
+            self.draft = Some(self.settings.clone());
+        }
+        if !self.game_ui.as_mut().is_some_and(|ui| ui.open(name)) {
+            self.notify(format!("게임 화면 '{name}' 이 없습니다"), true);
+        }
+    }
+
+    fn close_screen(&mut self) {
+        if let Some(ui) = self.game_ui.as_mut() {
+            ui.close_top();
+        }
+    }
+
+    /// Esc — 전투 중이면 일시정지, 얹은 화면이면 닫기, 메인·결과 화면이면 관찰로.
+    fn escape(&mut self) {
+        match self.game_ui.as_ref().and_then(GameUi::top) {
+            Some("hud" | "scope") => self.open_screen("pause"),
+            None | Some("main_menu" | "result") => self.set_mode(Mode::Observe),
+            Some(_) => self.close_screen(),
+        }
+    }
+
+    /// UI 파일의 문제를 알린다 — 콘솔에 모두, 화면에 첫 줄.
+    fn report_ui(&mut self, problems: &[String]) {
+        for p in problems {
+            eprintln!("게임 UI — {p}");
+        }
+        if let Some(first) = problems.first() {
+            self.status = Some(Status {
+                text: format!("게임 UI 문제 {}건 — {first}", problems.len()),
+                error: true,
+            });
+        }
+    }
+
+    fn reload_ui(&mut self) {
+        let (Some(ui), Some(p)) = (self.game_ui.as_mut(), self.project.as_ref()) else {
+            return;
+        };
+        let problems = ui.reload(
+            &p.dir,
+            &p.spec,
+            self.draft.as_ref().unwrap_or(&self.settings),
+        );
+        self.notify(String::from("게임 UI 를 다시 읽음"), false);
+        self.report_ui(&problems);
+    }
+
+    /// 게임 UI 의 버튼 하나를 처리한다.
+    fn handle(&mut self, cmd: Command) {
+        match cmd {
+            Command::StartGame => self.show_hud(),
+            Command::LoadGame => {
+                // 진행 저장이 아직 없다 — 알리고 새로 시작한다
+                let line = "저장된 진행이 없어 새로 시작";
+                self.notify(line.to_owned(), false);
+                if let Some(w) = self.world.as_mut() {
+                    w.say(line.to_owned());
+                }
+                self.show_hud();
+            }
+            Command::QuitGame => self.exit = true,
+            Command::Restart => self.play_now(),
+            Command::Pause => self.open_screen("pause"),
+            Command::Resume | Command::CloseScreen => self.close_screen(),
+            Command::Observe => self.set_mode(Mode::Observe),
+            Command::OpenScreen(name) => self.open_screen(&name),
+            Command::SelectWeapon(i) => self.pick_weapon = Some(i),
+            Command::StepWeapon(step) => {
+                if let Some(w) = self.world.as_ref().filter(|w| !w.weapons.is_empty()) {
+                    let next = (w.player.weapon as i64 + step).rem_euclid(w.weapons.len() as i64);
+                    self.pick_weapon = Some(next as usize);
+                }
+            }
+            Command::ApplySettings => self.apply_settings(),
+            edit => {
+                let Some(d) = self.draft.as_mut() else { return };
+                match edit {
+                    Command::CycleDisplayMode(n) => d.cycle_display_mode(n),
+                    Command::CycleResolution(n) => d.cycle_resolution(n),
+                    Command::StepMouseSens(v) => d.step_mouse_sens(v),
+                    Command::StepAdsSens(v) => d.step_ads_sens(v),
+                    Command::CycleCrosshairColor(n) => d.cycle_crosshair_color(n),
+                    Command::StepCrosshairGap(v) => d.step_crosshair_gap(v),
+                    Command::ToggleCrosshairDot => d.crosshair_dot = !d.crosshair_dot,
+                    Command::ResetSettings => *d = Settings::default(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// 고친 설정을 창·파일에 반영하고 설정 화면을 닫는다.
+    fn apply_settings(&mut self) {
+        let Some(next) = self.draft.take() else {
+            return;
+        };
+        let old = std::mem::replace(&mut self.settings, next);
+        let note = match &self.target {
+            Some(target) if self.settings.window_differs(&old) => {
+                self.settings.apply_window(target)
+            }
+            _ => None,
+        };
+        match (self.settings.save(), note) {
+            (Err(e), _) => self.notify(format!("설정을 저장하지 못함 — {e}"), true),
+            (Ok(()), Some(note)) => self.notify(note, true),
+            (Ok(()), None) => self.notify(String::from("설정을 적용하고 저장함"), false),
+        }
+        self.close_screen();
+    }
+
+    /// 열린 화면이 게임을 멈추는가.
+    fn paused(&self) -> bool {
+        self.mode == Some(Mode::Play) && self.game_ui.as_ref().is_some_and(GameUi::wants_pause)
+    }
+
+    /// 게임 UI 한 프레임 — 3D 명령 뒤에 그리기 명령을 덧붙이고, 버튼을 처리하고, 커서 잠금을 맞춘다.
+    /// **렌더 프레임 바깥에서** 부른다 (그림·글자판을 올린다).
+    fn run_game_ui(&mut self, dt: f32) {
+        let playing = self.mode == Some(Mode::Play);
+        let input = self.pointer.take(self.viewport);
+        if playing
+            && let (Some(ui), Some(world), Some(renderer)) = (
+                self.game_ui.as_mut(),
+                self.world.as_ref(),
+                self.renderer.as_mut(),
+            )
+        {
+            let scoped = scope_on(world);
+            let settings = self.draft.as_ref().unwrap_or(&self.settings);
+            ui.sync(world.state, scoped);
+            ui.set_reticle(settings);
+            let values = game_ui::values(&game_ui::Source {
+                world,
+                settings,
+                stats: self.meter.last(),
+                playing,
+                scoped,
+                rows: ui.hud_rows(),
+            });
+            let view = (self.viewport[2] as f32, self.viewport[3] as f32);
+            ui.prepare(renderer, view, &values);
+            for cmd in ui.frame(view, &values, input, dt, &mut self.commands) {
+                self.handle(cmd);
+            }
+        }
+        if !self
+            .game_ui
+            .as_ref()
+            .is_some_and(|ui| ui.is_open("settings"))
+        {
+            self.draft = None;
+        }
+        // 커서는 화면이 정한다 — 마우스를 쓰는 화면이 없을 때만 잠근다
+        let lock = self.mode == Some(Mode::Play)
+            && !self.game_ui.as_ref().is_some_and(GameUi::wants_cursor);
+        if lock != self.cursor_locked {
+            self.lock_cursor(lock);
+        }
     }
 
     fn lock_cursor(&mut self, lock: bool) {
@@ -569,6 +860,9 @@ impl HyperApp {
             window.set_cursor_visible(true);
         }
         self.cursor_locked = lock;
+        self.drop_look = lock;
+        // 잠겨 있던 동안의 자리·누름은 화면과 상관없다
+        self.pointer = Pointer::default();
     }
 
     fn send_prompt(&mut self) {
@@ -650,15 +944,20 @@ impl HyperApp {
             self.send_prompt();
         }
         if a.toggle_play {
-            let next = if self.mode == Some(Mode::Play) {
-                Mode::Observe
-            } else {
-                Mode::Play
-            };
-            self.set_mode(next);
+            self.toggle_play();
+        }
+        if a.play_now {
+            self.play_now();
+        }
+        if a.reload_ui {
+            self.reload_ui();
         }
         if a.restart {
-            self.rebuild_world();
+            if self.mode == Some(Mode::Play) {
+                self.play_now();
+            } else {
+                self.rebuild_world();
+            }
         }
         if a.reset_view {
             self.reset_view();
@@ -758,7 +1057,12 @@ impl HyperApp {
                 .busy_since()
                 .map(|at| at.elapsed().as_secs_f32()),
             status: self.status.as_ref(),
-            locked: self.cursor_locked,
+            hud: (self.mode == Some(Mode::Play)
+                && self.game_ui.as_ref().and_then(GameUi::top) == Some("hud"))
+            .then(|| {
+                let (up, down) = game_ui::fit(self.viewport[2] as f32, self.viewport[3] as f32);
+                up as f32 * down
+            }),
             baking: self.baking.is_some(),
             quality: self.quality,
             dynres: self.dynres.enabled,
@@ -832,7 +1136,8 @@ struct UiView<'a> {
     /// 생성 중이면 몇 초째인지.
     busy: Option<f32>,
     status: Option<&'a Status>,
-    locked: bool,
+    /// 전투 화면이 맨 위면 그 배율 (물리 픽셀 / UI 픽셀).
+    hud: Option<f32>,
     /// 라이팅을 굽는 중인가.
     baking: bool,
     quality: Quality,
@@ -898,14 +1203,17 @@ fn main_ui(
             });
             ui.menu_button("플레이", |ui| {
                 let label = if v.mode == Mode::Play {
-                    "관찰로   Esc"
+                    "관찰로   F5"
                 } else {
                     "플레이   F5"
                 };
                 if ui.button(label).clicked() {
                     a.toggle_play = true;
                 }
-                if ui.button("처음부터 다시   R").clicked() {
+                if ui.button("메인 화면 없이 바로 플레이   Shift+F5").clicked() {
+                    a.play_now = true;
+                }
+                if ui.button("처음부터 다시").clicked() {
                     a.restart = true;
                 }
                 if ui.button("시점 초기화").clicked() {
@@ -939,6 +1247,9 @@ fn main_ui(
                 if ui.button("성능 표시   F3").clicked() {
                     a.toggle_perf = true;
                 }
+                if ui.button("게임 UI 다시 읽기   F6").clicked() {
+                    a.reload_ui = true;
+                }
             });
             if let Some(p) = v.project {
                 ui.separator();
@@ -964,7 +1275,7 @@ fn main_ui(
         if response.hovered() && ui.input(|i| i.pointer.any_pressed()) {
             ui.ctx().memory_mut(|m| m.stop_text_input());
         }
-        hud(ui, rect, v);
+        overlay(ui, rect, v);
     });
 }
 
@@ -1051,8 +1362,9 @@ fn prompt_panel(
         });
 }
 
-/// 뷰 위에 그리는 HUD.
-fn hud(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
+/// 뷰 위에 덧그리는 것 — 관찰 안내·성능 표시와, 게임 UI([`crate::game_ui`])에 아직 자리가 없는
+/// 이동 능력 표시(회피·공중 점프·그래플·호버).
+fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
     let painter = ui.painter_at(rect);
     let (Some(w), Some(p)) = (v.world, v.project) else {
         return;
@@ -1061,14 +1373,19 @@ fn hud(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
     let shadow = egui::Color32::from_black_alpha(160);
     let label = |pos: egui::Pos2, align: egui::Align2, s: &str, size: f32, color: egui::Color32| {
         let font = egui::FontId::proportional(size);
-        painter.text(pos + egui::vec2(1.0, 1.0), align, s, font.clone(), shadow);
+        // 네 귀퉁이 그림자 — 흰 총 위에서도 읽힌다
+        for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            painter.text(pos + egui::vec2(x, y), align, s, font.clone(), shadow);
+        }
         painter.text(pos, align, s, font, color);
     };
 
-    // 성능 표시 (F3) — 오른쪽 위
+    // UI 픽셀 → egui 포인트
+    let px = v.hud.unwrap_or(0.0) / ui.ctx().pixels_per_point();
+    // 성능 표시 (F3) — 오른쪽 위 (전투 화면에서는 크레딧·FPS 판 아래)
     if let Some(lines) = &v.perf {
         label(
-            rect.right_top() + egui::vec2(-10.0, 10.0),
+            rect.right_top() + egui::vec2(-10.0, 10.0 + 66.0 * px),
             egui::Align2::RIGHT_TOP,
             &lines.join("\n"),
             13.0,
@@ -1104,70 +1421,22 @@ fn hud(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         return;
     }
 
-    // ── 플레이 ──
-    if w.player.hurt > 0.0 {
-        let a = (w.player.hurt / 0.25 * 90.0) as u8;
-        painter.rect_filled(
-            rect,
-            0.0,
-            egui::Color32::from_rgba_unmultiplied(200, 20, 20, a),
-        );
+    // ── 플레이 — 전투 화면이 맨 위일 때만 ──
+    if v.hud.is_none() {
+        return;
     }
     let c = rect.center();
-    // 저격 조준경 — 깊이 조준하면 총 대신 둥근 시야
-    let scoped = scope_on(w);
-    if scoped {
-        let r = rect.height().min(rect.width()) * 0.46;
-        let dark = egui::Color32::from_black_alpha(250);
-        // 원 밖을 검게 — 원에서 화면 끝 너머까지 이어지는 고리 메쉬 (선 굵기 기능은 이만큼 두꺼우면 틈이 생긴다)
-        let far = rect.width().hypot(rect.height());
-        let mut ring = egui::Mesh::default();
-        let segs = 96u32;
-        for i in 0..=segs {
-            let t = i as f32 / segs as f32 * std::f32::consts::TAU;
-            let d = egui::vec2(t.cos(), t.sin());
-            ring.colored_vertex(c + d * r, dark);
-            ring.colored_vertex(c + d * far, dark);
-        }
-        for i in 0..segs {
-            let k = i * 2;
-            ring.add_triangle(k, k + 1, k + 3);
-            ring.add_triangle(k, k + 3, k + 2);
-        }
-        painter.add(egui::Shape::mesh(ring));
-        painter.circle_stroke(c, r, egui::Stroke::new(3.0, egui::Color32::BLACK));
-        let line = egui::Stroke::new(1.5, egui::Color32::from_black_alpha(230));
-        painter.line_segment([c - egui::vec2(r, 0.0), c + egui::vec2(r, 0.0)], line);
-        painter.line_segment([c - egui::vec2(0.0, r), c + egui::vec2(0.0, r)], line);
-        painter.circle_filled(c, 2.0, egui::Color32::from_rgb(230, 40, 40));
-    }
-    let cross = if w.player.hit_marker > 0.0 {
-        egui::Color32::from_rgb(255, 90, 80)
-    } else {
-        egui::Color32::from_white_alpha(220)
-    };
-    // 정조준하면 조준점이 점으로 오므라든다
-    let open = 1.0 - w.player.aim;
-    if !scoped {
-        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-            let d = egui::vec2(dx, dy);
-            painter.line_segment(
-                [c + d * (1.0 + 3.0 * open), c + d * (2.0 + 9.0 * open)],
-                egui::Stroke::new(2.0, cross),
-            );
-        }
-    }
-
     // 그래플 — 사거리 안에 걸 곳이 있으면 조준점 둘레에 고리
-    if !scoped && w.grapple_target().is_some() {
+    if w.grapple_target().is_some() {
         painter.circle_stroke(
             c,
-            16.0,
+            30.0 * px,
             egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 220, 255)),
         );
     }
-    // 이동 능력 — 체력 막대 위: 회피 준비, 공중 점프, 그래플, 호버 연료
+    // 이동 능력 — 체력 판(왼쪽 18, 아래 22, 높이 102) 위: 회피 준비, 공중 점프, 그래플, 호버 연료
     {
+        let base = rect.left_bottom() + egui::vec2(20.0, -(22.0 + 102.0)) * px;
         let m = &w.player.moves;
         let mut parts = Vec::new();
         if m.dodge_distance > 0.0 {
@@ -1194,7 +1463,7 @@ fn hud(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         }
         if !parts.is_empty() {
             label(
-                rect.left_bottom() + egui::vec2(16.0, -64.0),
+                base + egui::vec2(0.0, -16.0),
                 egui::Align2::LEFT_BOTTOM,
                 &parts.join("   "),
                 14.0,
@@ -1203,10 +1472,8 @@ fn hud(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         }
         if m.hover_seconds > 0.0 && w.player.hover_fuel < m.hover_seconds - 1e-3 {
             let f = (w.player.hover_fuel / m.hover_seconds).clamp(0.0, 1.0);
-            let bar = egui::Rect::from_min_size(
-                rect.left_bottom() + egui::vec2(16.0, -46.0),
-                egui::vec2(220.0, 5.0),
-            );
+            let bar =
+                egui::Rect::from_min_size(base + egui::vec2(0.0, -12.0), egui::vec2(220.0, 5.0));
             painter.rect_filled(bar, 2.0, egui::Color32::from_black_alpha(150));
             painter.rect_filled(
                 egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * f, bar.height())),
@@ -1215,148 +1482,28 @@ fn hud(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
             );
         }
     }
-
-    // 체력
-    let hp = w.player.health.max(0) as f32 / w.player.max_health.max(1) as f32;
-    let bar = egui::Rect::from_min_size(
-        rect.left_bottom() + egui::vec2(16.0, -38.0),
-        egui::vec2(220.0, 16.0),
-    );
-    painter.rect_filled(bar, 3.0, egui::Color32::from_black_alpha(150));
-    painter.rect_filled(
-        egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * hp, bar.height())),
-        3.0,
-        egui::Color32::from_rgb(220, 70, 60),
-    );
-    label(
-        bar.left_top() + egui::vec2(0.0, -4.0),
-        egui::Align2::LEFT_BOTTOM,
-        &format!("체력 {} / {}", w.player.health.max(0), w.player.max_health),
-        15.0,
-        text,
-    );
-
-    // 무기
-    let mut list = String::new();
-    for (i, wpn) in w.weapons.iter().enumerate() {
-        let mark = if i == w.player.weapon { "▶ " } else { "   " };
-        list.push_str(&format!("{mark}{} {}\n", i + 1, wpn.name));
-    }
-    label(
-        rect.right_bottom() + egui::vec2(-16.0, -16.0),
-        egui::Align2::RIGHT_BOTTOM,
-        list.trim_end(),
-        15.0,
-        text,
-    );
-    // 탄 — 탄창이 있는 무기만
-    if let Some(wpn) = w.weapon()
-        && wpn.magazine > 0
-    {
-        let ammo = w.player.ammo.get(w.player.weapon).copied().unwrap_or(0);
-        let line = if w.player.reload > 0.0 {
-            String::from("재장전…")
-        } else {
-            format!("{ammo} / {}", wpn.magazine)
-        };
-        let color = if ammo == 0 || w.player.reload > 0.0 {
-            egui::Color32::from_rgb(240, 190, 80)
-        } else {
-            text
-        };
-        let rows = w.weapons.len() as f32;
-        label(
-            rect.right_bottom() + egui::vec2(-16.0, -22.0 - rows * 19.0),
-            egui::Align2::RIGHT_BOTTOM,
-            &line,
-            24.0,
-            color,
-        );
-    }
-
-    // 목표
-    let progress = match w.goal.kind {
-        GoalKind::KillAll => format!("남은 적 {}", w.enemies_left()),
-        GoalKind::Survive => format!("남은 시간 {:.0}초", (w.goal.seconds - w.time).max(0.0)),
-        GoalKind::Reach => {
-            let d = w.player.pos.distance(Vec3::from(w.goal.center));
-            format!("목표까지 {d:.0}m")
-        }
-    };
-    label(
-        rect.center_top() + egui::vec2(0.0, 12.0),
-        egui::Align2::CENTER_TOP,
-        &format!("{} — {progress}", w.goal.text),
-        16.0,
-        text,
-    );
-
-    // 기록
-    label(
-        rect.left_top() + egui::vec2(12.0, 12.0),
-        egui::Align2::LEFT_TOP,
-        &w.log.join("\n"),
-        14.0,
-        text,
-    );
-
-    let banner = match w.state {
-        State::Won => Some(("승리!", egui::Color32::from_rgb(255, 215, 90))),
-        State::Lost => Some(("패배", egui::Color32::from_rgb(255, 110, 100))),
-        State::Playing => None,
-    };
-    if let Some((title, color)) = banner {
-        label(
-            c + egui::vec2(0.0, -30.0),
-            egui::Align2::CENTER_CENTER,
-            title,
-            48.0,
-            color,
-        );
-        label(
-            c + egui::vec2(0.0, 20.0),
-            egui::Align2::CENTER_CENTER,
-            "R 다시 · Esc 관찰",
-            18.0,
-            text,
-        );
-    } else if !v.locked {
-        label(
-            c + egui::vec2(0.0, 40.0),
-            egui::Align2::CENTER_CENTER,
-            "뷰를 누르면 마우스로 조준합니다",
-            14.0,
-            text,
-        );
-    }
 }
 
 fn install_korean_font(ctx: &egui::Context) -> String {
-    let override_path = std::env::var_os("HT_UI_FONT").map(PathBuf::from);
-    let candidates = override_path
-        .iter()
-        .cloned()
-        .chain(KOREAN_FONT_CANDIDATES.iter().map(PathBuf::from));
-    for path in candidates {
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert(
-            "korean".to_owned(),
-            Arc::new(egui::FontData::from_owned(bytes)),
+    let Some((path, bytes)) = game_ui::korean_font(&[]) else {
+        return String::from(
+            "한글 폰트를 찾지 못함 — 한글이 네모로 표시됩니다 (HT_UI_FONT 로 지정 가능)",
         );
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .push("korean".to_owned());
-        }
-        ctx.set_fonts(fonts);
-        return format!("한글 폰트 — {}", path.display());
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "korean".to_owned(),
+        Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("korean".to_owned());
     }
-    String::from("한글 폰트를 찾지 못함 — 한글이 네모로 표시됩니다 (HT_UI_FONT 로 지정 가능)")
+    ctx.set_fonts(fonts);
+    format!("한글 폰트 — {}", path.display())
 }
 
 fn save_png(path: &Path, capture: &nexus_render::Capture) -> std::io::Result<()> {
@@ -1430,7 +1577,22 @@ impl App for HyperApp {
                 &[render::shadow_part(shadow_tex)],
             ))
             .map_err(|e| e.to_string())?;
-        self.meshes = Some(Meshes { lit, glow, shadow });
+        let (bv, bi) = render::ball_geometry();
+        let mut load_ball = |label: &str, glow: bool| {
+            let parts = [render::ball_part(bi.len() as u32, glow)];
+            renderer
+                .load_mesh(&render::cube_desc(label, &bv, &bi, &parts))
+                .map_err(|e| e.to_string())
+        };
+        let ball = load_ball("ball", false)?;
+        let ball_glow = load_ball("ball-glow", true)?;
+        self.meshes = Some(Meshes {
+            lit,
+            glow,
+            shadow,
+            ball,
+            ball_glow,
+        });
 
         // 품질 — 내장 그래픽이면 낮음 (HT_QUALITY 로 덮어쓴다)
         let info = renderer.device_info();
@@ -1485,8 +1647,10 @@ impl App for HyperApp {
         if let Some(p) = &self.project {
             target.set_title(&format!("HyperTrigger — {}", p.name));
         }
-        if self.mode == Some(Mode::Play) {
-            self.lock_cursor(true);
+        if self.settings_saved
+            && let Some(note) = self.settings.apply_window(target)
+        {
+            self.notify(note, true);
         }
         // 프로젝트는 창보다 먼저 열려 기본 품질로 굽기 시작했을 수 있다 — 고른 품질로 다시 맞춘다
         self.ensure_bake();
@@ -1503,9 +1667,41 @@ impl App for HyperApp {
         {
             return false;
         }
-        self.ui
-            .as_mut()
-            .is_some_and(|ui| ui.state.on_window_event(target.window(), event).consumed)
+        let consumed = self.ui.as_mut().is_some_and(|ui| {
+            let consumed = ui.state.on_window_event(target.window(), event).consumed;
+            match event {
+                WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
+                    if self.project.is_some() =>
+                {
+                    editor_takes_pointer(&ui.ctx, self.pointer.pos, self.viewport)
+                }
+                _ => consumed,
+            }
+        });
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointer.pos = Some(Vec2::new(position.x as f32, position.y as f32));
+            }
+            WindowEvent::CursorLeft { .. } => self.pointer.pos = None,
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                // 메뉴·패널이 가져간 누름은 게임 UI 에 넘기지 않는다 (뗌은 늘 넘긴다)
+                if state.is_pressed() {
+                    if !consumed {
+                        self.pointer.down = true;
+                        self.pointer.pressed = true;
+                    }
+                } else {
+                    self.pointer.down = false;
+                    self.pointer.released = true;
+                }
+            }
+            _ => {}
+        }
+        consumed
     }
 
     fn fixed_update(&mut self, dt: Duration, input: &Input) {
@@ -1521,17 +1717,19 @@ impl App for HyperApp {
             self.show_perf = !self.show_perf;
         }
         if pressed(KeyCode::F5) {
-            let next = if self.mode == Some(Mode::Play) {
-                Mode::Observe
+            if key(KeyCode::ShiftLeft) || key(KeyCode::ShiftRight) {
+                self.play_now();
             } else {
-                Mode::Play
-            };
-            self.set_mode(next);
+                self.toggle_play();
+            }
+        }
+        if pressed(KeyCode::F6) {
+            self.reload_ui();
         }
         match self.mode {
             Some(Mode::Play) => {
                 if pressed(KeyCode::Escape) {
-                    self.set_mode(Mode::Observe);
+                    self.escape();
                     return;
                 }
                 // R — 게임이 끝났으면 처음부터, 진행 중이면 재장전
@@ -1540,17 +1738,15 @@ impl App for HyperApp {
                     .as_ref()
                     .is_some_and(|w| w.state != crate::sim::State::Playing);
                 if over && pressed(KeyCode::KeyR) {
-                    self.rebuild_world();
+                    self.play_now();
                     return;
                 }
-                // 커서가 풀렸으면(창 밖으로 포커스를 잃었다 돌아옴) 뷰를 눌러 다시 잠근다
-                if !self.cursor_locked && input.button_pressed(MouseButton::Left) {
-                    self.lock_cursor(true);
+                if self.paused() {
                     return;
                 }
                 let axis = |pos, neg| f32::from(u8::from(key(pos))) - f32::from(u8::from(key(neg)));
                 let (mx, my) = input.mouse_motion();
-                let look = if self.cursor_locked {
+                let look = if self.cursor_locked && !std::mem::take(&mut self.drop_look) {
                     Vec2::new(mx, my)
                 } else {
                     Vec2::ZERO
@@ -1583,8 +1779,15 @@ impl App for HyperApp {
                     grapple: pressed(KeyCode::KeyE) || grapple_once,
                     fire: (self.cursor_locked && input.button_held(MouseButton::Left))
                         || self.auto_fire,
-                    turn: -look * LOOK_SENSITIVITY,
-                    select: digits.iter().position(|&d| pressed(d)),
+                    turn: -look
+                        * LOOK_SENSITIVITY
+                        * self
+                            .settings
+                            .look_scale(self.world.as_ref().map_or(0.0, |w| w.player.aim)),
+                    select: digits
+                        .iter()
+                        .position(|&d| pressed(d))
+                        .or(self.pick_weapon.take()),
                     reload: pressed(KeyCode::KeyR),
                     aim: (self.cursor_locked && input.button_held(MouseButton::Right))
                         || self.auto_aim,
@@ -1635,6 +1838,8 @@ impl App for HyperApp {
         self.carry.apply_to(&mut frame);
 
         self.commands.clear();
+        // 멈춰 있으면 마지막 상태 그대로 — 보간 계수는 계속 돌아 화면이 떨린다
+        let alpha = if self.paused() { 1.0 } else { alpha };
         self.view_cam = self.frame_camera(alpha);
         self.ensure_models();
         self.ensure_sky();
@@ -1673,6 +1878,11 @@ impl App for HyperApp {
             });
         }
 
+        let since_last = self
+            .last_frame
+            .map_or(0.0, |at| (frame_start - at).as_secs_f32().min(0.1));
+        self.run_game_ui(since_last);
+
         // CPU 시간 — 명령을 다 만든 데까지 (그리기·수직 동기화 대기는 프레임 간격에 들어간다)
         let cpu_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         self.capture_if_planned(true);
@@ -1706,5 +1916,159 @@ impl App for HyperApp {
         if self.project.is_some() && self.generator.busy_since().is_some() {
             println!("생성 중이던 요청은 버림");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 창·렌더러 없이 샘플 프로젝트를 연 앱 (최근 목록·설정 파일은 건드리지 않는다).
+    fn app() -> HyperApp {
+        let (project, _) = Project::open(&project::sample().unwrap()).unwrap();
+        let settings = Settings::default();
+        let (game_ui, _) = GameUi::load(&project.dir, &project.spec, &settings);
+        let world = World::from_spec(&project.spec, 1);
+        HyperApp {
+            world: Some(world),
+            game_ui: Some(game_ui),
+            project: Some(project),
+            settings,
+            mode: Some(Mode::Observe),
+            ..HyperApp::default()
+        }
+    }
+
+    fn top(app: &HyperApp) -> Option<&str> {
+        app.game_ui.as_ref().and_then(GameUi::top)
+    }
+
+    #[test]
+    fn the_screens_flow_from_the_menu_to_observing() {
+        let mut a = app();
+        a.toggle_play();
+        assert_eq!((top(&a), a.paused()), (Some("main_menu"), true));
+        // 메인 화면의 「환경 설정」 — 취소·적용 뒤에는 메인 화면으로 돌아온다
+        a.handle(Command::OpenScreen(String::from("settings")));
+        assert_eq!(top(&a), Some("settings"));
+        assert!(a.draft.is_some());
+        a.handle(Command::CloseScreen);
+        assert_eq!((top(&a), a.paused()), (Some("main_menu"), true));
+        a.handle(Command::StartGame);
+        assert_eq!((top(&a), a.paused()), (Some("hud"), false));
+        a.escape();
+        assert_eq!((top(&a), a.paused()), (Some("pause"), true));
+        a.handle(Command::OpenScreen(String::from("settings")));
+        a.escape();
+        assert_eq!(top(&a), Some("pause"));
+        a.handle(Command::Resume);
+        assert_eq!(top(&a), Some("hud"));
+
+        a.world.as_mut().unwrap().player.health = 1;
+        a.handle(Command::Restart);
+        assert_eq!(a.world.as_ref().unwrap().player.health, 100);
+        assert_eq!((a.mode, top(&a)), (Some(Mode::Play), Some("hud")));
+        a.handle(Command::Observe);
+        assert_eq!((a.mode, top(&a)), (Some(Mode::Observe), None));
+    }
+
+    #[test]
+    fn edited_settings_stay_in_the_draft_until_applied() {
+        let mut a = app();
+        a.play_now();
+        a.handle(Command::StepMouseSens(0.5)); // 설정 화면이 아니면 아무 일도 없다
+        a.open_screen("settings");
+        a.handle(Command::StepMouseSens(0.5));
+        a.handle(Command::ToggleCrosshairDot);
+        let draft = a.draft.as_ref().unwrap();
+        assert!((draft.mouse_sens - 1.7).abs() < 1e-6 && !draft.crosshair_dot);
+        assert_eq!(a.settings, Settings::default());
+        a.handle(Command::ResetSettings);
+        assert_eq!(a.draft, Some(Settings::default()));
+    }
+
+    #[test]
+    fn the_pointer_is_relative_to_the_view_and_clicks_are_taken_once() {
+        let mut p = Pointer {
+            pos: Some(Vec2::new(110.0, 60.0)),
+            down: false,
+            pressed: true,
+            released: true,
+        };
+        let view = [100, 50, 200, 100];
+        let i = p.take(view);
+        assert_eq!(i.cursor, Some(Vec2::new(10.0, 10.0)));
+        assert!(i.left_pressed && i.left_released);
+        assert!(!p.take(view).left_pressed);
+        p.pos = Some(Vec2::new(90.0, 60.0));
+        assert_eq!(p.take(view).cursor, None);
+    }
+
+    /// 에디터 창을 실제로 한 번 그려 놓고 — 뷰 위 누름은 게임으로, 메뉴·프롬프트 창 위 누름은 에디터로.
+    #[test]
+    fn clicks_on_the_view_reach_the_game_but_clicks_on_panels_do_not() {
+        let a = app();
+        let ctx = egui::Context::default();
+        let mut view = [0; 4];
+        let mut show = |events: Vec<egui::Event>, popup: Option<Vec2>| {
+            let mut actions = Actions::default();
+            let v = UiView {
+                project: a.project.as_ref(),
+                world: a.world.as_ref(),
+                mode: Mode::Play,
+                busy: None,
+                status: None,
+                hud: None,
+                baking: false,
+                quality: Quality::High,
+                dynres: true,
+                style: true,
+                perf: None,
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 900.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut prompt = String::new();
+            let mut out = ctx.run_ui(raw, |ui| {
+                main_ui(ui, &v, &mut prompt, &mut false, &mut actions);
+                if let Some(p) = popup {
+                    egui::Area::new(egui::Id::new("popup"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(egui::pos2(p.x - 20.0, p.y - 20.0))
+                        .show(ui.ctx(), |ui| ui.allocate_space(egui::vec2(40.0, 40.0)));
+                }
+            });
+            out.textures_delta.clear();
+            view = actions.viewport.unwrap();
+            view
+        };
+        let [x, y, w, h] = show(Vec::new(), None);
+        let middle = Vec2::new((x + w / 2) as f32, (y + h / 2) as f32);
+        let view = show(
+            vec![egui::Event::PointerMoved(egui::pos2(middle.x, middle.y))],
+            None,
+        );
+        // egui 는 뷰 한가운데도 제 것이라고 한다 — 그래서 직접 판단한다
+        assert!(ctx.egui_wants_pointer_input());
+        assert!(!editor_takes_pointer(&ctx, Some(middle), view));
+        assert!(editor_takes_pointer(&ctx, Some(Vec2::new(20.0, 5.0)), view));
+        let panel = if x > 0 {
+            Vec2::new(5.0, middle.y)
+        } else if x + w < 1600 {
+            Vec2::new(1595.0, middle.y)
+        } else {
+            Vec2::new(middle.x, 895.0)
+        };
+        assert!(editor_takes_pointer(&ctx, Some(panel), view));
+
+        // 뷰 위로 펼친 메뉴는 에디터 것
+        show(Vec::new(), Some(middle));
+        show(Vec::new(), Some(middle));
+        assert!(editor_takes_pointer(&ctx, Some(middle), view));
     }
 }

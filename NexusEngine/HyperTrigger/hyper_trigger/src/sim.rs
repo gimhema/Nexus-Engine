@@ -7,18 +7,22 @@
 //! |---|---|
 //! | 지형 | 축 정렬 상자(AABB). 몸도 상자다 — 축마다 따로 밀어내고, 발밑 [`STEP_HEIGHT`] 까지는 올라선다 |
 //! | 격자 | 상자를 XY [`GRID_CELL`] m 칸에 나눠 둔다 — 몸 충돌이 근처 상자만 본다. 아주 큰 상자(바닥)는 따로 둔다 |
-//! | 사격 | 즉발(히트스캔). 광선이 처음 닿는 것 — 상자면 막히고, 적이면 피해 |
+//! | 사격 | 즉발(히트스캔 — 광선이 처음 닿는 것) 또는 투사체([`shots`], 명세의 `shot`) |
 //! | 적 | 플레이어를 보면(시선이 상자에 막히지 않으면) 깨어나 다가오고, 사거리 안이면 명중률대로 쏜다 |
 //! | 난수 | 시드 있는 SplitMix64 하나 — 같은 명세·같은 입력이면 같은 결과 |
 //!
 //! 물리 엔진(Rapier 등)을 쓰지 않은 이유: 지금 지형이 상자뿐이라 축별 밀어내기로 충분하고, 결정적이다.
 //! 경사면·메쉬 지형이 들어오면 그때 바꾼다.
 
+mod shots;
+
+pub use shots::{Impact, ImpactKind, JOIN_TIME, MARK_LIFE, Mark, Projectile};
+
 use std::collections::HashMap;
 
 use nexus_core::{Vec2, Vec3};
 
-use crate::spec::{GameSpec, GoalKind, GoalSpec, MoveSpec, WeaponSpec};
+use crate::spec::{GameSpec, GoalKind, GoalSpec, MoveSpec, ShotSpec, WeaponSpec};
 
 /// 중력 가속도 (m/s²) — 실제(9.8)보다 세게: 게임에서 점프가 둥둥 뜨지 않게.
 pub const GRAVITY: f32 = 20.0;
@@ -42,6 +46,8 @@ pub const SIGHT_RANGE: f32 = 70.0;
 const SIGHT_INTERVAL: f32 = 0.25;
 /// 화면 효과(탄 궤적) 수명 (초).
 const TRACER_LIFE: f32 = 0.08;
+/// 맞은 뒤 화면이 붉은 시간 (초).
+pub const HURT_TIME: f32 = 0.25;
 /// 기록 줄 최대 수.
 const LOG_LIMIT: usize = 8;
 /// 겹침 판정 여유 (m) — 맞닿은 면을 겹침으로 보지 않게.
@@ -390,6 +396,7 @@ pub struct Enemy {
     cooldown: f32,
     sight_timer: f32,
     sees_player: bool,
+    shot: ShotSpec,
 }
 
 impl Enemy {
@@ -458,6 +465,13 @@ pub enum State {
     Lost,
 }
 
+/// 기록 한 줄과 그 시각 (월드 시간).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogLine {
+    pub text: String,
+    pub at: f32,
+}
+
 /// 세운 월드.
 #[derive(Debug)]
 pub struct World {
@@ -471,12 +485,18 @@ pub struct World {
     pub weapons: Vec<WeaponSpec>,
     pub goal: GoalSpec,
     pub tracers: Vec<Tracer>,
+    pub projectiles: Vec<Projectile>,
+    /// 맞은 자리의 이펙트와 지형 자국 (화면 효과).
+    pub impacts: Vec<Impact>,
+    pub marks: Vec<Mark>,
     pub state: State,
     /// 시작한 뒤 흐른 시간 (초).
     pub time: f32,
     /// 화면에 띄울 최근 일 (오래된 것부터).
-    pub log: Vec<String>,
+    pub log: Vec<LogLine>,
     rng: u64,
+    /// 화면 효과용 난수 — 게임 난수와 따로라 효과가 결과를 바꾸지 않는다.
+    fx_rng: u64,
     scratch: Vec<u32>,
 }
 
@@ -571,6 +591,7 @@ impl World {
                 // 첫 발을 조금 늦게, 적마다 어긋나게
                 cooldown: 0.6 + (i % 5) as f32 * 0.15,
                 sight_timer: (i % 8) as f32 * (SIGHT_INTERVAL / 8.0),
+                shot: e.shot.clone(),
                 sees_player: false,
                 strafe: 0.0,
                 strafe_timer: 0.0,
@@ -597,11 +618,26 @@ impl World {
             weapons: spec.weapons.clone(),
             goal: spec.goal.clone(),
             tracers: Vec::new(),
+            projectiles: Vec::new(),
+            impacts: Vec::new(),
+            marks: Vec::new(),
             state: State::Playing,
             time: 0.0,
             log: Vec::new(),
             rng: seed ^ 0x9E37_79B9_7F4A_7C15,
+            fx_rng: seed,
             scratch: Vec::new(),
+        }
+    }
+
+    /// 기록에 한 줄 남긴다.
+    pub fn say(&mut self, text: String) {
+        self.log.push(LogLine {
+            text,
+            at: self.time,
+        });
+        if self.log.len() > LOG_LIMIT {
+            self.log.remove(0);
         }
     }
 
@@ -659,6 +695,7 @@ impl World {
             t.life -= dt;
         }
         self.tracers.retain(|t| t.life > 0.0);
+        self.age_effects(dt);
         let p = &mut self.player;
         p.hurt = (p.hurt - dt).max(0.0);
         p.hit_marker = (p.hit_marker - dt).max(0.0);
@@ -674,7 +711,10 @@ impl World {
         self.time += dt;
         self.step_player(dt, controls);
         self.step_enemies(dt);
-        self.check_goal();
+        self.step_projectiles(dt);
+        if self.state == State::Playing {
+            self.check_goal();
+        }
     }
 
     fn step_player(&mut self, dt: f32, c: &Controls) {
@@ -867,7 +907,7 @@ impl World {
         if p.pos.z < KILL_Z {
             p.health = 0;
             self.state = State::Lost;
-            push_log(&mut self.log, String::from("추락했다"));
+            self.say(String::from("추락했다"));
             return;
         }
 
@@ -923,11 +963,15 @@ impl World {
             // 정조준하면 덜 퍼진다
             let cone = w.spread_deg.to_radians() * (1.0 - 0.75 * self.player.aim);
             let dir = spread(fwd, cone, &mut self.rng);
-            let (t, target) = self.trace(eye, dir, w.range, None);
-            let end = eye + dir * t;
             // 궤적은 총구(눈 조금 아래 오른쪽, 1인칭 총 끝 — render.rs 와 맞춘다)에서
             let (sy, cy) = self.player.yaw.sin_cos();
             let muzzle = eye + Vec3::new(sy, -cy, 0.0) * 0.16 - Vec3::Z * 0.15 + fwd * 0.8;
+            if w.shot.flies() {
+                self.launch((eye, muzzle), dir, &w.shot, (w.damage, w.range), None);
+                continue;
+            }
+            let (t, target) = self.trace(eye, dir, w.range, None);
+            let end = eye + dir * t;
             self.tracers.push(Tracer {
                 from: muzzle,
                 to: end,
@@ -937,18 +981,10 @@ impl World {
             });
             if let Some(i) = target {
                 hit_any = true;
-                let now = self.time;
-                let e = &mut self.enemies[i];
-                e.health -= w.damage as i32;
-                e.flash = 0.08;
-                e.hit_at = now;
-                e.alert = true;
-                // 산탄 여러 알이 같은 tick 에 맞아도 처치는 한 번
-                if e.health <= 0 && e.died_at.is_none() {
-                    e.died_at = Some(now);
-                    let line = format!("{} 처치", e.name);
-                    push_log(&mut self.log, line);
-                }
+                self.hurt_enemy(i, w.damage as i32);
+                self.add_impact(end, -dir, ImpactKind::Enemy);
+            } else if let Some((_, normal)) = self.wall_on(end - dir * 0.05, dir, 0.1) {
+                self.hit_wall(end, normal);
             }
         }
         if hit_any {
@@ -1154,10 +1190,19 @@ impl World {
                     e.reload_until = self.time + ENEMY_RELOAD;
                     e.strafe = 0.0;
                 }
+                if e.shot.flies() {
+                    // 투사체 — 지금 자리를 겨눈다(움직이면 피할 수 있다). 명중률이 낮을수록 흩어진다
+                    let (shot, damage, range) = (e.shot.clone(), e.damage, e.attack_range * 2.0);
+                    let cone = ((1.0 - e.accuracy) * 5.0).to_radians();
+                    let muzzle = e.muzzle();
+                    let dir = shots::aim_at(eye, target, &shot);
+                    let dir = spread(dir, cone, &mut self.rng);
+                    self.launch((eye, muzzle), dir, &shot, (damage, range), Some(i));
+                    continue;
+                }
                 let chance = e.accuracy * (1.0 - 0.5 * (dist / e.attack_range).min(1.0));
                 let damage = e.damage as i32;
                 let from = e.muzzle();
-                let name = e.name.clone();
                 let roll = next_f32(&mut self.rng);
                 // 회피 중에는 맞지 않는다
                 let hit = roll < chance && self.player.dodge <= 0.0;
@@ -1170,7 +1215,16 @@ impl World {
                         next_f32(&mut self.rng) - 0.5,
                         next_f32(&mut self.rng) - 0.3,
                     ) * 2.0;
-                    target + side
+                    // 빗나간 탄은 뒤쪽 벽·바닥까지 날아가 맞는다
+                    let aim = target + side;
+                    let dir = (aim - eye).normalize_or(Vec3::X);
+                    match self.wall_on(eye, dir, dist + 30.0) {
+                        Some((t, normal)) => {
+                            self.hit_wall(eye + dir * t, normal);
+                            eye + dir * t
+                        }
+                        None => eye + dir * (dist + 30.0),
+                    }
                 };
                 self.tracers.push(Tracer {
                     from,
@@ -1180,13 +1234,8 @@ impl World {
                     shooter: Some(i),
                 });
                 if hit {
-                    let p = &mut self.player;
-                    p.health -= damage;
-                    p.hurt = 0.25;
-                    if p.health <= 0 {
-                        p.health = 0;
-                        self.state = State::Lost;
-                        push_log(&mut self.log, format!("{name} 에게 쓰러졌다"));
+                    self.hurt_player(damage, Some(i));
+                    if self.state != State::Playing {
                         return;
                     }
                 }
@@ -1206,15 +1255,8 @@ impl World {
         };
         if won {
             self.state = State::Won;
-            push_log(&mut self.log, String::from("승리!"));
+            self.say(String::from("승리!"));
         }
-    }
-}
-
-fn push_log(log: &mut Vec<String>, line: String) {
-    log.push(line);
-    if log.len() > LOG_LIMIT {
-        log.remove(0);
     }
 }
 
@@ -1336,8 +1378,9 @@ pub fn recoil_kick(w: &WeaponSpec) -> f32 {
 /// 정조준 때 시야각 배율 — 저격은 크게 당긴다.
 #[must_use]
 pub fn aim_zoom(w: &WeaponSpec) -> f32 {
+    // 저격총 모델은 경통이 막혀 있어 늘 조준경 화면으로. 로켓 같은 투사체는 사거리가 길어도 조준경을 쓰지 않는다
     if w.model == "weapon_sniper_rifle"
-        || (w.pellets <= 1 && w.range >= 100.0 && w.fire_rate <= 1.5)
+        || (!w.shot.flies() && w.pellets <= 1 && w.range >= 100.0 && w.fire_rate <= 1.5)
     {
         0.3
     } else {
@@ -1472,6 +1515,7 @@ mod tests {
             height: 1.8,
             color: [1.0, 0.0, 0.0],
             model: String::new(),
+            shot: ShotSpec::hitscan(),
         }
     }
 
@@ -1489,7 +1533,7 @@ mod tests {
         run(&mut world, 60, fire);
         assert_eq!(world.enemies_left(), 0);
         assert_eq!(world.state, State::Won);
-        assert!(world.log.iter().any(|l| l.contains("표적 처치")));
+        assert!(world.log.iter().any(|l| l.text.contains("표적 처치")));
     }
 
     #[test]
@@ -1570,6 +1614,10 @@ mod tests {
             "조준하면 느리다: {speed}"
         );
         assert!(aim_zoom(&spec.weapons[0]) < 1.0);
+        assert!(
+            aim_zoom(&spec.weapons[3]) > 0.5,
+            "로켓은 저격 조준경이 아니다"
+        );
     }
 
     #[test]

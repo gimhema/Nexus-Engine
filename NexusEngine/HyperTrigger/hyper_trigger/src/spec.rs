@@ -241,7 +241,107 @@ impl MoveSpec {
     }
 }
 
-/// 무기 하나 — 모두 즉발(히트스캔).
+/// 탄이 나가는 방식 — 즉발(히트스캔)이거나, 눈에 보이게 날아가는 투사체.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ShotSpec {
+    /// 탄속 (m/s). 0 = 즉발(히트스캔 — 아래 값은 쓰지 않음). 로켓 30, 유탄 20, 플라즈마 40, 적의 피할 수 있는 탄 12~18 정도.
+    pub speed: f32,
+    /// 중력 (0 = 곧게, 1 = 포물선 — 유탄).
+    pub gravity: f32,
+    /// 폭발 반경 (m). 0 = 폭발 없음. 로켓 4, 유탄 4.5 정도.
+    pub blast_radius: f32,
+    /// 지형에 튕기는 횟수 (유탄 2 정도). 다 튕기면 다음에 닿을 때 터지거나 사라진다. 적에게는 바로 터진다.
+    pub bounces: u32,
+    /// 탄 굵기 — 반지름 (m). 보통 0.08~0.2. 클수록 잘 맞는다.
+    pub size: f32,
+    /// 빛나는 탄 색, sRGB 0..1.
+    pub color: [f32; 3],
+    /// 날아가는 탄 모델 이름. 빈 문자열이면 빛나는 공(즉발도 빈 문자열). 있는 모델: "projectile_grenade"(구르는 유탄),
+    /// "projectile_rocket"(꼬리날개 로켓 — 불꽃·연기 꼬리), "projectile_plasma"(에너지 덩어리 — 탄 색으로 물든다).
+    pub model: String,
+}
+
+/// 탄의 성질에 어울리는 모델 (모델 필드가 없던 파일용).
+#[must_use]
+pub fn projectile_model_for(speed: f32, gravity: f32, blast_radius: f32) -> &'static str {
+    if speed <= 0.0 {
+        ""
+    } else if blast_radius <= 0.0 {
+        "projectile_plasma"
+    } else if gravity > 0.0 {
+        "projectile_grenade"
+    } else {
+        "projectile_rocket"
+    }
+}
+
+/// 투사체 (2026-12-24 추가) — 예전 무기·적은 모두 즉발, 탄 모델이 없으면 성질에 맞는 것으로.
+fn upgrade_shot(owner: &mut serde_json::Map<String, serde_json::Value>) {
+    let shot = owner
+        .entry("shot")
+        .or_insert_with(|| serde_json::to_value(ShotSpec::hitscan()).unwrap_or_default());
+    if let Some(shot) = shot.as_object_mut()
+        && !shot.contains_key("model")
+    {
+        let num = |k: &str| {
+            shot.get(k)
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0) as f32
+        };
+        let name = projectile_model_for(num("speed"), num("gravity"), num("blast_radius"));
+        shot.insert("model".into(), serde_json::json!(name));
+    }
+}
+
+impl ShotSpec {
+    /// 즉발.
+    #[must_use]
+    pub fn hitscan() -> Self {
+        Self {
+            speed: 0.0,
+            gravity: 0.0,
+            blast_radius: 0.0,
+            bounces: 0,
+            size: 0.1,
+            color: [1.0, 0.7, 0.3],
+            model: String::new(),
+        }
+    }
+
+    /// 곧게 날아가는 에너지 탄.
+    #[must_use]
+    pub fn bolt(speed: f32) -> Self {
+        Self {
+            speed,
+            model: String::from("projectile_plasma"),
+            ..Self::hitscan()
+        }
+    }
+
+    #[must_use]
+    pub fn flies(&self) -> bool {
+        self.speed > 0.0
+    }
+
+    fn sanitize(&mut self) {
+        self.speed = finite(self.speed, 0.0);
+        self.speed = if self.speed <= 0.0 {
+            0.0
+        } else {
+            self.speed.clamp(3.0, 400.0)
+        };
+        self.gravity = finite(self.gravity, 0.0).clamp(0.0, 3.0);
+        self.blast_radius = finite(self.blast_radius, 0.0).clamp(0.0, 20.0);
+        self.bounces = self.bounces.min(20);
+        self.size = finite(self.size, 0.1).clamp(0.02, 1.0);
+        self.color = color(self.color);
+        if !model_name_ok(&self.model) {
+            self.model.clear(); // 빛나는 공으로
+        }
+    }
+}
+
+/// 무기 하나.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WeaponSpec {
     pub name: String,
@@ -259,14 +359,17 @@ pub struct WeaponSpec {
     pub color: [f32; 3],
     /// 1인칭 총 모델 이름. 빈 문자열이면 상자 총. 성능에 맞는 것을 고른다:
     /// "weapon_pistol"(권총), "weapon_smg"(기관단총), "weapon_assault_rifle"(돌격소총),
-    /// "weapon_shotgun"(펌프 산탄총), "weapon_sniper_rifle"(볼트액션 저격소총).
+    /// "weapon_shotgun"(펌프 산탄총), "weapon_sniper_rifle"(볼트액션 저격소총),
+    /// "weapon_grenade_launcher"(펌프 유탄 발사기), "weapon_rocket_launcher"(로켓 발사기), "weapon_plasma_rifle"(에너지 소총).
     pub model: String,
     /// 탄창 크기 (0 = 무한 — 재장전 없음). 권총 12, 기관단총 30, 소총 30, 산탄총 6, 저격 5 정도.
     pub magazine: u32,
     /// 재장전 시간 (초). 권총 1.2, 기관단총 1.6, 소총 1.8, 산탄총 2.4, 저격 2.6 정도.
     pub reload_seconds: f32,
-    /// 재장전 방식 — 손 동작이 달라진다. 권총 Pistol, 기관단총·소총 Mag, 펌프 산탄총 Pump, 볼트 저격 Bolt.
+    /// 재장전 방식 — 손 동작이 달라진다. 권총 Pistol, 기관단총·소총·로켓·플라즈마 Mag, 산탄총·유탄 발사기 Pump, 볼트 저격 Bolt.
     pub reload_style: ReloadStyle,
+    /// 탄이 나가는 방식.
+    pub shot: ShotSpec,
 }
 
 /// 재장전 방식 (1인칭 손 동작).
@@ -287,7 +390,7 @@ pub enum ReloadStyle {
 pub fn reload_style_for(model: &str) -> ReloadStyle {
     match model {
         "weapon_pistol" => ReloadStyle::Pistol,
-        "weapon_shotgun" => ReloadStyle::Pump,
+        "weapon_shotgun" | "weapon_grenade_launcher" => ReloadStyle::Pump,
         "weapon_sniper_rifle" => ReloadStyle::Bolt,
         _ => ReloadStyle::Mag,
     }
@@ -301,6 +404,9 @@ pub fn magazine_for(model: &str) -> (u32, f32) {
         "weapon_smg" => (30, 1.6),
         "weapon_shotgun" => (6, 2.4),
         "weapon_sniper_rifle" => (5, 2.6),
+        "weapon_grenade_launcher" => (4, 2.4),
+        "weapon_rocket_launcher" => (3, 2.6),
+        "weapon_plasma_rifle" => (25, 1.8),
         _ => (30, 1.8),
     }
 }
@@ -350,7 +456,7 @@ pub struct BlockSpec {
     pub color: [f32; 3],
 }
 
-/// 적 하나. 플레이어를 보면 다가와 쏜다(히트스캔).
+/// 적 하나. 플레이어를 보면 다가와 쏜다.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EnemySpec {
     pub name: String,
@@ -376,6 +482,8 @@ pub struct EnemySpec {
     /// "bot_trooper"(이족 보행 경비 봇 — 회색 장갑·붉은 바이저, 기본 병사, 1.82m),
     /// "bot_heavy"(중장갑 헤비 봇 — 두꺼운 장갑·노란 경고 띠, 탱커·엘리트, 1.94m).
     pub model: String,
+    /// 탄이 나가는 방식. 즉발은 명중률로만 정해져 피할 수 없고, 투사체는 보고 피할 수 있다.
+    pub shot: ShotSpec,
 }
 
 /// 점광원.
@@ -467,6 +575,7 @@ impl GameSpec {
             height: 1.8,
             color: [0.78, 0.24, 0.22],
             model: model.to_owned(),
+            shot: ShotSpec::hitscan(),
         };
         Self {
             title: String::from("연습장"),
@@ -505,6 +614,7 @@ impl GameSpec {
                     magazine: 30,
                     reload_seconds: 1.8,
                     reload_style: ReloadStyle::Mag,
+                    shot: ShotSpec::hitscan(),
                 },
                 WeaponSpec {
                     name: String::from("산탄총"),
@@ -518,13 +628,86 @@ impl GameSpec {
                     magazine: 6,
                     reload_seconds: 2.4,
                     reload_style: ReloadStyle::Pump,
+                    shot: ShotSpec::hitscan(),
+                },
+                WeaponSpec {
+                    name: String::from("유탄 발사기"),
+                    damage: 70,
+                    fire_rate: 1.2,
+                    range: 80.0,
+                    spread_deg: 0.0,
+                    pellets: 1,
+                    color: [0.25, 0.32, 0.2],
+                    model: String::from("weapon_grenade_launcher"),
+                    magazine: 4,
+                    reload_seconds: 2.4,
+                    reload_style: ReloadStyle::Pump,
+                    shot: ShotSpec {
+                        speed: 22.0,
+                        gravity: 1.0,
+                        blast_radius: 4.5,
+                        bounces: 2,
+                        size: 0.1,
+                        color: [0.55, 1.0, 0.35],
+                        model: String::from("projectile_grenade"),
+                    },
+                },
+                WeaponSpec {
+                    name: String::from("로켓 발사기"),
+                    damage: 90,
+                    fire_rate: 0.9,
+                    range: 150.0,
+                    spread_deg: 0.0,
+                    pellets: 1,
+                    color: [0.3, 0.2, 0.18],
+                    model: String::from("weapon_rocket_launcher"),
+                    magazine: 3,
+                    reload_seconds: 2.6,
+                    reload_style: ReloadStyle::Mag,
+                    shot: ShotSpec {
+                        speed: 32.0,
+                        gravity: 0.0,
+                        blast_radius: 4.0,
+                        bounces: 0,
+                        size: 0.12,
+                        color: [1.0, 0.55, 0.2],
+                        model: String::from("projectile_rocket"),
+                    },
+                },
+                WeaponSpec {
+                    name: String::from("플라즈마 소총"),
+                    damage: 22,
+                    fire_rate: 5.0,
+                    range: 90.0,
+                    spread_deg: 0.6,
+                    pellets: 1,
+                    color: [0.5, 0.45, 0.6],
+                    model: String::from("weapon_plasma_rifle"),
+                    magazine: 25,
+                    reload_seconds: 1.8,
+                    reload_style: ReloadStyle::Mag,
+                    shot: ShotSpec {
+                        color: [0.75, 0.35, 1.0],
+                        ..ShotSpec::bolt(45.0)
+                    },
                 },
             ],
             blocks,
             enemies: vec![
                 enemy("연습 봇 1", [14.0, 6.0, 0.0], "bot_training"),
                 enemy("연습 봇 2", [14.0, -6.0, 0.0], "bot_training"),
-                enemy("경비 봇", [12.0, 0.0, 2.0], "bot_trooper"),
+                // 보고 피할 수 있는 느린 플라즈마를 쏜다
+                EnemySpec {
+                    health: 120,
+                    speed: 1.6,
+                    damage: 14,
+                    shot: ShotSpec {
+                        size: 0.16,
+                        color: [0.75, 0.35, 1.0],
+                        ..ShotSpec::bolt(14.0)
+                    },
+                    ..enemy("헤비 봇", [12.0, 0.0, 2.0], "bot_heavy")
+                },
             ],
             props: Vec::new(),
             lights: Vec::new(),
@@ -635,6 +818,7 @@ impl GameSpec {
             w.spread_deg = finite(w.spread_deg, 0.0).clamp(0.0, 45.0);
             w.pellets = w.pellets.clamp(1, 32);
             w.color = color(w.color);
+            w.shot.sanitize();
             w.magazine = w.magazine.min(500);
             w.reload_seconds = finite(w.reload_seconds, 1.5).clamp(0.1, 10.0);
             if !model_name_ok(&w.model) {
@@ -659,6 +843,7 @@ impl GameSpec {
             e.accuracy = finite(e.accuracy, 0.5).clamp(0.0, 1.0);
             e.height = finite(e.height, 1.8).clamp(0.3, 20.0);
             e.color = color(e.color);
+            e.shot.sanitize();
             if !model_name_ok(&e.model) {
                 notes.push(format!(
                     "{}: 모델 이름 {:?} 을 쓸 수 없어 상자로",
@@ -747,6 +932,7 @@ fn upgrade(value: &mut serde_json::Value) {
             if model.as_str() == Some("dragonkin") {
                 *model = serde_json::Value::String(String::from("bot_trooper"));
             }
+            upgrade_shot(e);
         }
     }
     // 무기 모델 (2026-12-21 추가) — 없으면 성능에 맞는 것으로
@@ -787,6 +973,7 @@ fn upgrade(value: &mut serde_json::Value) {
                 let style = serde_json::to_value(reload_style_for(model)).unwrap_or_default();
                 w.insert("reload_style".into(), style);
             }
+            upgrade_shot(w);
         }
     }
     let Some(env) = value
@@ -905,7 +1092,7 @@ mod tests {
         let notes = spec.sanitize();
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(spec.enemies[0].model.is_empty() && spec.enemies[1].model.is_empty());
-        assert_eq!(spec.enemies[2].model, "bot_trooper");
+        assert_eq!(spec.enemies[2].model, "bot_heavy");
     }
 
     #[test]
@@ -963,11 +1150,23 @@ mod tests {
             w.remove("magazine");
             w.remove("reload_seconds");
             w.remove("reload_style");
+            w.remove("shot");
         }
         let (spec, _) = GameSpec::from_json(&value.to_string()).unwrap();
         assert_eq!(spec.enemies[0].model, "bot_trooper", "용인 → 봇");
         let models: Vec<&str> = spec.weapons.iter().map(|w| w.model.as_str()).collect();
-        assert_eq!(models, ["weapon_assault_rifle", "weapon_shotgun"]);
+        assert_eq!(models[..2], ["weapon_assault_rifle", "weapon_shotgun"]);
+        assert!(
+            spec.weapons.iter().all(|w| w.shot == ShotSpec::hitscan()),
+            "예전 무기는 모두 즉발"
+        );
+        // 탄 모델이 없던 파일은 성질에 맞는 탄으로
+        let mut value = serde_json::to_value(GameSpec::starter()).unwrap();
+        for w in value["weapons"].as_array_mut().unwrap() {
+            w["shot"].as_object_mut().unwrap().remove("model");
+        }
+        let (spec, _) = GameSpec::from_json(&value.to_string()).unwrap();
+        assert_eq!(spec.weapons, GameSpec::starter().weapons);
         assert_eq!(spec.weapons[1].magazine, 6, "탄창도 모델에 맞게");
         assert_eq!(spec.weapons[1].reload_style, ReloadStyle::Pump);
         assert_eq!(weapon_model_for(1, 1.0, 200.0), "weapon_sniper_rifle");
