@@ -1,0 +1,13 @@
+/target/
+**/*.rs.bk
+*.pdb
+
+# Cargo.lock 은 커밋한다 (애플리케이션 워크스페이스이므로 재현 가능한 빌드가 필요)
+
+/screenshots/
+
+# 머신마다 따로 두는 가이드 (WorldEditor 와 같은 규칙)
+/CLAUDE.md
+
+# 엔진 모델 폴더 — WorldCanvas/models 정션 (머신마다 만든다)
+/assets/models

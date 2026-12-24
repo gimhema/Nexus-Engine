@@ -1,0 +1,212 @@
+// HyperTrigger UI 화면 (*.ui.ron)
+(
+    version: 1,
+    name: "메인 화면",
+    transition: Some((
+        kind: Fade,
+        ms: 220,
+    )),
+    modal: true,
+    pause: true,
+    cursor: true,
+    widgets: [
+        (
+            id: "menu_bg_art",
+            anchor: Stretch,
+            pos: (0, 0),
+            kind: Image(
+                path: "ui/images/main_bg_art.png",
+            ),
+        ),
+        (
+            id: "menu_dock",
+            anchor: Left,
+            pos: (56, 0),
+            size: Some((430, 490)),
+            kind: Panel(
+                frame: false,
+            ),
+            children: [
+                (
+                    id: "menu_eyebrow_bar",
+                    anchor: TopLeft,
+                    pos: (0, 22),
+                    size: Some((42, 4)),
+                    kind: Fill(
+                        color: (0.16, 0.86, 0.96, 1.0),
+                    ),
+                ),
+                (
+                    id: "menu_eyebrow",
+                    anchor: TopLeft,
+                    pos: (52, 12),
+                    size: Some((340, 22)),
+                    style: (
+                        text: Some((0.32, 0.92, 1.0, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "NEO-TACTICAL LOOTER FPS",
+                        scale: 0.84,
+                    ),
+                ),
+                (
+                    id: "menu_title",
+                    anchor: TopLeft,
+                    pos: (0, 42),
+                    size: Some((420, 62)),
+                    style: (
+                        text: Some((0.98, 0.98, 0.96, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "HYPERTRIGGER",
+                        scale: 2.35,
+                    ),
+                ),
+                (
+                    id: "menu_title_accent",
+                    anchor: TopLeft,
+                    pos: (0, 108),
+                    size: Some((186, 6)),
+                    kind: Fill(
+                        color: (1.0, 0.8, 0.14, 1.0),
+                    ),
+                ),
+                (
+                    id: "menu_tagline",
+                    anchor: TopLeft,
+                    pos: (0, 126),
+                    size: Some((380, 28)),
+                    style: (
+                        text: Some((0.82, 0.86, 0.92, 0.96)),
+                    ),
+                    kind: Text(
+                        format: "쏘고, 전리품을 챙기고, 더 강해져라",
+                        scale: 0.96,
+                    ),
+                ),
+                (
+                    id: "menu_buttons",
+                    anchor: TopLeft,
+                    pos: (0, 184),
+                    size: Some((300, 262)),
+                    stack: Some((
+                        dir: Column,
+                        gap: 14,
+                    )),
+                    kind: Panel(
+                        frame: false,
+                    ),
+                    children: [
+                        (
+                            id: "btn_start_game",
+                            anchor: TopLeft,
+                            pos: (0, 0),
+                            size: Some((300, 56)),
+                            skin: Some("loot_btn_primary"),
+                            kind: Button(
+                                label: "게임 시작",
+                                event: "start_game",
+                            ),
+                        ),
+                        (
+                            id: "btn_load_game",
+                            anchor: TopLeft,
+                            pos: (0, 0),
+                            size: Some((300, 52)),
+                            skin: Some("loot_btn_secondary"),
+                            kind: Button(
+                                label: "불러오기",
+                                event: "load_game",
+                            ),
+                        ),
+                        (
+                            id: "btn_menu_settings",
+                            anchor: TopLeft,
+                            pos: (0, 0),
+                            size: Some((300, 52)),
+                            skin: Some("loot_btn_secondary"),
+                            kind: Button(
+                                label: "환경 설정",
+                                event: "open_screen",
+                                args: [
+                                    "settings",
+                                ],
+                            ),
+                        ),
+                        (
+                            id: "btn_quit_game",
+                            anchor: TopLeft,
+                            pos: (0, 0),
+                            size: Some((300, 52)),
+                            skin: Some("loot_btn_secondary"),
+                            kind: Button(
+                                label: "게임 종료",
+                                event: "quit_game",
+                            ),
+                        ),
+                    ],
+                ),
+            ],
+        ),
+        (
+            id: "menu_footer",
+            anchor: BottomLeft,
+            pos: (56, -24),
+            size: Some((260, 22)),
+            style: (
+                text: Some((0.56, 0.62, 0.7, 0.9)),
+            ),
+            kind: Text(
+                format: "HYPERTRIGGER · BUILD 0.1",
+                scale: 0.72,
+            ),
+        ),
+        (
+            id: "menu_agent_card",
+            anchor: BottomRight,
+            pos: (-36, -24),
+            size: Some((256, 62)),
+            skin: Some("loot_panel"),
+            kind: Panel(
+                frame: true,
+            ),
+            children: [
+                (
+                    id: "agent_card_bar",
+                    anchor: TopLeft,
+                    pos: (0, 0),
+                    size: Some((5, 62)),
+                    kind: Fill(
+                        color: (1.0, 0.8, 0.14, 1.0),
+                    ),
+                ),
+                (
+                    id: "agent_card_tag",
+                    anchor: TopLeft,
+                    pos: (14, 8),
+                    size: Some((228, 20)),
+                    style: (
+                        text: Some((0.32, 0.92, 1.0, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "저장된 요원 프로필",
+                        scale: 0.82,
+                    ),
+                ),
+                (
+                    id: "agent_card_stats",
+                    anchor: BottomLeft,
+                    pos: (14, -8),
+                    size: Some((228, 24)),
+                    style: (
+                        text: Some((0.96, 0.96, 0.94, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "LV.{level}  ·  {credits} CR",
+                        scale: 0.94,
+                    ),
+                ),
+            ],
+        ),
+    ],
+)

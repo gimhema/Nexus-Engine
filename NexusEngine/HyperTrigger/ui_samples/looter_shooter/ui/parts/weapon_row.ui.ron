@@ -1,0 +1,41 @@
+// HyperTrigger UI 화면 (*.ui.ron)
+(
+    version: 1,
+    name: "무기 줄 부품",
+    widgets: [
+        (
+            id: "selected_accent",
+            anchor: Left,
+            pos: (0, 0),
+            size: Some((5, 28)),
+            show: Some(".selected"),
+            kind: Fill(
+                color: (1.0, 0.8, 0.14, 1.0),
+            ),
+        ),
+        (
+            id: "weapon_label",
+            anchor: Left,
+            pos: (10, 0),
+            size: Some((162, 28)),
+            kind: Text(
+                format: "[{.slot}] {.name}",
+                scale: 0.9,
+            ),
+        ),
+        (
+            id: "weapon_ammo",
+            anchor: Right,
+            pos: (-8, 0),
+            size: Some((66, 28)),
+            style: (
+                text: Some((1.0, 0.82, 0.24, 1.0)),
+            ),
+            kind: Text(
+                format: "{.ammo}/{.magazine}",
+                scale: 0.86,
+                align: Right,
+            ),
+        ),
+    ],
+)

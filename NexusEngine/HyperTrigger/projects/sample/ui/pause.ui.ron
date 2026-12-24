@@ -1,0 +1,123 @@
+// HyperTrigger UI 화면 (*.ui.ron)
+(
+    version: 1,
+    name: "일시정지",
+    transition: Some((
+        kind: Pop,
+        ms: 160,
+    )),
+    modal: true,
+    pause: true,
+    cursor: true,
+    widgets: [
+        (
+            id: "pause_card",
+            anchor: Center,
+            pos: (0, 0),
+            size: Some((340, 342)),
+            skin: Some("loot_panel"),
+            kind: Panel(
+                frame: true,
+            ),
+            children: [
+                (
+                    id: "pause_header_bar",
+                    anchor: Top,
+                    pos: (0, 0),
+                    size: Some((340, 8)),
+                    kind: Fill(
+                        color: (1.0, 0.8, 0.14, 1.0),
+                    ),
+                ),
+                (
+                    id: "pause_title",
+                    anchor: Top,
+                    pos: (0, 24),
+                    size: Some((300, 36)),
+                    style: (
+                        text: Some((1.0, 0.8, 0.14, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "일시정지",
+                        scale: 1.7,
+                        align: Center,
+                    ),
+                ),
+                (
+                    id: "pause_goal",
+                    anchor: Top,
+                    pos: (0, 68),
+                    size: Some((300, 22)),
+                    style: (
+                        text: Some((0.76, 0.8, 0.86, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "{objective_text}",
+                        scale: 0.9,
+                        align: Center,
+                    ),
+                ),
+                (
+                    id: "pause_buttons",
+                    anchor: Bottom,
+                    pos: (0, -20),
+                    size: Some((250, 212)),
+                    stack: Some((
+                        dir: Column,
+                        gap: 12,
+                        align: Center,
+                    )),
+                    kind: Panel(
+                        frame: false,
+                    ),
+                    children: [
+                        (
+                            id: "btn_resume",
+                            anchor: TopLeft,
+                            pos: (0, 0),
+                            size: Some((250, 44)),
+                            skin: Some("loot_btn_primary"),
+                            kind: Button(
+                                label: "계속하기",
+                                event: "resume",
+                            ),
+                        ),
+                        (
+                            id: "btn_open_settings",
+                            anchor: TopLeft,
+                            pos: (0, 0),
+                            size: Some((250, 44)),
+                            kind: Button(
+                                label: "환경 설정",
+                                event: "open_screen",
+                                args: [
+                                    "settings",
+                                ],
+                            ),
+                        ),
+                        (
+                            id: "btn_restart",
+                            anchor: TopLeft,
+                            pos: (0, 0),
+                            size: Some((250, 44)),
+                            kind: Button(
+                                label: "처음부터 다시",
+                                event: "restart",
+                            ),
+                        ),
+                        (
+                            id: "btn_observe",
+                            anchor: TopLeft,
+                            pos: (0, 0),
+                            size: Some((250, 44)),
+                            kind: Button(
+                                label: "관찰 모드로",
+                                event: "quit_to_observe",
+                            ),
+                        ),
+                    ],
+                ),
+            ],
+        ),
+    ],
+)

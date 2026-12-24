@@ -1,0 +1,97 @@
+// HyperTrigger UI 화면 (*.ui.ron)
+(
+    version: 1,
+    name: "저격 조준경",
+    transition: Some((
+        kind: Fade,
+        ms: 90,
+    )),
+    widgets: [
+        (
+            id: "scope_mask",
+            anchor: Stretch,
+            pos: (0, 0),
+            show: Some("scoped"),
+            kind: Image(
+                path: "ui/images/scope_mask.png",
+                fit: Contain,
+                pad_color: Some((0.015, 0.015, 0.024, 0.98)),
+            ),
+        ),
+        (
+            id: "scope_h_line",
+            anchor: Center,
+            pos: (0, 0),
+            size: Some((660, 3)),
+            show: Some("scoped"),
+            kind: Fill(
+                color: (0.04, 0.04, 0.05, 0.92),
+            ),
+        ),
+        (
+            id: "scope_v_line",
+            anchor: Center,
+            pos: (0, 0),
+            size: Some((3, 660)),
+            show: Some("scoped"),
+            kind: Fill(
+                color: (0.04, 0.04, 0.05, 0.92),
+            ),
+        ),
+        (
+            id: "scope_tick_l",
+            anchor: Center,
+            pos: (-48, 0),
+            size: Some((3, 14)),
+            show: Some("scoped"),
+            kind: Fill(
+                color: (0.04, 0.04, 0.05, 0.92),
+            ),
+        ),
+        (
+            id: "scope_tick_r",
+            anchor: Center,
+            pos: (48, 0),
+            size: Some((3, 14)),
+            show: Some("scoped"),
+            kind: Fill(
+                color: (0.04, 0.04, 0.05, 0.92),
+            ),
+        ),
+        (
+            id: "scope_tick_b",
+            anchor: Center,
+            pos: (0, 48),
+            size: Some((14, 3)),
+            show: Some("scoped"),
+            kind: Fill(
+                color: (0.04, 0.04, 0.05, 0.92),
+            ),
+        ),
+        (
+            id: "scope_dot",
+            anchor: Center,
+            pos: (0, 0),
+            size: Some((7, 7)),
+            show: Some("scoped"),
+            kind: Fill(
+                color: (0.95, 0.16, 0.16, 1.0),
+            ),
+        ),
+        (
+            id: "scope_status",
+            anchor: Bottom,
+            pos: (0, -24),
+            size: Some((280, 24)),
+            show: Some("scoped"),
+            style: (
+                text: Some((0.98, 0.84, 0.32, 0.95)),
+            ),
+            kind: Text(
+                format: "{weapon_name}  ·  탄약 {ammo} / {magazine}",
+                scale: 0.95,
+                align: Center,
+            ),
+        ),
+    ],
+)

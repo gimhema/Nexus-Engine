@@ -1,0 +1,20 @@
+// HyperTrigger UI 화면 (*.ui.ron)
+(
+    version: 1,
+    name: "전리품 · 전투 기록 줄",
+    widgets: [
+        (
+            id: "log_line",
+            anchor: Left,
+            pos: (6, 0),
+            size: Some((268, 24)),
+            style: (
+                text: Some((0.94, 0.95, 0.96, 0.96)),
+            ),
+            kind: Text(
+                format: "+ {.text}",
+                scale: 0.88,
+            ),
+        ),
+    ],
+)

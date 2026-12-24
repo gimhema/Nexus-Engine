@@ -1,0 +1,668 @@
+// HyperTrigger UI 화면 (*.ui.ron)
+(
+    version: 1,
+    name: "환경 설정",
+    transition: Some((
+        kind: Pop,
+        ms: 160,
+    )),
+    modal: true,
+    pause: true,
+    cursor: true,
+    widgets: [
+        (
+            id: "settings_card",
+            anchor: Center,
+            pos: (0, 0),
+            size: Some((640, 564)),
+            skin: Some("loot_panel"),
+            kind: Panel(
+                frame: true,
+            ),
+            children: [
+                (
+                    id: "settings_top_bar",
+                    anchor: Top,
+                    pos: (0, 0),
+                    size: Some((640, 6)),
+                    kind: Fill(
+                        color: (1.0, 0.8, 0.14, 1.0),
+                    ),
+                ),
+                (
+                    id: "settings_eyebrow_bar",
+                    anchor: TopLeft,
+                    pos: (28, 24),
+                    size: Some((28, 4)),
+                    kind: Fill(
+                        color: (0.16, 0.86, 0.96, 1.0),
+                    ),
+                ),
+                (
+                    id: "settings_eyebrow",
+                    anchor: TopLeft,
+                    pos: (64, 15),
+                    size: Some((240, 20)),
+                    style: (
+                        text: Some((0.32, 0.92, 1.0, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "SYSTEM CONFIG",
+                        scale: 0.78,
+                    ),
+                ),
+                (
+                    id: "settings_title",
+                    anchor: TopLeft,
+                    pos: (28, 36),
+                    size: Some((300, 34)),
+                    style: (
+                        text: Some((0.98, 0.98, 0.96, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "환경 설정",
+                        scale: 1.55,
+                    ),
+                ),
+                (
+                    id: "btn_settings_close",
+                    anchor: TopRight,
+                    pos: (-28, 24),
+                    size: Some((76, 36)),
+                    kind: Button(
+                        label: "닫기",
+                        event: "close_screen",
+                    ),
+                ),
+                (
+                    id: "settings_div_1",
+                    anchor: Top,
+                    pos: (0, 78),
+                    size: Some((584, 2)),
+                    kind: Fill(
+                        color: (0.18, 0.24, 0.34, 0.9),
+                    ),
+                ),
+                (
+                    id: "display_section",
+                    anchor: TopLeft,
+                    pos: (28, 90),
+                    size: Some((584, 114)),
+                    kind: Panel(
+                        frame: false,
+                    ),
+                    children: [
+                        (
+                            id: "display_accent",
+                            anchor: TopLeft,
+                            pos: (0, 4),
+                            size: Some((4, 18)),
+                            kind: Fill(
+                                color: (0.16, 0.86, 0.96, 1.0),
+                            ),
+                        ),
+                        (
+                            id: "display_heading",
+                            anchor: TopLeft,
+                            pos: (12, 2),
+                            size: Some((220, 22)),
+                            style: (
+                                text: Some((0.32, 0.92, 1.0, 1.0)),
+                            ),
+                            kind: Text(
+                                format: "화면 크기",
+                                scale: 0.96,
+                            ),
+                        ),
+                        (
+                            id: "lbl_display_mode",
+                            anchor: TopLeft,
+                            pos: (12, 37),
+                            size: Some((180, 24)),
+                            kind: Text(
+                                format: "화면 모드",
+                                scale: 0.9,
+                            ),
+                        ),
+                        (
+                            id: "btn_mode_prev",
+                            anchor: TopLeft,
+                            pos: (310, 32),
+                            size: Some((38, 34)),
+                            kind: Button(
+                                label: "<",
+                                event: "cycle_display_mode",
+                                args: [
+                                    -1,
+                                ],
+                            ),
+                        ),
+                        (
+                            id: "pill_display_mode",
+                            anchor: TopLeft,
+                            pos: (354, 32),
+                            size: Some((186, 34)),
+                            skin: Some("loot_panel"),
+                            kind: Panel(
+                                frame: true,
+                            ),
+                            children: [
+                                (
+                                    id: "val_display_mode",
+                                    anchor: Center,
+                                    pos: (0, 0),
+                                    size: Some((174, 24)),
+                                    kind: Text(
+                                        format: "{display_mode}",
+                                        scale: 0.9,
+                                        align: Center,
+                                    ),
+                                ),
+                            ],
+                        ),
+                        (
+                            id: "btn_mode_next",
+                            anchor: TopLeft,
+                            pos: (546, 32),
+                            size: Some((38, 34)),
+                            kind: Button(
+                                label: ">",
+                                event: "cycle_display_mode",
+                                args: [
+                                    1,
+                                ],
+                            ),
+                        ),
+                        (
+                            id: "lbl_resolution",
+                            anchor: TopLeft,
+                            pos: (12, 79),
+                            size: Some((180, 24)),
+                            kind: Text(
+                                format: "해상도",
+                                scale: 0.9,
+                            ),
+                        ),
+                        (
+                            id: "btn_res_prev",
+                            anchor: TopLeft,
+                            pos: (310, 74),
+                            size: Some((38, 34)),
+                            kind: Button(
+                                label: "<",
+                                event: "cycle_resolution",
+                                args: [
+                                    -1,
+                                ],
+                            ),
+                        ),
+                        (
+                            id: "pill_resolution",
+                            anchor: TopLeft,
+                            pos: (354, 74),
+                            size: Some((186, 34)),
+                            skin: Some("loot_panel"),
+                            kind: Panel(
+                                frame: true,
+                            ),
+                            children: [
+                                (
+                                    id: "val_resolution",
+                                    anchor: Center,
+                                    pos: (0, 0),
+                                    size: Some((174, 24)),
+                                    style: (
+                                        text: Some((1.0, 0.84, 0.3, 1.0)),
+                                    ),
+                                    kind: Text(
+                                        format: "{resolution_label}",
+                                        scale: 0.9,
+                                        align: Center,
+                                    ),
+                                ),
+                            ],
+                        ),
+                        (
+                            id: "btn_res_next",
+                            anchor: TopLeft,
+                            pos: (546, 74),
+                            size: Some((38, 34)),
+                            kind: Button(
+                                label: ">",
+                                event: "cycle_resolution",
+                                args: [
+                                    1,
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+                (
+                    id: "settings_div_2",
+                    anchor: Top,
+                    pos: (0, 214),
+                    size: Some((584, 2)),
+                    kind: Fill(
+                        color: (0.18, 0.24, 0.34, 0.9),
+                    ),
+                ),
+                (
+                    id: "mouse_section",
+                    anchor: TopLeft,
+                    pos: (28, 226),
+                    size: Some((584, 102)),
+                    kind: Panel(
+                        frame: false,
+                    ),
+                    children: [
+                        (
+                            id: "mouse_accent",
+                            anchor: TopLeft,
+                            pos: (0, 4),
+                            size: Some((4, 18)),
+                            kind: Fill(
+                                color: (1.0, 0.8, 0.14, 1.0),
+                            ),
+                        ),
+                        (
+                            id: "mouse_heading",
+                            anchor: TopLeft,
+                            pos: (12, 2),
+                            size: Some((220, 22)),
+                            style: (
+                                text: Some((1.0, 0.8, 0.14, 1.0)),
+                            ),
+                            kind: Text(
+                                format: "마우스 감도",
+                                scale: 0.96,
+                            ),
+                        ),
+                        (
+                            id: "lbl_mouse_sens",
+                            anchor: TopLeft,
+                            pos: (12, 35),
+                            size: Some((160, 24)),
+                            kind: Text(
+                                format: "일반 감도",
+                                scale: 0.9,
+                            ),
+                        ),
+                        (
+                            id: "btn_sens_down",
+                            anchor: TopLeft,
+                            pos: (214, 32),
+                            size: Some((36, 30)),
+                            kind: Button(
+                                label: "-",
+                                event: "step_mouse_sens",
+                                args: [
+                                    -0.1,
+                                ],
+                            ),
+                        ),
+                        (
+                            id: "bar_mouse_sens",
+                            anchor: TopLeft,
+                            pos: (258, 40),
+                            size: Some((212, 14)),
+                            kind: Bar(
+                                value: "mouse_sens_ratio",
+                                color: (0.16, 0.86, 0.96, 1.0),
+                            ),
+                        ),
+                        (
+                            id: "btn_sens_up",
+                            anchor: TopLeft,
+                            pos: (478, 32),
+                            size: Some((36, 30)),
+                            kind: Button(
+                                label: "+",
+                                event: "step_mouse_sens",
+                                args: [
+                                    0.1,
+                                ],
+                            ),
+                        ),
+                        (
+                            id: "val_mouse_sens",
+                            anchor: TopLeft,
+                            pos: (520, 35),
+                            size: Some((64, 24)),
+                            style: (
+                                text: Some((0.42, 0.94, 1.0, 1.0)),
+                            ),
+                            kind: Text(
+                                format: "{mouse_sens:.2}",
+                                scale: 0.92,
+                                align: Right,
+                            ),
+                        ),
+                        (
+                            id: "lbl_ads_sens",
+                            anchor: TopLeft,
+                            pos: (12, 71),
+                            size: Some((160, 24)),
+                            kind: Text(
+                                format: "조준(ADS) 감도",
+                                scale: 0.9,
+                            ),
+                        ),
+                        (
+                            id: "btn_ads_down",
+                            anchor: TopLeft,
+                            pos: (214, 68),
+                            size: Some((36, 30)),
+                            kind: Button(
+                                label: "-",
+                                event: "step_ads_sens",
+                                args: [
+                                    -0.05,
+                                ],
+                            ),
+                        ),
+                        (
+                            id: "bar_ads_sens",
+                            anchor: TopLeft,
+                            pos: (258, 76),
+                            size: Some((212, 14)),
+                            kind: Bar(
+                                value: "ads_sens_ratio",
+                                color: (1.0, 0.8, 0.14, 1.0),
+                            ),
+                        ),
+                        (
+                            id: "btn_ads_up",
+                            anchor: TopLeft,
+                            pos: (478, 68),
+                            size: Some((36, 30)),
+                            kind: Button(
+                                label: "+",
+                                event: "step_ads_sens",
+                                args: [
+                                    0.05,
+                                ],
+                            ),
+                        ),
+                        (
+                            id: "val_ads_sens",
+                            anchor: TopLeft,
+                            pos: (520, 71),
+                            size: Some((64, 24)),
+                            style: (
+                                text: Some((1.0, 0.84, 0.3, 1.0)),
+                            ),
+                            kind: Text(
+                                format: "{ads_sens:.2}",
+                                scale: 0.92,
+                                align: Right,
+                            ),
+                        ),
+                    ],
+                ),
+                (
+                    id: "settings_div_3",
+                    anchor: Top,
+                    pos: (0, 338),
+                    size: Some((584, 2)),
+                    kind: Fill(
+                        color: (0.18, 0.24, 0.34, 0.9),
+                    ),
+                ),
+                (
+                    id: "crosshair_section",
+                    anchor: TopLeft,
+                    pos: (28, 350),
+                    size: Some((584, 138)),
+                    kind: Panel(
+                        frame: false,
+                    ),
+                    children: [
+                        (
+                            id: "xhair_accent",
+                            anchor: TopLeft,
+                            pos: (0, 4),
+                            size: Some((4, 18)),
+                            kind: Fill(
+                                color: (0.72, 0.42, 1.0, 1.0),
+                            ),
+                        ),
+                        (
+                            id: "xhair_heading",
+                            anchor: TopLeft,
+                            pos: (12, 2),
+                            size: Some((220, 22)),
+                            style: (
+                                text: Some((0.82, 0.64, 1.0, 1.0)),
+                            ),
+                            kind: Text(
+                                format: "크로스헤어",
+                                scale: 0.96,
+                            ),
+                        ),
+                        (
+                            id: "lbl_xhair_color",
+                            anchor: TopLeft,
+                            pos: (12, 36),
+                            size: Some((116, 24)),
+                            kind: Text(
+                                format: "색상",
+                                scale: 0.9,
+                            ),
+                        ),
+                        (
+                            id: "btn_xhair_color_prev",
+                            anchor: TopLeft,
+                            pos: (192, 32),
+                            size: Some((36, 32)),
+                            kind: Button(
+                                label: "<",
+                                event: "cycle_crosshair_color",
+                                args: [
+                                    -1,
+                                ],
+                            ),
+                        ),
+                        (
+                            id: "pill_xhair_color",
+                            anchor: TopLeft,
+                            pos: (234, 32),
+                            size: Some((148, 32)),
+                            skin: Some("loot_panel"),
+                            kind: Panel(
+                                frame: true,
+                            ),
+                            children: [
+                                (
+                                    id: "val_xhair_color",
+                                    anchor: Center,
+                                    pos: (0, 0),
+                                    size: Some((136, 22)),
+                                    style: (
+                                        text: Some((0.32, 0.92, 1.0, 1.0)),
+                                    ),
+                                    kind: Text(
+                                        format: "{crosshair_color_name}",
+                                        scale: 0.88,
+                                        align: Center,
+                                    ),
+                                ),
+                            ],
+                        ),
+                        (
+                            id: "btn_xhair_color_next",
+                            anchor: TopLeft,
+                            pos: (388, 32),
+                            size: Some((36, 32)),
+                            kind: Button(
+                                label: ">",
+                                event: "cycle_crosshair_color",
+                                args: [
+                                    1,
+                                ],
+                            ),
+                        ),
+                        (
+                            id: "lbl_xhair_gap",
+                            anchor: TopLeft,
+                            pos: (12, 73),
+                            size: Some((116, 24)),
+                            kind: Text(
+                                format: "조준선 간격",
+                                scale: 0.9,
+                            ),
+                        ),
+                        (
+                            id: "btn_xhair_gap_down",
+                            anchor: TopLeft,
+                            pos: (192, 70),
+                            size: Some((36, 30)),
+                            kind: Button(
+                                label: "-",
+                                event: "step_crosshair_gap",
+                                args: [
+                                    -0.1,
+                                ],
+                            ),
+                        ),
+                        (
+                            id: "bar_xhair_gap",
+                            anchor: TopLeft,
+                            pos: (236, 78),
+                            size: Some((96, 14)),
+                            kind: Bar(
+                                value: "crosshair_gap_ratio",
+                                color: (0.72, 0.42, 1.0, 1.0),
+                            ),
+                        ),
+                        (
+                            id: "btn_xhair_gap_up",
+                            anchor: TopLeft,
+                            pos: (340, 70),
+                            size: Some((36, 30)),
+                            kind: Button(
+                                label: "+",
+                                event: "step_crosshair_gap",
+                                args: [
+                                    0.1,
+                                ],
+                            ),
+                        ),
+                        (
+                            id: "val_xhair_gap",
+                            anchor: TopLeft,
+                            pos: (380, 73),
+                            size: Some((44, 24)),
+                            kind: Text(
+                                format: "{crosshair_gap_px}px",
+                                scale: 0.88,
+                                align: Right,
+                            ),
+                        ),
+                        (
+                            id: "lbl_xhair_dot",
+                            anchor: TopLeft,
+                            pos: (12, 109),
+                            size: Some((116, 24)),
+                            kind: Text(
+                                format: "중앙 점",
+                                scale: 0.9,
+                            ),
+                        ),
+                        (
+                            id: "btn_xhair_dot_toggle",
+                            anchor: TopLeft,
+                            pos: (296, 106),
+                            size: Some((128, 30)),
+                            kind: Button(
+                                label: "{crosshair_dot_label}",
+                                event: "toggle_crosshair_dot",
+                            ),
+                        ),
+                        (
+                            id: "xhair_preview_card",
+                            anchor: TopRight,
+                            pos: (0, 28),
+                            size: Some((144, 108)),
+                            skin: Some("loot_panel"),
+                            kind: Panel(
+                                frame: true,
+                            ),
+                            children: [
+                                (
+                                    id: "xhair_preview_tag",
+                                    anchor: TopLeft,
+                                    pos: (10, 6),
+                                    size: Some((124, 18)),
+                                    style: (
+                                        text: Some((0.62, 0.7, 0.8, 0.95)),
+                                    ),
+                                    kind: Text(
+                                        format: "미리보기",
+                                        scale: 0.76,
+                                    ),
+                                ),
+                                (
+                                    id: "xhair_preview_reticle",
+                                    anchor: Center,
+                                    pos: (0, 8),
+                                    size: Some((56, 56)),
+                                    kind: Crosshair(
+                                        spread: "crosshair_gap_ratio",
+                                        color: (0.24, 0.94, 1.0, 1.0),
+                                        hit_color: (1.0, 0.24, 0.24, 1.0),
+                                        thickness: 2.5,
+                                        length: 11.0,
+                                        gap: 4.0,
+                                    ),
+                                    children: [
+                                        (
+                                            id: "xhair_preview_dot",
+                                            anchor: Center,
+                                            pos: (0, 0),
+                                            size: Some((4, 4)),
+                                            show: Some("crosshair_dot"),
+                                            kind: Fill(
+                                                color: (0.24, 0.94, 1.0, 1.0),
+                                            ),
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                (
+                    id: "btn_settings_reset",
+                    anchor: BottomLeft,
+                    pos: (28, -18),
+                    size: Some((136, 40)),
+                    kind: Button(
+                        label: "기본값 복원",
+                        event: "reset_settings",
+                    ),
+                ),
+                (
+                    id: "btn_settings_cancel",
+                    anchor: BottomRight,
+                    pos: (-184, -18),
+                    size: Some((100, 40)),
+                    kind: Button(
+                        label: "취소",
+                        event: "close_screen",
+                    ),
+                ),
+                (
+                    id: "btn_settings_apply",
+                    anchor: BottomRight,
+                    pos: (-28, -18),
+                    size: Some((146, 40)),
+                    skin: Some("loot_btn_primary"),
+                    kind: Button(
+                        label: "적용 및 저장",
+                        event: "apply_settings",
+                    ),
+                ),
+            ],
+        ),
+    ],
+)

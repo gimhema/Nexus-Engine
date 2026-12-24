@@ -1,0 +1,512 @@
+{
+  "title": "연습장",
+  "description": "벽으로 둘러싸인 작은 연습장. 프롬프트로 원하는 게임을 설명해 보세요.",
+  "environment": {
+    "sky_color": [
+      0.52,
+      0.68,
+      0.86
+    ],
+    "ambient": [
+      1,
+      1,
+      1
+    ],
+    "sun": {
+      "elevation_deg": 52,
+      "azimuth_deg": 220,
+      "color": [
+        1,
+        0.96,
+        0.88
+      ],
+      "intensity": 1
+    },
+    "fog": {
+      "color": [
+        0.62,
+        0.74,
+        0.88
+      ],
+      "start": 30,
+      "end": 140
+    },
+    "style": {
+      "look": "Comic",
+      "ink_color": [
+        0.06,
+        0.05,
+        0.08
+      ],
+      "ink_width": 3,
+      "bands": 3,
+      "hatching": 0.7,
+      "shade_tint": [
+        0.72,
+        0.7,
+        0.92
+      ],
+      "saturation": 1.15
+    }
+  },
+  "player": {
+    "spawn": [
+      -15,
+      0,
+      0
+    ],
+    "yaw_deg": 0,
+    "health": 100,
+    "move_speed": 6,
+    "jump_speed": 6,
+    "moves": {
+      "sprint_speed": 9.6,
+      "dodge_distance": 4.5,
+      "dodge_cooldown": 1,
+      "air_jumps": 1,
+      "hover_seconds": 1.5,
+      "grapple_range": 35
+    }
+  },
+  "weapons": [
+    {
+      "name": "소총",
+      "damage": 18,
+      "fire_rate": 8,
+      "range": 120,
+      "spread_deg": 0.8,
+      "pellets": 1,
+      "color": [
+        0.2,
+        0.22,
+        0.25
+      ],
+      "model": "weapon_assault_rifle",
+      "magazine": 30,
+      "reload_seconds": 1.8,
+      "reload_style": "Mag",
+      "shot": {
+        "speed": 0,
+        "gravity": 0,
+        "blast_radius": 0,
+        "bounces": 0,
+        "size": 0.1,
+        "color": [
+          1,
+          0.7,
+          0.3
+        ],
+        "model": ""
+      }
+    },
+    {
+      "name": "산탄총",
+      "damage": 9,
+      "fire_rate": 1.2,
+      "range": 30,
+      "spread_deg": 6,
+      "pellets": 8,
+      "color": [
+        0.42,
+        0.28,
+        0.18
+      ],
+      "model": "weapon_shotgun",
+      "magazine": 6,
+      "reload_seconds": 2.4,
+      "reload_style": "Pump",
+      "shot": {
+        "speed": 0,
+        "gravity": 0,
+        "blast_radius": 0,
+        "bounces": 0,
+        "size": 0.1,
+        "color": [
+          1,
+          0.7,
+          0.3
+        ],
+        "model": ""
+      }
+    },
+    {
+      "name": "유탄 발사기",
+      "damage": 70,
+      "fire_rate": 1.2,
+      "range": 80,
+      "spread_deg": 0,
+      "pellets": 1,
+      "color": [
+        0.25,
+        0.32,
+        0.2
+      ],
+      "model": "weapon_grenade_launcher",
+      "magazine": 4,
+      "reload_seconds": 2.4,
+      "reload_style": "Pump",
+      "shot": {
+        "speed": 22,
+        "gravity": 1,
+        "blast_radius": 4.5,
+        "bounces": 2,
+        "size": 0.1,
+        "color": [
+          0.55,
+          1,
+          0.35
+        ],
+        "model": "projectile_grenade"
+      }
+    },
+    {
+      "name": "로켓 발사기",
+      "damage": 90,
+      "fire_rate": 0.9,
+      "range": 150,
+      "spread_deg": 0,
+      "pellets": 1,
+      "color": [
+        0.3,
+        0.2,
+        0.18
+      ],
+      "model": "weapon_rocket_launcher",
+      "magazine": 3,
+      "reload_seconds": 2.6,
+      "reload_style": "Mag",
+      "shot": {
+        "speed": 32,
+        "gravity": 0,
+        "blast_radius": 4,
+        "bounces": 0,
+        "size": 0.12,
+        "color": [
+          1,
+          0.55,
+          0.2
+        ],
+        "model": "projectile_rocket"
+      }
+    },
+    {
+      "name": "플라즈마 소총",
+      "damage": 22,
+      "fire_rate": 5,
+      "range": 90,
+      "spread_deg": 0.6,
+      "pellets": 1,
+      "color": [
+        0.5,
+        0.45,
+        0.6
+      ],
+      "model": "weapon_plasma_rifle",
+      "magazine": 25,
+      "reload_seconds": 1.8,
+      "reload_style": "Mag",
+      "shot": {
+        "speed": 45,
+        "gravity": 0,
+        "blast_radius": 0,
+        "bounces": 0,
+        "size": 0.1,
+        "color": [
+          0.75,
+          0.35,
+          1
+        ],
+        "model": "projectile_plasma"
+      }
+    }
+  ],
+  "blocks": [
+    {
+      "center": [
+        0,
+        0,
+        -0.5
+      ],
+      "size": [
+        40,
+        40,
+        1
+      ],
+      "color": [
+        0.32,
+        0.34,
+        0.38
+      ]
+    },
+    {
+      "center": [
+        0,
+        20.5,
+        2
+      ],
+      "size": [
+        42,
+        1,
+        4
+      ],
+      "color": [
+        0.55,
+        0.57,
+        0.62
+      ]
+    },
+    {
+      "center": [
+        0,
+        -20.5,
+        2
+      ],
+      "size": [
+        42,
+        1,
+        4
+      ],
+      "color": [
+        0.55,
+        0.57,
+        0.62
+      ]
+    },
+    {
+      "center": [
+        20.5,
+        0,
+        2
+      ],
+      "size": [
+        1,
+        40,
+        4
+      ],
+      "color": [
+        0.55,
+        0.57,
+        0.62
+      ]
+    },
+    {
+      "center": [
+        -20.5,
+        0,
+        2
+      ],
+      "size": [
+        1,
+        40,
+        4
+      ],
+      "color": [
+        0.55,
+        0.57,
+        0.62
+      ]
+    },
+    {
+      "center": [
+        6,
+        3,
+        0.6
+      ],
+      "size": [
+        1.2,
+        1.2,
+        1.2
+      ],
+      "color": [
+        0.62,
+        0.45,
+        0.26
+      ]
+    },
+    {
+      "center": [
+        6,
+        -4,
+        0.6
+      ],
+      "size": [
+        1.2,
+        3,
+        1.2
+      ],
+      "color": [
+        0.62,
+        0.45,
+        0.26
+      ]
+    },
+    {
+      "center": [
+        12,
+        0,
+        1
+      ],
+      "size": [
+        4,
+        6,
+        2
+      ],
+      "color": [
+        0.62,
+        0.45,
+        0.26
+      ]
+    },
+    {
+      "center": [
+        -8,
+        8,
+        1.5
+      ],
+      "size": [
+        2,
+        2,
+        3
+      ],
+      "color": [
+        0.62,
+        0.45,
+        0.26
+      ]
+    },
+    {
+      "center": [
+        -8,
+        -8,
+        1.5
+      ],
+      "size": [
+        2,
+        2,
+        3
+      ],
+      "color": [
+        0.62,
+        0.45,
+        0.26
+      ]
+    }
+  ],
+  "enemies": [
+    {
+      "name": "연습 봇 1",
+      "pos": [
+        14,
+        6,
+        0
+      ],
+      "health": 60,
+      "speed": 2.5,
+      "damage": 6,
+      "attack_range": 18,
+      "fire_rate": 0.8,
+      "accuracy": 0.45,
+      "height": 1.8,
+      "color": [
+        0.78,
+        0.24,
+        0.22
+      ],
+      "model": "bot_training",
+      "shot": {
+        "speed": 0,
+        "gravity": 0,
+        "blast_radius": 0,
+        "bounces": 0,
+        "size": 0.1,
+        "color": [
+          1,
+          0.7,
+          0.3
+        ],
+        "model": ""
+      }
+    },
+    {
+      "name": "연습 봇 2",
+      "pos": [
+        14,
+        -6,
+        0
+      ],
+      "health": 60,
+      "speed": 2.5,
+      "damage": 6,
+      "attack_range": 18,
+      "fire_rate": 0.8,
+      "accuracy": 0.45,
+      "height": 1.8,
+      "color": [
+        0.78,
+        0.24,
+        0.22
+      ],
+      "model": "bot_training",
+      "shot": {
+        "speed": 0,
+        "gravity": 0,
+        "blast_radius": 0,
+        "bounces": 0,
+        "size": 0.1,
+        "color": [
+          1,
+          0.7,
+          0.3
+        ],
+        "model": ""
+      }
+    },
+    {
+      "name": "헤비 봇",
+      "pos": [
+        12,
+        0,
+        2
+      ],
+      "health": 120,
+      "speed": 1.6,
+      "damage": 14,
+      "attack_range": 18,
+      "fire_rate": 0.8,
+      "accuracy": 0.45,
+      "height": 1.8,
+      "color": [
+        0.78,
+        0.24,
+        0.22
+      ],
+      "model": "bot_heavy",
+      "shot": {
+        "speed": 14,
+        "gravity": 0,
+        "blast_radius": 0,
+        "bounces": 0,
+        "size": 0.16,
+        "color": [
+          0.75,
+          0.35,
+          1
+        ],
+        "model": "projectile_plasma"
+      }
+    }
+  ],
+  "props": [],
+  "lights": [],
+  "goal": {
+    "kind": "KillAll",
+    "center": [
+      0,
+      0,
+      0
+    ],
+    "radius": 2,
+    "seconds": 60,
+    "text": "모든 적을 처치하라"
+  }
+}

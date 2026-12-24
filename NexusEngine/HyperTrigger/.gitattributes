@@ -1,0 +1,14 @@
+# HyperTrigger 워크스페이스 전용 설정 (rustfmt.toml 의 LF 와 일치).
+*           text=auto eol=lf
+*.rs        text eol=lf
+*.toml      text eol=lf
+*.md        text eol=lf
+*.wgsl      text eol=lf
+*.ron       text eol=lf
+
+*.png       binary
+*.jpg       binary
+*.glb       binary
+*.ttf       binary
+*.ogg       binary
+*.wav       binary

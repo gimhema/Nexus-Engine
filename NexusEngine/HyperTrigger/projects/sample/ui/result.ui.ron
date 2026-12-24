@@ -1,0 +1,127 @@
+// HyperTrigger UI 화면 (*.ui.ron)
+(
+    version: 1,
+    name: "게임 결과",
+    transition: Some((
+        kind: Slide,
+        ms: 200,
+    )),
+    modal: true,
+    pause: true,
+    cursor: true,
+    widgets: [
+        (
+            id: "result_card",
+            anchor: Center,
+            pos: (0, 0),
+            size: Some((380, 260)),
+            skin: Some("loot_panel"),
+            kind: Panel(
+                frame: true,
+            ),
+            children: [
+                (
+                    id: "win_strip",
+                    anchor: Top,
+                    pos: (0, 0),
+                    size: Some((380, 10)),
+                    show: Some("won"),
+                    kind: Fill(
+                        color: (1.0, 0.8, 0.14, 1.0),
+                    ),
+                ),
+                (
+                    id: "lose_strip",
+                    anchor: Top,
+                    pos: (0, 0),
+                    size: Some((380, 10)),
+                    show: Some("lost"),
+                    kind: Fill(
+                        color: (0.96, 0.24, 0.28, 1.0),
+                    ),
+                ),
+                (
+                    id: "win_title",
+                    anchor: Top,
+                    pos: (0, 26),
+                    size: Some((340, 48)),
+                    show: Some("won"),
+                    style: (
+                        text: Some((1.0, 0.84, 0.24, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "승리!",
+                        scale: 2.35,
+                        align: Center,
+                    ),
+                ),
+                (
+                    id: "lose_title",
+                    anchor: Top,
+                    pos: (0, 26),
+                    size: Some((340, 48)),
+                    show: Some("lost"),
+                    style: (
+                        text: Some((0.98, 0.34, 0.3, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "패배",
+                        scale: 2.35,
+                        align: Center,
+                    ),
+                ),
+                (
+                    id: "result_detail",
+                    anchor: Top,
+                    pos: (0, 88),
+                    size: Some((340, 24)),
+                    style: (
+                        text: Some((0.82, 0.84, 0.88, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "{objective_text}  ·  남은 적 {enemies_left}",
+                        scale: 0.9,
+                        align: Center,
+                    ),
+                ),
+                (
+                    id: "result_buttons",
+                    anchor: Bottom,
+                    pos: (0, -24),
+                    size: Some((260, 98)),
+                    stack: Some((
+                        dir: Column,
+                        gap: 10,
+                        align: Center,
+                    )),
+                    kind: Panel(
+                        frame: false,
+                    ),
+                    children: [
+                        (
+                            id: "btn_result_restart",
+                            anchor: TopLeft,
+                            pos: (0, 0),
+                            size: Some((260, 44)),
+                            skin: Some("loot_btn_primary"),
+                            kind: Button(
+                                label: "처음부터 다시",
+                                event: "restart",
+                            ),
+                        ),
+                        (
+                            id: "btn_result_observe",
+                            anchor: TopLeft,
+                            pos: (0, 0),
+                            size: Some((260, 44)),
+                            kind: Button(
+                                label: "관찰 모드로",
+                                event: "quit_to_observe",
+                            ),
+                        ),
+                    ],
+                ),
+            ],
+        ),
+    ],
+)
