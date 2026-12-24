@@ -155,11 +155,13 @@ pub struct AnimInput {
     pub reload_until: f32,
     /// 플레이어를 쫓는 중 (알아봤고 걷는 중) — 달리기 동작.
     pub chasing: bool,
+    /// 옆걸음 — 몸 기준 왼쪽 1, 오른쪽 -1, 안 하면 0.
+    pub strafe: f32,
 }
 
 /// 지금 재생할 `(클립, 시각)`. `duration` 은 그 이름의 클립 길이(없으면 `None`).
 ///
-/// 우선순위: 사망(마지막 자세에서 멈춤) → 피격 → 발견 → 탄창 교체 → 공격 → 쫓기(run, 없으면 charge) → 걷기 → 대기. 없는 클립은 건너뛴다 —
+/// 우선순위: 사망(마지막 자세에서 멈춤) → 피격 → 발견 → 탄창 교체 → 옆걸음(총을 겨눈 채라 쏘는 중에도) → 공격 → 쫓기(run, 없으면 charge) → 걷기 → 대기. 없는 클립은 건너뛴다 —
 /// 사망 클립이 없으면 대기의 첫 자세로 멈춘다.
 #[must_use]
 pub fn choose_clip(
@@ -192,6 +194,16 @@ pub fn choose_clip(
     once("hit", a.hit_at)
         .or_else(|| once("alert", a.alerted_at))
         .or_else(reloading)
+        .or_else(|| {
+            if !a.moving || a.strafe == 0.0 {
+                return None;
+            }
+            looped(if a.strafe > 0.0 {
+                "strafe_left"
+            } else {
+                "strafe_right"
+            })
+        })
         .or_else(|| once("attack", a.shot_at))
         .or_else(|| {
             if a.moving && a.chasing {
@@ -386,6 +398,7 @@ mod tests {
             alerted_at: f32::NEG_INFINITY,
             reload_until: f32::NEG_INFINITY,
             chasing: false,
+            strafe: 0.0,
         }
     }
 
@@ -454,6 +467,19 @@ mod tests {
         };
         assert_eq!(choose_clip(&heavy, chase).0, Some("charge"));
         assert_eq!(choose_clip(&clips, chase).0, Some("walk"), "없으면 걷기");
+        // 옆걸음 — 쏘는 중에도 발이 미끄러지지 않게 옆걸음 클립
+        let side = |n: &str| match n {
+            "strafe_left" | "strafe_right" => Some(0.8),
+            other => more(other),
+        };
+        let mut a = AnimInput {
+            strafe: 1.0,
+            shot_at: 9.9,
+            ..chase
+        };
+        assert_eq!(choose_clip(&side, a).0, Some("strafe_left"));
+        a.strafe = -1.0;
+        assert_eq!(choose_clip(&side, a).0, Some("strafe_right"));
     }
 
     #[test]

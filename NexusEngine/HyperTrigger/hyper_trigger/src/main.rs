@@ -8,6 +8,7 @@
 mod app;
 mod bake;
 mod generate;
+mod icon_art;
 mod launcher;
 mod models;
 mod perf;
@@ -26,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         height: 900,
         // FPS 는 20Hz 로는 조작이 끊겨 보인다 — 시뮬레이션을 60Hz 로
         sim_hz: 60,
-        icon: None,
+        icon: Some((icon_art::rgba(64), 64)),
     };
     nexus_platform::run(config, app::HyperApp::new())?;
     Ok(())

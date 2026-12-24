@@ -238,6 +238,10 @@ pub struct Player {
     pub moves: MoveSpec,
     /// 달리는 정도 (0..1) — 속도·시야·1인칭 총 자세.
     pub sprint: f32,
+    /// 달리는 중인가와 달리기 시작한·멈춘 시각 (월드 시간) — 1인칭 손 동작.
+    pub sprinting: bool,
+    pub sprint_at: f32,
+    pub sprint_ended_at: f32,
     /// 회피 남은 시간 (초, 0 = 안 함), 방향, 재사용 대기.
     pub dodge: f32,
     pub dodge_dir: Vec3,
@@ -260,6 +264,9 @@ pub struct Player {
     pub air_jumped_at: f32,
     pub landed_at: f32,
     pub land_speed: f32,
+    /// 착지 충격으로 눈이 내려앉은 깊이 (m)와 앞 tick 의 값 (화면 보간용).
+    pub dip: f32,
+    pub prev_dip: f32,
     /// 바꾸기 전 무기 — 넣기 동작 동안 그 총을 그린다 (`equip_at` = 바꾼 시각).
     pub prev_weapon: usize,
 }
@@ -268,6 +275,15 @@ pub struct Player {
 pub const HOOK_SPEED: f32 = 90.0;
 /// 무기를 바꾸면 이만큼 못 쏜다 (초) — 넣기 + 꺼내기 동작 길이.
 pub const SWITCH_TIME: f32 = 0.6;
+
+/// 착지 세기가 0 인 낙하 속도와 1 인 속도 (m/s).
+const LAND_SOFT: f32 = 8.0;
+const LAND_HARD: f32 = 20.0;
+
+/// 적이 옆걸음으로 움직이는 빠르기 (걷는 속도의 배수).
+const STRAFE_SPEED: f32 = 0.5;
+/// 이보다 낮은 데로는 옆걸음으로 내려서지 않는다 (m).
+const STRAFE_DROP: f32 = 0.6;
 
 /// 적의 탄창 (발)과 교체 시간 (초).
 pub const ENEMY_MAGAZINE: u32 = 6;
@@ -286,7 +302,23 @@ impl Player {
     /// 눈 위치.
     #[must_use]
     pub fn eye(&self) -> Vec3 {
-        self.pos + Vec3::Z * EYE_HEIGHT
+        self.pos + Vec3::Z * (EYE_HEIGHT - self.dip)
+    }
+
+    /// 착지 세기 (0..1) — 평지 점프는 0 에 가깝고, 높은 곳에서 떨어질수록 1.
+    #[must_use]
+    pub fn land_strength(&self) -> f32 {
+        ((self.land_speed - LAND_SOFT) / (LAND_HARD - LAND_SOFT)).clamp(0.0, 1.0)
+    }
+
+    /// 착지한 뒤 `since` 초의 눈 내려앉음 (m) — 빠르게 꺼졌다가 천천히 돌아온다.
+    fn dip_at(&self, since: f32) -> f32 {
+        let k = self.land_strength();
+        let t = since / (0.18 + 0.22 * k);
+        if !(0.0..1.0).contains(&t) {
+            return 0.0;
+        }
+        (0.02 + 0.26 * k) * (t.powf(0.6) * std::f32::consts::PI).sin()
     }
 
     /// 반동을 더한 시점 높이 (라디안).
@@ -340,6 +372,9 @@ pub struct Enemy {
     pub died_at: Option<f32>,
     /// 이번 tick 에 걸었나.
     pub moving: bool,
+    /// 옆걸음 — 몸 기준 왼쪽 1, 오른쪽 -1, 안 하면 0.
+    pub strafe: f32,
+    strafe_timer: f32,
     /// 모델에 맞춘 판정 반폭 (m) — 없으면 키의 0.2배.
     fit: Option<f32>,
     /// 플레이어를 처음 알아본 시각 (월드 시간) — 발견 동작.
@@ -373,6 +408,12 @@ impl Enemy {
         if half.is_finite() && half > 0.0 {
             self.fit = Some(half.clamp(self.height * 0.1, self.height * 0.4));
         }
+    }
+
+    /// 몸 기준 왼쪽.
+    fn left(&self) -> Vec3 {
+        let (s, c) = self.yaw.sin_cos();
+        Vec3::new(-s, c, 0.0)
     }
 
     /// 손에 든 총의 총구 자리 (궤적이 나가는 곳 — 겉모습만, 판정은 눈에서).
@@ -476,6 +517,9 @@ impl World {
             equip_at: 0.0,
             moves: p.moves.clone(),
             sprint: 0.0,
+            sprinting: false,
+            sprint_at: f32::NEG_INFINITY,
+            sprint_ended_at: f32::NEG_INFINITY,
             dodge: 0.0,
             dodge_dir: Vec3::ZERO,
             dodge_cooldown: 0.0,
@@ -491,6 +535,8 @@ impl World {
             air_jumped_at: f32::NEG_INFINITY,
             landed_at: f32::NEG_INFINITY,
             land_speed: 0.0,
+            dip: 0.0,
+            prev_dip: 0.0,
             prev_weapon: 0,
         };
         let enemies = spec
@@ -526,6 +572,8 @@ impl World {
                 cooldown: 0.6 + (i % 5) as f32 * 0.15,
                 sight_timer: (i % 8) as f32 * (SIGHT_INTERVAL / 8.0),
                 sees_player: false,
+                strafe: 0.0,
+                strafe_timer: 0.0,
             })
             .collect();
         Self {
@@ -651,6 +699,8 @@ impl World {
             }
         }
         let p = &mut self.player;
+        p.prev_dip = p.dip;
+        p.dip = p.dip_at(now - p.landed_at);
         p.yaw = (p.yaw + c.turn.x).rem_euclid(std::f32::consts::TAU);
         p.pitch = (p.pitch + c.turn.y).clamp(-1.55, 1.55);
         if let Some(slot) = c.select
@@ -687,6 +737,14 @@ impl World {
         } else {
             0.0
         };
+        if (sprint_target > 0.5) != p.sprinting {
+            p.sprinting = !p.sprinting;
+            if p.sprinting {
+                p.sprint_at = now;
+            } else {
+                p.sprint_ended_at = now;
+            }
+        }
         p.sprint += (sprint_target - p.sprint) * (dt * 10.0).min(1.0);
         // 정조준 — 재장전·달리기 중에는 풀린다. 조준하면 걸음이 느려진다
         let aim_target = if c.aim && p.reload <= 0.0 && sprint_target < 0.5 {
@@ -961,6 +1019,49 @@ impl World {
             .any(|b| b.ray(from, dir).is_some_and(|t| t < len - 0.05))
     }
 
+    /// 옆걸음을 고른다 (시선 확인과 같은 주기). 사거리 안에서 플레이어를 보고 있으면
+    /// 왼쪽·오른쪽·멈춤을 번갈아 고르고, 한 주기 안에 낭떠러지를 만나는 쪽으로는 가지 않는다.
+    fn choose_strafe(&mut self, i: usize, dist: f32) {
+        let now = self.time;
+        let e = &mut self.enemies[i];
+        if now < e.reload_until {
+            e.strafe_timer = 0.0; // 다 갈면 바로 새로 고른다
+            return;
+        }
+        if !e.sees_player || e.speed <= 0.0 || dist > e.attack_range * 0.7 {
+            e.strafe = 0.0;
+            return;
+        }
+        e.strafe_timer -= SIGHT_INTERVAL;
+        if e.strafe_timer <= 0.0 {
+            let roll = next_f32(&mut self.rng);
+            e.strafe = if roll < 0.35 {
+                1.0
+            } else if roll < 0.7 {
+                -1.0
+            } else {
+                0.0
+            };
+            e.strafe_timer = 0.6 + next_f32(&mut self.rng) * 0.9;
+        }
+        let e = &self.enemies[i];
+        if e.strafe != 0.0 {
+            let reach = e.speed * STRAFE_SPEED * SIGHT_INTERVAL + e.half() + 0.1;
+            let ahead = e.pos + e.left() * (e.strafe * reach) + Vec3::Z * STEP_HEIGHT;
+            let floor = ahead - Vec3::Z * (STEP_HEIGHT + STRAFE_DROP);
+            // 다른 적과 겹치는 쪽으로도 가지 않는다
+            let crowded = self.enemies.iter().enumerate().any(|(j, o)| {
+                j != i
+                    && o.alive()
+                    && (o.pos.z - e.pos.z).abs() < e.height
+                    && (o.pos - ahead).truncate().length() < o.half() + e.half()
+            });
+            if crowded || self.clear_line(ahead, floor) {
+                self.enemies[i].strafe = 0.0;
+            }
+        }
+    }
+
     fn step_enemies(&mut self, dt: f32) {
         let target = self.player.pos + Vec3::Z * (PLAYER_HEIGHT * 0.6);
         for i in 0..self.enemies.len() {
@@ -985,6 +1086,7 @@ impl World {
                 if sees {
                     e.alert = true;
                 }
+                self.choose_strafe(i, dist);
             }
 
             let e = &mut self.enemies[i];
@@ -999,6 +1101,13 @@ impl World {
                 let dir = flat.normalize_or_zero();
                 delta.x = dir.x * e.speed * dt;
                 delta.y = dir.y * e.speed * dt;
+                e.strafe = 0.0;
+            } else if self.time < e.reload_until {
+                e.strafe = 0.0; // 탄창을 가는 동안은 멈춘다 — 치고 들어갈 틈
+            } else if e.strafe != 0.0 {
+                let side = e.left() * (e.strafe * e.speed * STRAFE_SPEED * dt);
+                delta.x = side.x;
+                delta.y = side.y;
             }
             e.vel_z -= GRAVITY * dt;
             let half = e.half();
@@ -1016,6 +1125,9 @@ impl World {
             let e = &mut self.enemies[i];
             e.moving = (moved.pos - e.pos).truncate().length() > 1e-4;
             e.pos = moved.pos;
+            if !e.moving {
+                e.strafe = 0.0; // 벽에 막혔다 — 다음에 다시 고른다
+            }
             if moved.ground || moved.ceiling {
                 e.vel_z = 0.0;
             }
@@ -1040,6 +1152,7 @@ impl World {
                 if e.shots >= ENEMY_MAGAZINE {
                     e.shots = 0;
                     e.reload_until = self.time + ENEMY_RELOAD;
+                    e.strafe = 0.0;
                 }
                 let chance = e.accuracy * (1.0 - 0.5 * (dist / e.attack_range).min(1.0));
                 let damage = e.damage as i32;
@@ -1663,6 +1776,58 @@ mod tests {
         assert!(w.player.grapple_fly > 0.2, "30m 면 0.3초쯤 날아간다");
         run(&mut w, 5, Controls::default());
         assert!((w.player.pos.x - x).abs() < 0.05, "아직 끌려가지 않는다");
+    }
+
+    #[test]
+    fn enemies_sidestep_in_range_but_never_off_a_ledge() {
+        let mut spec = empty_spec();
+        let mut e = one_enemy([8.0, 0.0, 0.0]);
+        e.speed = 3.0;
+        e.attack_range = 15.0;
+        e.damage = 0;
+        e.health = 1000;
+        spec.enemies.push(e);
+        let mut w = World::from_spec(&spec, 5);
+        let (mut left, mut right, mut far) = (false, false, 0.0f32);
+        for _ in 0..1200 {
+            w.step(DT, &Controls::default());
+            let e = &w.enemies[0];
+            left |= e.strafe > 0.0;
+            right |= e.strafe < 0.0;
+            far = far.max(e.pos.y.abs());
+            assert!(
+                e.strafe == 0.0 || w.time >= e.reload_until,
+                "탄창을 가는 동안은 멈춘다"
+            );
+        }
+        assert!(left && right && far > 0.5, "{left} {right} {far}");
+
+        // 좁은 기둥 위의 적은 떨어지지 않는다
+        spec.blocks.push(block([8.0, 0.0, 1.5], [2.0, 2.0, 3.0]));
+        spec.enemies[0].pos = [8.0, 0.0, 3.0];
+        for seed in 0..8 {
+            let mut w = World::from_spec(&spec, seed);
+            run(&mut w, 1200, Controls::default());
+            assert!(w.enemies[0].pos.z > 2.9, "{}", w.enemies[0].pos);
+        }
+    }
+
+    #[test]
+    fn a_higher_fall_dips_the_view_deeper() {
+        let deepest = |height: f32| {
+            let mut spec = empty_spec();
+            spec.player.spawn = [0.0, 0.0, height];
+            let mut w = World::from_spec(&spec, 1);
+            let mut dip = 0.0f32;
+            for _ in 0..240 {
+                w.step(DT, &Controls::default());
+                dip = dip.max(w.player.dip);
+            }
+            assert_eq!(w.player.dip, 0.0, "제자리로 돌아온다");
+            dip
+        };
+        let (low, high) = (deepest(1.2), deepest(9.0));
+        assert!(low < 0.04 && high > 0.2, "{low} {high}");
     }
 
     #[test]

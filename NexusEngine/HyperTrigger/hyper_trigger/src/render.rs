@@ -372,7 +372,9 @@ fn viewmodel_frame(
         }
     }
     // 착지 → 점프 → 호버·낙하 → 달리기 → 걷기 → 대기
-    if let Some(f) = once("land", now - p.landed_at) {
+    // 착지는 세게 떨어질수록 느리게 (최대 1.8배 길게)
+    let since_land = (now - p.landed_at) / (1.0 + 0.8 * p.land_strength());
+    if let Some(f) = once("land", since_land) {
         return f;
     }
     if let Some(f) =
@@ -391,9 +393,16 @@ fn viewmodel_frame(
     {
         return f;
     }
-    if p.sprint > 0.5
-        && let Some(f) = looped("sprint", now)
-    {
+    // 달리기 — 들어가기 → 되풀이, 멈추면 나오기
+    if p.sprinting {
+        let since = now - p.sprint_at;
+        if let Some(f) = once("sprint_in", since) {
+            return f;
+        }
+        if let Some(f) = looped("sprint", since - duration("sprint_in").unwrap_or(0.0)) {
+            return f;
+        }
+    } else if let Some(f) = once("sprint_out", now - p.sprint_ended_at) {
         return f;
     }
     let walking = p.on_ground && Vec3::new(p.vel.x, p.vel.y, 0.0).length() > 0.5;
@@ -720,6 +729,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
                         alerted_at: e.alerted_at,
                         reload_until: e.reload_until,
                         chasing: e.alert,
+                        strafe: e.strafe,
                     },
                 );
                 let at = joints.len() as u32;
@@ -886,7 +896,14 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     // 손잡이 자리 — 허리 사격은 화면 오른쪽 아래(긴 총은 개머리가 눈 뒤로 빠져 화면 밖이 된다).
     // 정조준하면 총의 조준선 소켓(sight)이 시선 한가운데에 온다 — 소켓이 없으면 총의 가장 높은 곳이 시선 바로 아래.
     let a = w.player.aim.clamp(0.0, 1.0);
-    let hip = f.camera.pos + right * 0.17 - up * 0.2 + fwd * 0.36;
+    // 권총은 짧아서 더 내밀고 올려야 쥔 손이 보인다. 긴 총을 그만큼 내밀면 개머리가 화면을 가린다
+    let (down, ahead) = if style == crate::spec::ReloadStyle::Pistol {
+        (0.15, 0.44)
+    } else {
+        (0.165, 0.38)
+    };
+    // 착지 충격 — 눈이 내려앉는 만큼 총도 조금 더 처진다
+    let hip = f.camera.pos + right * 0.17 - up * (down + w.player.dip * 0.25) + fwd * ahead;
     let aimed = match socket("sight") {
         // 총 공간 (앞 x, 왼쪽 y, 위 z) → 조준선이 눈 앞 `relief` m 에 오게. 손잡이는 눈보다 0.2m 앞 이상
         Some(s) => {
@@ -1257,6 +1274,7 @@ mod tests {
             "grapple_release" => Some(0.3),
             "dodge_left" | "dodge_right" | "dodge_back" => Some(0.22),
             "jump" | "air_jump" => Some(0.3),
+            "sprint_in" | "sprint_out" => Some(0.15),
             "land" => Some(0.25),
             "hover" => Some(1.0),
             "fall" => Some(0.8),
@@ -1333,8 +1351,22 @@ mod tests {
         assert_eq!(at(&p, ReloadStyle::Mag).0, Some("fall"));
         let mut p = fresh.clone();
         p.on_ground = true;
-        p.sprint = 1.0;
+        p.sprinting = true;
+        p.sprint_at = 4.9;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("sprint_in"));
+        p.sprint_at = 4.0;
         assert_eq!(at(&p, ReloadStyle::Mag).0, Some("sprint"));
+        p.sprinting = false;
+        p.sprint_ended_at = 4.9;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("sprint_out"));
+
+        // 세게 떨어지면 착지 동작이 길어진다
+        let mut p = fresh.clone();
+        p.landed_at = 4.7;
+        p.land_speed = 5.0;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("idle"));
+        p.land_speed = 30.0;
+        assert_eq!(at(&p, ReloadStyle::Mag).0, Some("land"));
     }
 
     #[test]

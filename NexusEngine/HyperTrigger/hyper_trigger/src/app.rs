@@ -718,7 +718,10 @@ impl HyperApp {
     fn frame_camera(&self, alpha: f32) -> Camera3d {
         let mut cam = match (self.mode, &self.world) {
             (Some(Mode::Play), Some(w)) => Camera3d {
-                pos: w.player.prev_pos.lerp(w.player.pos, alpha) + Vec3::Z * EYE_HEIGHT,
+                pos: w.player.prev_pos.lerp(w.player.pos, alpha)
+                    + Vec3::Z
+                        * (EYE_HEIGHT
+                            - (w.player.prev_dip + (w.player.dip - w.player.prev_dip) * alpha)),
                 yaw: w.player.yaw,
                 pitch: w.player.view_pitch(),
                 // 정조준 — 시야를 당긴다 (저격은 크게)
