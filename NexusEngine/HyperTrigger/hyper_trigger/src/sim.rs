@@ -14,6 +14,7 @@
 //! 물리 엔진(Rapier 등)을 쓰지 않은 이유: 지금 지형이 상자뿐이라 축별 밀어내기로 충분하고, 결정적이다.
 //! 경사면·메쉬 지형이 들어오면 그때 바꾼다.
 
+pub mod parkour;
 pub mod place;
 mod shots;
 
@@ -277,6 +278,8 @@ pub struct Player {
     /// 착지 충격으로 눈이 내려앉은 깊이 (m)와 앞 tick 의 값 (화면 보간용).
     pub dip: f32,
     pub prev_dip: f32,
+    /// 난간·벽 타기 (`sim/parkour.rs`).
+    pub parkour: parkour::Parkour,
     /// 바꾸기 전 무기 — 넣기 동작 동안 그 총을 그린다 (`equip_at` = 바꾼 시각).
     pub prev_weapon: usize,
 }
@@ -571,6 +574,7 @@ impl World {
             land_speed: 0.0,
             dip: 0.0,
             prev_dip: 0.0,
+            parkour: parkour::Parkour::new(p.moves.climb_height),
             prev_weapon: 0,
         };
         let enemies = spec
@@ -786,6 +790,26 @@ impl World {
             p.equip_at = now;
         }
 
+        if !self.step_mantle(dt, c) {
+            self.step_movement(dt, c);
+        }
+        self.step_lean(dt);
+        if self.state != State::Playing {
+            return;
+        }
+        self.step_weapon(dt, c);
+    }
+
+    /// 걷기·달리기·점프·호버·그래플·벽 타기로 몸을 옮긴다.
+    fn step_movement(&mut self, dt: f32, c: &Controls) {
+        let now = self.time;
+        // 벽 차기 — 그 점프는 공중 점프로 이어지지 않는다
+        let mut c = *c;
+        if self.step_wall_kick(&c) {
+            c.jump = false;
+            c.jump_pressed = false;
+        }
+        let p = &mut self.player;
         // 걷기 — 땅에서는 바로 그 속도, 공중에서는 조금씩만 바꾼다
         let (sy, cy) = p.yaw.sin_cos();
         let fwd = Vec3::new(cy, sy, 0.0);
@@ -819,11 +843,12 @@ impl World {
         }
         p.sprint += (sprint_target - p.sprint) * (dt * 10.0).min(1.0);
         // 정조준 — 재장전·달리기 중에는 풀린다. 조준하면 걸음이 느려진다
-        let aim_target = if c.aim && p.reload <= 0.0 && sprint_target < 0.5 {
-            1.0
-        } else {
-            0.0
-        };
+        let aim_target =
+            if c.aim && !p.parkour.hands_busy() && p.reload <= 0.0 && sprint_target < 0.5 {
+                1.0
+            } else {
+                0.0
+            };
         p.aim += (aim_target - p.aim) * (dt * 12.0).min(1.0);
         let speed = p.speed + (m.sprint_speed.max(p.speed) - p.speed) * p.sprint;
         let wish = (fwd * walk.x + left * walk.y) * speed * (1.0 - 0.45 * p.aim);
@@ -883,6 +908,7 @@ impl World {
             && p.grapple.is_none()
             && p.vel.z <= 0.5
             && p.hover_fuel > 0.0
+            && p.parkour.hold.is_none()
             && m.hover_seconds > 0.0;
         if p.hovering {
             p.hover_fuel = (p.hover_fuel - dt).max(0.0);
@@ -914,6 +940,8 @@ impl World {
             p.vel.z -= GRAVITY * 0.35 * dt;
         }
 
+        self.step_hold(dt, &c);
+        let p = &mut self.player;
         let delta = p.vel * dt;
         let was_grounded = p.on_ground;
         let moved = move_body(
@@ -944,9 +972,19 @@ impl World {
             p.health = 0;
             self.state = State::Lost;
             self.say(String::from("추락했다"));
-            return;
         }
+    }
 
+    /// 재장전과 쏘기.
+    fn step_weapon(&mut self, dt: f32, c: &Controls) {
+        let now = self.time;
+        let p = &mut self.player;
+        // 벽·난간을 잡은 동안은 새로 쏘거나 재장전하지 못한다
+        let mut c = *c;
+        if p.parkour.hands_busy() {
+            c.fire = false;
+            c.reload = false;
+        }
         // 재장전 — 탄창이 있는 무기만. 끝나면 가득
         let magazine = self.weapons.get(p.weapon).map_or(0, |w| w.magazine);
         let ammo = p.ammo.get(p.weapon).copied().unwrap_or(0);

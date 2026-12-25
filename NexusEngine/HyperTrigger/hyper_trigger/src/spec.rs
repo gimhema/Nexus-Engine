@@ -214,10 +214,16 @@ pub struct MoveSpec {
     pub hover_seconds: f32,
     /// 그래플 사거리 (m, E — 조준한 벽·천장에 갈고리를 걸고 끌려간다). 0 이면 없음.
     pub grapple_range: f32,
+    /// 난간 오르기 높이 (m, 공중에서 벽에 닿으면 윗면으로 올라선다 — 낮으면 뛰어넘는다, 보통 2). 0 이면 없음.
+    pub mantle_height: f32,
+    /// 벽 오르기 높이 (m, 벽을 보고 앞 + Space 를 누르고 있으면 타고 오른다, 보통 2). 0 이면 없음.
+    pub climb_height: f32,
+    /// 벽 달리기 시간 (초, 달리며 뛰어 옆 벽에 붙으면 벽을 따라 달린다, 보통 1.2). 0 이면 없음.
+    pub wall_run_seconds: f32,
 }
 
 impl MoveSpec {
-    /// 걷기 속도에 맞춘 기본값 — 예전 파일(이동 능력이 없던 형식)을 읽을 때. 호버·그래플은 없다.
+    /// 걷기 속도에 맞춘 기본값 — 예전 파일(이동 능력이 없던 형식)을 읽을 때. 호버·그래플·벽 타기는 없다(난간 오르기는 있다).
     #[must_use]
     pub fn basic(move_speed: f32) -> Self {
         Self {
@@ -227,6 +233,9 @@ impl MoveSpec {
             air_jumps: 1,
             hover_seconds: 0.0,
             grapple_range: 0.0,
+            mantle_height: 2.0,
+            climb_height: 0.0,
+            wall_run_seconds: 0.0,
         }
     }
 
@@ -236,6 +245,8 @@ impl MoveSpec {
         Self {
             hover_seconds: 1.5,
             grapple_range: 35.0,
+            climb_height: 2.0,
+            wall_run_seconds: 1.2,
             ..Self::basic(move_speed)
         }
     }
@@ -813,6 +824,9 @@ impl GameSpec {
         m.air_jumps = m.air_jumps.min(5);
         m.hover_seconds = finite(m.hover_seconds, 0.0).clamp(0.0, 30.0);
         m.grapple_range = finite(m.grapple_range, 0.0).clamp(0.0, 200.0);
+        m.mantle_height = finite(m.mantle_height, 0.0).clamp(0.0, 4.0);
+        m.climb_height = finite(m.climb_height, 0.0).clamp(0.0, 30.0);
+        m.wall_run_seconds = finite(m.wall_run_seconds, 0.0).clamp(0.0, 10.0);
         for w in &mut self.weapons {
             w.fire_rate = finite(w.fire_rate, 2.0).clamp(0.1, 30.0);
             w.range = finite(w.range, 50.0).clamp(1.0, 2.0 * WORLD_LIMIT);
@@ -911,6 +925,28 @@ fn upgrade(value: &mut serde_json::Value) {
             "moves".into(),
             serde_json::to_value(MoveSpec::basic(speed)).unwrap_or_default(),
         );
+    }
+    // 파쿠르 (2026-12-25 추가) — 그래플까지 켠 게임은 벽 타기도, 아니면 난간 오르기만
+    if let Some(moves) = value
+        .pointer_mut("/player/moves")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let all = moves
+            .get("grapple_range")
+            .and_then(serde_json::Value::as_f64)
+            .is_some_and(|r| r > 0.0);
+        let from = if all {
+            MoveSpec::all(6.0)
+        } else {
+            MoveSpec::basic(6.0)
+        };
+        for (key, v) in [
+            ("mantle_height", from.mantle_height),
+            ("climb_height", from.climb_height),
+            ("wall_run_seconds", from.wall_run_seconds),
+        ] {
+            moves.entry(key).or_insert_with(|| serde_json::json!(v));
+        }
     }
     // 소품 (2026-12-21 추가)
     if let Some(root) = value.as_object_mut() {
@@ -1111,6 +1147,15 @@ mod tests {
             GameSpec::starter().player.moves.grapple_range > 0.0,
             "시작 게임은 다 켠다"
         );
+        assert!(m.mantle_height > 0.0 && m.climb_height == 0.0);
+        // 파쿠르 전에 만든, 능력을 다 켠 게임은 벽 타기도 얻는다
+        let mut value = serde_json::to_value(GameSpec::starter()).unwrap();
+        let moves = value["player"]["moves"].as_object_mut().unwrap();
+        for k in ["mantle_height", "climb_height", "wall_run_seconds"] {
+            moves.remove(k);
+        }
+        let (spec, _) = GameSpec::from_json(&value.to_string()).unwrap();
+        assert_eq!(spec.player.moves, MoveSpec::all(6.0));
 
         let mut spec = GameSpec::starter();
         spec.player.moves.air_jumps = 99;

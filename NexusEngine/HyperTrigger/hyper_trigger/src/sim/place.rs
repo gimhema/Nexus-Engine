@@ -47,6 +47,8 @@ pub struct Interact {
 pub struct Region {
     pub name: String,
     pub bounds: Aabb,
+    /// 대기실이어도 이 안에서는 총과 손을 그린다 (쏘지는 못한다) — 훈련장.
+    pub show_hands: bool,
 }
 
 /// 적 무리 하나 — `World::enemies` 의 이어진 구간을 가진다.
@@ -250,6 +252,15 @@ impl World {
     }
 
     /// 한 tick 의 맵 규칙 — 가장자리, 출구, 지역 이름, 거점.
+    /// 1인칭 총과 손을 그리는가 — 대기실에서는 감추고, 훈련장 구역에서만 보인다.
+    #[must_use]
+    pub fn hands_visible(&self) -> bool {
+        !self.place.peaceful
+            || self
+                .region
+                .is_some_and(|i| self.place.regions[i].show_hands)
+    }
+
     pub(super) fn step_place(&mut self) {
         if !self.place.open {
             return;
@@ -282,7 +293,13 @@ impl World {
             .iter()
             .position(|r| feet.cmpge(r.bounds.min).all() && feet.cmple(r.bounds.max).all());
         if region != self.region {
+            let shown = self.hands_visible();
             self.region = region;
+            if !shown && self.hands_visible() {
+                // 막 보이기 시작하면 꺼내는 동작부터
+                self.player.prev_weapon = self.player.weapon;
+                self.player.equip_at = self.time - super::SWITCH_TIME * 0.5;
+            }
             if let Some(i) = region {
                 let name = self.place.regions[i].name.clone();
                 self.say(format!("{name} 진입"));

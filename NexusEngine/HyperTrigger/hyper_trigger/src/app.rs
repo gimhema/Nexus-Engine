@@ -27,7 +27,7 @@
 //! | `HT_TURN=<도>` | 플레이 시작 시 시점을 이만큼 돌린다 (+ 가 왼쪽) |
 //! | `HT_FIRE=1` · `HT_AIM=1` | 플레이 중 계속 쏜다 · 계속 정조준 |
 //! | `HT_WEAPON=3` | 플레이 시작에 그 번호의 무기를 든다 |
-//! | `HT_SPRINT=1` · `HT_GRAPPLE=1` | 계속 앞으로 달린다 · 플레이 시작에 그래플을 한 번 건다 |
+//! | `HT_SPRINT=1` · `HT_JUMP=1` · `HT_GRAPPLE=1` | 계속 앞으로 달린다 · 점프를 누르고 있는다 · 플레이 시작에 그래플을 한 번 건다 |
 //! | `HT_MAP=<맵>` · `HT_SPAWN=<스폰>` · `HT_AT=x,y,방향` | 월드맵 프로젝트에서 여는 맵 · 스폰 · 세울 자리(도) |
 //! | `HT_SCREENSHOT=out.png` · `HT_SCREENSHOT_FRAME=30` | 그 프레임을 PNG 로 저장하고 끝낸다 |
 //! | `HT_PERF=1` · `HT_PERF_LOG=perf.csv` | 성능 표시를 켜고 시작 · 1초마다 CSV 한 줄 (저사양 기계 측정용) |
@@ -207,6 +207,8 @@ pub struct HyperApp {
     /// `HT_SPRINT` — 플레이 중 늘 앞으로 달린다 · `HT_GRAPPLE` — 플레이를 시작하면 그래플을 한 번 건다 (창 없이 확인용).
     auto_sprint: bool,
     auto_grapple: bool,
+    /// `HT_JUMP` — 플레이 중 점프를 누르고 있는다 (창 없이 벽 타기 확인용).
+    auto_jump: bool,
     /// 굽는 중인 일.
     baking: Option<BakeJob>,
     /// 올려 둔 구운 지형과 그 입력 열쇠.
@@ -297,6 +299,7 @@ impl HyperApp {
         app.auto_aim = std::env::var_os("HT_AIM").is_some();
         app.auto_sprint = std::env::var_os("HT_SPRINT").is_some();
         app.auto_grapple = std::env::var_os("HT_GRAPPLE").is_some();
+        app.auto_jump = std::env::var_os("HT_JUMP").is_some();
         if let Some(saved) = Settings::load() {
             app.settings = saved;
             app.settings_saved = true;
@@ -1673,6 +1676,16 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         );
         label(at, egui::Align2::CENTER_CENTER, &line, 18.0 * px, text);
     }
+    // 벽에 붙어 있으면 다음에 할 수 있는 것
+    if w.player.parkour.hold.is_some() {
+        label(
+            c + egui::vec2(0.0, 60.0) * px,
+            egui::Align2::CENTER_CENTER,
+            "Space  벽 차기",
+            15.0 * px,
+            egui::Color32::from_rgb(170, 210, 240),
+        );
+    }
     // 그래플 — 사거리 안에 걸 곳이 있으면 조준점 둘레에 고리
     if w.grapple_target().is_some() {
         painter.circle_stroke(
@@ -2025,7 +2038,7 @@ impl App for HyperApp {
                         },
                         axis(KeyCode::KeyA, KeyCode::KeyD),
                     ),
-                    jump: key(KeyCode::Space),
+                    jump: key(KeyCode::Space) || self.auto_jump,
                     jump_pressed: pressed(KeyCode::Space),
                     sprint: key(KeyCode::ShiftLeft) || key(KeyCode::ShiftRight) || self.auto_sprint,
                     dodge: pressed(KeyCode::ControlLeft) || pressed(KeyCode::KeyC),
@@ -2111,6 +2124,13 @@ impl App for HyperApp {
                     world,
                     spec: self.level.as_ref().map_or(&project.spec, |l| &l.spec),
                     camera: &self.view_cam,
+                    roll: match &self.world {
+                        Some(w) if self.mode == Some(Mode::Play) => {
+                            let k = &w.player.parkour;
+                            k.prev_roll + (k.roll - k.prev_roll) * alpha
+                        }
+                        _ => 0.0,
+                    },
                     playing: self.mode == Some(Mode::Play),
                     alpha,
                     viewport: self.viewport,

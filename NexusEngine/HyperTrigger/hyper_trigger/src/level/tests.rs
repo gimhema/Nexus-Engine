@@ -99,6 +99,145 @@ fn the_gates_lead_there_and_back() {
     assert_eq!(back, (String::from("lobby"), String::from("from_zone")));
 }
 
+/// 실제 맵의 벽 — 검문소 벽(3m, 갓돌)은 타고 올라서고, 폐공장 벽(8m)은 중간까지만 오른다.
+#[test]
+fn walls_on_the_map_can_be_climbed() {
+    let (set, base) = open();
+    let l = set.load("wasteland", "", &base).unwrap();
+    let t = l.place.terrain.clone().unwrap();
+    for (x, y, tall, stands) in [(11.0, -82.0, 3.0, true), (87.0, -46.0, 8.0, false)] {
+        let mut w = World::from_spec(&l.spec, 1).with_place(l.place.clone());
+        w.enemies.iter_mut().for_each(|e| e.health = 0);
+        let floor = t.height_at(x, y).unwrap();
+        w.player.pos = Vec3::new(x, y, floor + 0.05);
+        w.player.yaw = std::f32::consts::FRAC_PI_2;
+        let (mut climbed, mut top, mut stood) = (false, 0.0f32, false);
+        for i in 0..150 {
+            w.step(
+                1.0 / 60.0,
+                &Controls {
+                    walk: Vec2::X,
+                    // 달려가서 벽 앞에서 뛴다
+                    jump: i > 20,
+                    sprint: true,
+                    ..Controls::default()
+                },
+            );
+            climbed |= w.player.parkour.hold == Some(crate::sim::parkour::Hold::Climb);
+            let up = w.player.pos.z - floor;
+            top = top.max(up);
+            stood |= w.player.on_ground && up > tall - 0.3;
+        }
+        println!("{x},{y}: 오른 높이 {top}");
+        assert!(
+            climbed && stood == stands,
+            "{x},{y} {climbed} {stood} {top}"
+        );
+        assert!(stands || (2.0..tall - 1.0).contains(&top), "{top}");
+    }
+}
+
+/// 훈련장의 한 구간을 사람처럼 지나간다 — 공중 점프·호버 없이. `kick` 은 그 y 를 지나며 벽을 찬다.
+fn run_hall(
+    from: [f32; 3],
+    yaw: f32,
+    jump_at: f32,
+    kick: Option<f32>,
+    ticks: usize,
+) -> (World, f32) {
+    let (set, mut base) = open();
+    base.player.moves.air_jumps = 0;
+    base.player.moves.hover_seconds = 0.0;
+    let l = set.load("lobby", "training", &base).unwrap();
+    let mut w = World::from_spec(&l.spec, 1).with_place(l.place);
+    w.player.pos = Vec3::from(from);
+    w.player.yaw = yaw.to_radians();
+    let dir = Vec3::new(w.player.yaw.cos(), w.player.yaw.sin(), 0.0);
+    let start = w.player.pos;
+    let (mut top, mut kicked) = (0.0f32, false);
+    for _ in 0..ticks {
+        let gone = (w.player.pos - start).dot(dir);
+        let hit = kick.is_some_and(|at| gone > at) && !kicked;
+        kicked |= hit;
+        w.step(
+            1.0 / 60.0,
+            &Controls {
+                walk: Vec2::X,
+                sprint: true,
+                jump: gone > jump_at && !kicked,
+                jump_pressed: hit,
+                ..Controls::default()
+            },
+        );
+        top = top.max(w.player.pos.z);
+        if w.player.on_ground && gone > jump_at + 6.0 && w.player.pos.z > 4.4 {
+            break;
+        }
+    }
+    (w, top)
+}
+
+#[test]
+fn every_part_of_the_parkour_hall_can_be_done() {
+    // 난간 셋과 벽 오르기 — 꼭대기에 선다
+    for (x, y, tall) in [(6.7, -20.0, 1.5), (11.0, -20.0, 2.0), (15.0, -20.0, 2.7)] {
+        let (_, top) = run_hall([x, y, 0.0], -90.0, 1.0, None, 60);
+        assert!((top - tall).abs() < 0.95 && top >= tall, "{tall}: {top}");
+    }
+    let (_, top) = run_hall([-13.0, -35.0, 0.0], -90.0, 2.0, None, 110);
+    assert!(top >= 4.5, "벽 오르기 {top}");
+    // 벽 달리기 — 서쪽 벽(남쪽으로 달리면 오른쪽)으로 12m
+    let (w, _) = run_hall([-17.4, -40.0, 4.5], -91.0, 5.0, None, 170);
+    assert!(
+        w.player.pos.y < -58.0 && w.player.pos.z > 4.4,
+        "벽 달리기 {}",
+        w.player.pos
+    );
+    // 벽 차기 — 동쪽 벽을 달리다 차고, 맞은편 판을 달려 18m
+    let (w, _) = run_hall([17.4, -65.0, 4.5], 89.0, 6.0, Some(16.0), 260);
+    assert!(
+        w.player.pos.y > -40.0 && w.player.pos.z > 4.4,
+        "벽 차기 {}",
+        w.player.pos
+    );
+    // 기술 없이는 안 된다 — 벽에서 먼 채로 뛰거나, 차지 않으면 바닥으로 떨어진다
+    let (w, _) = run_hall([-12.0, -40.0, 4.5], -90.0, 5.0, None, 170);
+    assert!(w.player.pos.z < 1.0, "그냥 뛰기 {}", w.player.pos);
+    let (w, _) = run_hall([17.4, -65.0, 4.5], 89.0, 6.0, None, 260);
+    assert!(w.player.pos.z < 1.0, "차지 않기 {}", w.player.pos);
+}
+
+/// 대기실에서는 총을 감추고, 훈련장에 들어가면 보인다 — 그래도 쏘지는 못한다.
+#[test]
+fn hands_show_only_inside_the_parkour_hall() {
+    let (set, base) = open();
+    let l = set.load("lobby", "from_zone", &base).unwrap();
+    let mut w = World::from_spec(&l.spec, 1).with_place(l.place);
+    let fire = Controls {
+        fire: true,
+        ..Controls::default()
+    };
+    let ammo = w.player.ammo[0];
+    w.step(1.0 / 60.0, &fire);
+    assert!(!w.hands_visible());
+    // 연습 구간들과 그 사이, 고가 코스 위
+    for p in [
+        [0.0, -17.0, 0.0],
+        [-12.0, -27.0, 0.0],
+        [-12.0, -42.0, 4.5],
+        [0.0, -62.0, 4.5],
+        [13.0, -33.0, 6.0],
+    ] {
+        w.player.pos = Vec3::from(p);
+        w.step(1.0 / 60.0, &fire);
+        assert!(w.hands_visible(), "{p:?}");
+    }
+    assert_eq!(w.player.ammo[0], ammo);
+    w.player.pos = Vec3::new(0.0, -8.0, 0.0);
+    w.step(1.0 / 60.0, &fire);
+    assert!(!w.hands_visible());
+}
+
 // ── 생성기 ──────────────────────────────────────────────
 
 const SAND: [f32; 3] = [0.80, 0.60, 0.38];
@@ -753,6 +892,225 @@ fn wasteland() -> Map {
     b.map
 }
 
+/// 대기실 남쪽에 붙인 파쿠르 훈련장 — 동작별 연습 자리와, 모두 잇는 높이 4.5m 의 한 바퀴 코스.
+///
+/// 떨어져도 바닥(z = 0)이라 바로 다시 할 수 있다. 바깥벽 16m 는 가장 높은 발판(6m)에서도 넘지 못한다.
+fn add_parkour_hall(map: &mut Map) {
+    assert!(map.blocks.iter().all(|b| b.id != "hall_floor"), "이미 있음");
+    const WALL: [f32; 3] = [0.40, 0.45, 0.53];
+    const FLOOR: [f32; 3] = [0.24, 0.27, 0.32];
+    const DECK: [f32; 3] = [0.34, 0.39, 0.46];
+    const VAULT: [f32; 3] = [0.95, 0.70, 0.15];
+    const MANTLE: [f32; 3] = [0.85, 0.48, 0.18];
+    const CLIMB: [f32; 3] = [0.22, 0.68, 0.80];
+    const RUN: [f32; 3] = [0.30, 0.68, 0.42];
+    const TOP: f32 = 16.0;
+
+    map.size = [60.0, 164.0];
+    let mut put = |id: &str, lo: [f32; 3], hi: [f32; 3], color: [f32; 3]| {
+        let of = |k: fn(f32, f32) -> f32| [k(lo[0], hi[0]), k(lo[1], hi[1]), k(lo[2], hi[2])];
+        map.blocks.push(BlockSpec {
+            id: id.to_owned(),
+            center: of(|a, b| (a + b) * 0.5),
+            size: of(|a, b| b - a),
+            color,
+            extra: Default::default(),
+        });
+    };
+    // 입구 — 대기실 남쪽 벽에 낸 문
+    put("hall_door_w", [-19.0, -15.0, 0.0], [-3.0, -14.0, TOP], WALL);
+    put("hall_door_e", [3.0, -15.0, 0.0], [19.0, -14.0, TOP], WALL);
+    put("hall_door_top", [-3.0, -15.0, 4.6], [3.0, -14.0, TOP], WALL);
+    put(
+        "hall_frame_w",
+        [-3.6, -15.3, 0.0],
+        [-3.0, -13.8, 5.2],
+        MANTLE,
+    );
+    put("hall_frame_e", [3.0, -15.3, 0.0], [3.6, -13.8, 5.2], MANTLE);
+    put(
+        "hall_frame_top",
+        [-3.0, -15.3, 4.6],
+        [3.0, -13.8, 5.2],
+        MANTLE,
+    );
+
+    put(
+        "hall_floor",
+        [-18.0, -79.0, -1.0],
+        [18.0, -14.0, 0.0],
+        FLOOR,
+    );
+    put("hall_strip", [-1.5, -56.0, 0.0], [1.5, -16.0, 0.04], CLIMB);
+    put("hall_wall_s", [-19.0, -80.0, 0.0], [19.0, -79.0, TOP], WALL);
+    // 초록 벽 = 달리는 벽
+    put(
+        "hall_wall_w1",
+        [-19.0, -46.0, 0.0],
+        [-18.0, -15.0, TOP],
+        WALL,
+    );
+    put(
+        "hall_wall_w_run",
+        [-19.0, -58.0, 0.0],
+        [-18.0, -46.0, TOP],
+        RUN,
+    );
+    put(
+        "hall_wall_w2",
+        [-19.0, -79.0, 0.0],
+        [-18.0, -58.0, TOP],
+        WALL,
+    );
+    put("hall_wall_e1", [18.0, -40.0, 0.0], [19.0, -15.0, TOP], WALL);
+    put(
+        "hall_wall_e_run",
+        [18.0, -58.0, 0.0],
+        [19.0, -40.0, TOP],
+        RUN,
+    );
+    put("hall_wall_e2", [18.0, -79.0, 0.0], [19.0, -58.0, TOP], WALL);
+
+    // ① 뛰어넘기 — 0.6 · 0.9 · 1.1m
+    put("vault_06", [-17.0, -21.3, 0.0], [-8.0, -21.0, 0.6], VAULT);
+    put("vault_09", [-17.0, -25.3, 0.0], [-8.0, -25.0, 0.9], VAULT);
+    put("vault_11", [-17.0, -30.6, 0.0], [-8.0, -29.0, 1.05], VAULT);
+    // ② 난간 오르기 — 1.5 · 2.0 · 2.7m
+    put("mantle_15", [5.0, -27.0, 0.0], [8.5, -23.0, 1.5], MANTLE);
+    put("mantle_20", [9.2, -27.0, 0.0], [12.7, -23.0, 2.0], MANTLE);
+    put("mantle_27", [13.4, -27.0, 0.0], [16.9, -23.0, 2.7], MANTLE);
+    // ③ 벽 오르기 — 4.5m, 옆은 쉬운 길(3.2m → 4.5m)
+    put("climb_45", [-18.0, -46.0, 0.0], [-9.0, -39.0, 4.5], CLIMB);
+    put("climb_32", [-9.0, -46.0, 0.0], [-5.0, -39.0, 3.2], DECK);
+
+    // ④ 벽 달리기 — 12m 틈을 서쪽 초록 벽으로
+    put("deck_sw", [-18.0, -66.0, 3.9], [-9.0, -58.0, 4.5], DECK);
+    put(
+        "deck_sw_leg",
+        [-14.5, -63.0, 0.0],
+        [-12.5, -61.0, 3.9],
+        WALL,
+    );
+    // 다리 — 뛰어넘기 둘
+    put("bridge", [-9.0, -65.0, 3.9], [9.0, -60.0, 4.5], DECK);
+    put(
+        "bridge_rail_1",
+        [-4.0, -65.0, 4.5],
+        [-3.7, -60.0, 5.4],
+        VAULT,
+    );
+    put("bridge_rail_2", [3.0, -65.0, 4.5], [4.2, -60.0, 5.5], VAULT);
+    put("deck_se", [9.0, -66.0, 3.9], [18.0, -58.0, 4.5], DECK);
+    put("deck_se_leg", [12.5, -63.0, 0.0], [14.5, -61.0, 3.9], WALL);
+    // ⑤ 벽 차기 — 동쪽 벽을 달리다 차고 맞은편 판으로, 18m 틈
+    put("kick_panel", [14.0, -53.0, 2.5], [14.5, -39.0, 10.5], RUN);
+    put(
+        "kick_panel_leg",
+        [13.6, -47.0, 0.0],
+        [14.0, -45.0, 10.0],
+        WALL,
+    );
+    put("deck_ne", [9.0, -40.0, 3.9], [18.0, -35.0, 4.5], DECK);
+    put("deck_ne_leg", [12.5, -38.5, 0.0], [14.5, -36.5, 3.9], WALL);
+    // 도착 — 1.5m 더 올라선다
+    put("goal", [9.0, -35.0, 0.0], [18.0, -31.0, 6.0], MANTLE);
+    put("goal_mark", [16.6, -34.2, 6.0], [17.4, -33.4, 8.4], VAULT);
+
+    map.blocks.retain(|b| b.id != "wall_south");
+
+    for (id, pos, color, radius) in [
+        ("hall_l1", [-12.0, -25.0, 6.5], [1.0, 0.85, 0.6], 17.0),
+        ("hall_l2", [11.0, -21.0, 6.5], [1.0, 0.85, 0.6], 17.0),
+        ("hall_l3", [-12.0, -37.0, 8.0], [0.6, 0.9, 1.0], 16.0),
+        ("hall_l4", [-12.0, -53.0, 9.0], [0.7, 1.0, 0.8], 17.0),
+        ("hall_l5", [0.0, -69.0, 9.0], [0.9, 0.95, 1.0], 20.0),
+        ("hall_l6", [10.0, -50.0, 9.0], [0.7, 1.0, 0.8], 17.0),
+        ("hall_l7", [13.0, -34.0, 10.0], [1.0, 0.7, 0.35], 15.0),
+        ("hall_l8", [0.0, -34.0, 9.0], [0.9, 0.95, 1.0], 18.0),
+    ] {
+        map.lights.push(LightSpec {
+            id: id.to_owned(),
+            pos,
+            color,
+            radius,
+            intensity: 1.6,
+            extra: Default::default(),
+        });
+    }
+    // 들어서면 기록 창에 이름이 뜬다 — 좁은 자리부터 (먼저 맞는 것을 쓴다)
+    for (id, name, lo, hi) in [
+        (
+            "hall_r1",
+            "① 뛰어넘기",
+            [-18.0, -33.0, -1.0],
+            [-6.0, -18.0, 4.0],
+        ),
+        (
+            "hall_r2",
+            "② 난간 오르기",
+            [4.0, -29.0, -1.0],
+            [18.0, -18.0, 6.0],
+        ),
+        (
+            "hall_r3",
+            "③ 벽 오르기",
+            [-18.0, -46.0, -1.0],
+            [-4.0, -35.0, 9.0],
+        ),
+        (
+            "hall_r4",
+            "④ 벽 달리기",
+            [-18.0, -66.0, 3.0],
+            [-9.0, -46.0, 9.0],
+        ),
+        (
+            "hall_r5",
+            "⑤ 벽 차기",
+            [9.0, -66.0, 3.0],
+            [18.0, -40.0, 9.0],
+        ),
+        (
+            "hall_r6",
+            "코스 완주",
+            [9.0, -35.0, 5.8],
+            [18.0, -31.0, 9.0],
+        ),
+        (
+            "hall_r0",
+            "파쿠르 훈련장",
+            [-18.0, -79.0, -1.0],
+            [18.0, -15.0, 12.0],
+        ),
+    ] {
+        map.regions.push(RegionSpec {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            center: std::array::from_fn(|i| (lo[i] + hi[i]) * 0.5),
+            size: std::array::from_fn(|i| hi[i] - lo[i]),
+            // 대기실이지만 여기서는 손 동작을 본다
+            extra: [(String::from("show_hands"), true.into())]
+                .into_iter()
+                .collect(),
+        });
+    }
+    map.spawns.push(SpawnSpec {
+        id: String::from("training"),
+        pos: [0.0, -17.5, 0.05],
+        yaw_deg: -90.0,
+        extra: Default::default(),
+    });
+}
+
+/// 이미 있는 대기실에 훈련장을 붙인다 (다시 돌리면 거절).
+#[test]
+#[ignore = "대기실에 훈련장을 새로 붙일 때만"]
+fn extend_lobby_with_parkour_hall() {
+    let path = frontier().join("worlds/lobby").join(MAP_FILE);
+    let mut map = Map::from_parts(&read(&path).unwrap(), None, None).unwrap();
+    add_parkour_hall(&mut map);
+    std::fs::write(&path, map.to_parts().unwrap().json).unwrap();
+}
+
 /// 샘플 「개척지」를 만든다 — 이미 있으면 거절한다(고친 맵을 덮지 않게).
 /// 맵만 다시 만들려면 `projects/frontier/worlds/wasteland` 를 지우고 돌린다.
 #[test]
@@ -778,6 +1136,7 @@ fn create_frontier_project() {
             spawn: String::from("gate"),
             extra: Default::default(),
         });
+        add_parkour_hall(&mut map);
         std::fs::create_dir_all(worlds.join("lobby")).unwrap();
         std::fs::write(
             worlds.join("lobby").join(MAP_FILE),

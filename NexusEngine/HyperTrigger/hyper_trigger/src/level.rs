@@ -321,6 +321,11 @@ fn build(id: &str, map: &Map, spawn: &str, base: &GameSpec) -> Result<Level, Str
             .map(|r| Region {
                 name: r.name.clone(),
                 bounds: boxed(r.center, r.size),
+                show_hands: r
+                    .extra
+                    .get("show_hands")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true),
             })
             .collect(),
         missions: Vec::new(),

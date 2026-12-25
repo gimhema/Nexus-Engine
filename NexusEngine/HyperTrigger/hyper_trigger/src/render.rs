@@ -19,6 +19,7 @@ use nexus_render::{
 
 use crate::bake::ProbeGrid;
 use crate::models::ModelLibrary;
+use crate::sim::parkour::Hold;
 use crate::sim::{ImpactKind, JOIN_TIME, MARK_LIFE, Projectile, State, World};
 use crate::spec::{FogSpec, GameSpec, GoalKind, StyleSpec};
 
@@ -544,6 +545,8 @@ pub struct Frame<'a> {
     pub world: &'a World,
     pub spec: &'a GameSpec,
     pub camera: &'a Camera3d,
+    /// 고개 기울기 (라디안, 오른쪽이 +) — 벽 달리기. 시선 방향은 그대로다.
+    pub roll: f32,
     /// 1인칭 플레이 중인가 (총을 그리고, 플레이어 자리 표시는 그리지 않는다).
     pub playing: bool,
     pub alpha: f32,
@@ -612,6 +615,26 @@ fn viewmodel_frame(
             return f;
         }
     } else if let Some(f) = once("grapple_release", now - p.grapple_released_at) {
+        return f;
+    }
+    // 난간·벽 오르기·벽 차기 — 두 손을 쓴다
+    let k = &p.parkour;
+    if let Some(m) = k.mantle {
+        let name = if m.is_vault() && duration("vault").is_some() {
+            "vault"
+        } else {
+            "mantle"
+        };
+        if let Some(d) = duration(name) {
+            return play((Some(name), m.progress() * d));
+        }
+    }
+    if k.hold == Some(Hold::Climb)
+        && let Some(f) = looped("wall_climb", now - k.held_at)
+    {
+        return f;
+    }
+    if let Some(f) = once("wall_kick", now - k.kicked_at) {
         return f;
     }
     // 회피 — 몸 기준 왼쪽·오른쪽·뒤 (앞은 뒤 동작)
@@ -700,6 +723,17 @@ fn viewmodel_frame(
             return f;
         }
     }
+    // 벽 달리기 — 한 손은 총을 든 채라 재장전·사격 다음
+    if let Some(Hold::Run { left }) = k.hold {
+        let name = if left {
+            "wall_run_left"
+        } else {
+            "wall_run_right"
+        };
+        if let Some(f) = looped(name, now - k.held_at) {
+            return f;
+        }
+    }
     // 착지 → 점프 → 호버·낙하 → 달리기 → 걷기 → 대기
     // 착지는 세게 떨어질수록 느리게 (최대 1.8배 길게)
     let since_land = (now - p.landed_at) / (1.0 + 0.8 * p.land_strength());
@@ -764,6 +798,48 @@ fn gun_motion(p: &crate::sim::Player) -> (Quat, Vec3) {
     (Quat::from_rotation_y(-pitch), offset)
 }
 
+/// 난간·벽 타기 클립 이름 — 손 모델에 있으면 [`parkour_motion`] 대신 쓴다.
+const PARKOUR_CLIPS: [&str; 6] = [
+    "vault",
+    "mantle",
+    "wall_climb",
+    "wall_kick",
+    "wall_run_left",
+    "wall_run_right",
+];
+
+/// 손 클립이 없을 때의 난간·벽 타기 총 자세 — 두 손을 쓰는 동안 총을 내리고, 벽을 달리면 기울인다.
+fn parkour_motion(p: &crate::sim::Player, now: f32) -> (Quat, Vec3) {
+    let k = &p.parkour;
+    let lowered = |s: f32| {
+        (
+            Quat::from_rotation_y(0.5 * s),
+            Vec3::new(-0.06 * s, 0.0, -0.26 * s),
+        )
+    };
+    if let Some(m) = k.mantle {
+        return lowered((m.progress() * std::f32::consts::PI).sin());
+    }
+    let since = now - k.held_at;
+    let ease = (since * 8.0).clamp(0.0, 1.0);
+    match k.hold {
+        Some(Hold::Climb) => {
+            let (turn, mut offset) = lowered(ease);
+            // 손을 번갈아 짚는 흔들림
+            offset.z += 0.03 * (since * 11.0).sin() * ease;
+            (turn, offset)
+        }
+        Some(Hold::Run { left }) => {
+            let side = if left { 1.0 } else { -1.0 };
+            (
+                Quat::from_rotation_x(0.25 * side * ease),
+                Vec3::Z * (0.012 * (since * 16.0).sin() * ease),
+            )
+        }
+        None => (Quat::IDENTITY, Vec3::ZERO),
+    }
+}
+
 /// 화풍 → 셀 셰이딩.
 fn cel_of(style: &StyleSpec) -> Cel {
     Cel {
@@ -774,15 +850,28 @@ fn cel_of(style: &StyleSpec) -> Cel {
     }
 }
 
+/// 고개를 기울인 카메라의 `(right, up, forward)`.
+fn tilted(camera: &Camera3d, roll: f32) -> (Vec3, Vec3, Vec3) {
+    let (right, up, fwd) = camera.basis();
+    let (s, c) = roll.sin_cos();
+    (right * c - up * s, up * c + right * s, fwd)
+}
+
+/// 고개를 기울인 카메라의 월드 → 클립 행렬 — 고개가 오른쪽으로 기울면 그림은 왼쪽으로 돈다.
+fn tilted_view_proj(camera: &Camera3d, roll: f32) -> Mat4 {
+    camera.projection() * Mat4::from_rotation_z(roll) * camera.view()
+}
+
 /// 화풍 → 잉크 외곽선. 굵기는 1080p 기준이라 뷰포트 높이에 맞춰 늘이고 줄인다.
 fn ink_of(
     style: &StyleSpec,
     fog: &FogSpec,
     camera: &Camera3d,
+    roll: f32,
     view_height: u32,
     high: bool,
 ) -> Ink {
-    let (right, up, _) = camera.basis();
+    let (right, up, _) = tilted(camera, roll);
     // 먼 곳은 깊이 잡음이 커서 옅게 — 안개가 있으면 안개보다 먼저 사라진다
     let end = if fog.enabled() {
         fog.end.min(90.0)
@@ -902,7 +991,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     });
     let (right, up) = sun_basis(Vec3::from(env.sun.direction()));
     out.push(RenderCommand::SetCamera {
-        view_proj: f.camera.view_proj(),
+        view_proj: tilted_view_proj(f.camera, f.roll),
         right,
         up,
     });
@@ -943,7 +1032,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     }));
     if comic {
         out.push(RenderCommand::SetInk(ink_of(
-            &env.style, &env.fog, f.camera, height, f.high,
+            &env.style, &env.fog, f.camera, f.roll, height, f.high,
         )));
     }
     // 번짐 — 높음 품질만 (총구 섬광·궤적·바이저처럼 스스로 빛나는 것)
@@ -1249,7 +1338,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     }
 
     // 1인칭 총 모델과 그 총구 (월드) — 내 궤적도 총구에서 나간다
-    let holding = f.playing && w.state != State::Lost && !w.place.peaceful;
+    let holding = f.playing && w.state != State::Lost && w.hands_visible();
     let kick = if w.player.muzzle > 0.0 { 0.04 } else { 0.0 };
     let gun_model = w
         .weapon()
@@ -1295,12 +1384,21 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
             .and_then(|g| g.node(name, gun_clip.0, gun_clip.1))
             .map(|m| m.w_axis.truncate())
     };
-    let (right, up, fwd) = f.camera.basis();
+    let (right, up, fwd) = tilted(f.camera, f.roll);
     // 손이 없으면 반동·재장전을 코드로 흉내 낸다
     let (pose, offset) = if hands.is_some() {
         (Quat::IDENTITY, Vec3::ZERO)
     } else {
         gun_motion(&w.player)
+    };
+    let (pose, offset) = if vm
+        .and_then(|v| v.hands.0)
+        .is_some_and(|c| PARKOUR_CLIPS.contains(&c))
+    {
+        (pose, offset)
+    } else {
+        let (turn, shift) = parkour_motion(&w.player, w.time);
+        (pose * turn, offset + shift)
     };
     // 손잡이 자리 — 허리 사격은 화면 오른쪽 아래(긴 총은 개머리가 눈 뒤로 빠져 화면 밖이 된다).
     // 정조준하면 총의 조준선 소켓(sight)이 시선 한가운데에 온다 — 소켓이 없으면 총의 가장 높은 곳이 시선 바로 아래.
@@ -1469,7 +1567,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     let scoped = w.player.aim > 0.85 && w.weapon().is_some_and(|wp| crate::sim::aim_zoom(wp) < 0.5);
     if holding && !scoped {
         out.push(RenderCommand::SetLayer(DrawLayer::Overlay));
-        let (right, up, fwd) = f.camera.basis();
+        let (right, up, fwd) = tilted(f.camera, f.roll);
         let rot = Quat::from_mat3(&Mat3::from_cols(fwd, -right, up));
         let base = f.camera.pos + right * 0.16 - up * 0.15 + fwd * (0.62 - kick);
         // 눈 자리 밝기 — 구웠으면 프로브(그림자·지붕·광원 반영), 아니면 대략
@@ -1551,6 +1649,47 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
 mod tests {
     use super::*;
 
+    /// 고개를 오른쪽으로 기울이면 오른쪽에 있던 것이 화면 위로 올라가고, 한가운데는 그대로다.
+    #[test]
+    fn a_tilted_head_turns_the_picture_around_its_center() {
+        let cam = Camera3d::default();
+        let vp = tilted_view_proj(&cam, 0.3);
+        let (right, up, fwd) = tilted(&cam, 0.3);
+        let ahead = vp.project_point3(cam.pos + fwd * 10.0);
+        assert!(ahead.truncate().length() < 1e-4);
+        let (level, ..) = cam.basis();
+        let side = vp.project_point3(cam.pos + fwd * 10.0 + level * 2.0);
+        assert!(side.x > 0.0 && side.y > 0.01, "{side}");
+        // 빌보드·총이 쓰는 축은 화면의 가로·세로와 나란하다
+        let a = vp.project_point3(cam.pos + fwd * 10.0 + right);
+        let b = vp.project_point3(cam.pos + fwd * 10.0 + up);
+        assert!(a.y.abs() < 1e-4 && b.x.abs() < 1e-4);
+    }
+
+    #[test]
+    fn parkour_picks_its_own_hand_clips() {
+        let spec = crate::spec::GameSpec::starter();
+        let mut p = World::from_spec(&spec, 1).player;
+        p.on_ground = false;
+        let all = |n: &str| PARKOUR_CLIPS.contains(&n).then_some(0.5);
+        let at = |p: &crate::sim::Player| {
+            viewmodel_frame(&all, p, crate::spec::ReloadStyle::Mag, 100.0)
+                .hands
+                .0
+        };
+        p.parkour.hold = Some(Hold::Climb);
+        assert_eq!(at(&p), Some("wall_climb"));
+        p.parkour.hold = Some(Hold::Run { left: false });
+        assert_eq!(at(&p), Some("wall_run_right"));
+        p.parkour.hold = None;
+        p.parkour.kicked_at = 99.9;
+        assert_eq!(at(&p), Some("wall_kick"));
+        // 클립이 없으면 코드 자세
+        p.parkour.hold = Some(Hold::Climb);
+        p.parkour.held_at = 99.0;
+        assert!(parkour_motion(&p, 100.0).1.z < -0.15);
+    }
+
     #[test]
     fn the_cube_faces_point_outward_and_wind_counter_clockwise() {
         let (v, idx) = cube_geometry();
@@ -1592,6 +1731,7 @@ mod tests {
                     world: &world,
                     spec: &spec,
                     camera: &cam,
+                    roll: 0.0,
                     playing: true,
                     alpha: 0.5,
                     viewport: [0, 0, 800, 600],
@@ -1631,6 +1771,7 @@ mod tests {
                     world: &world,
                     spec,
                     camera: &cam,
+                    roll: 0.0,
                     playing: false,
                     alpha: 0.0,
                     viewport: [0, 0, 1920, 1080],
@@ -1830,6 +1971,7 @@ mod tests {
                 world: &world,
                 spec: &spec,
                 camera: &cam,
+                roll: 0.0,
                 playing: false,
                 alpha: 0.0,
                 viewport: [0, 0, 800, 600],
