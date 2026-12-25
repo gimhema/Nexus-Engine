@@ -1,0 +1,344 @@
+//! 월드맵 — 프로젝트의 `worlds/` 를 열어 게임이 아는 모양으로 바꾼다.
+//!
+//! | | |
+//! |---|---|
+//! | 형식 | `nexus-world` (`worlds/world.json` · `worlds/<맵>/map.json` + PNG) — 도구 `apps/world-designer` 와 같다 |
+//! | 바꾸기 | 맵의 블록·소품·광원·환경은 [`GameSpec`] 으로, 지형·거점·출구·상호작용은 [`Place`] 로 |
+//! | 남는 것 | 무기·플레이어·이동 능력은 `game.json` 것 그대로 — 맵이 바뀌어도 같다 |
+//! | 적 종류 | 맵에는 이름(`trooper`)만 있다. 수치는 `game.json` 에서 같은 모델을 쓰는 적, 없으면 [`archetype`] |
+//!
+//! `worlds/world.json` 이 없는 프로젝트는 지금까지처럼 `game.json` 하나로 돈다.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use nexus_core::{Vec2, Vec3};
+use nexus_world::{Map, MapKind, TerrainSpec, WorldCatalog, WorldManifest, map_id_ok};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::sim::Aabb;
+use crate::sim::place::{Camp, Exit, Interact, Mission, Place, Region};
+use crate::spec::{EnemySpec, GameSpec, PropSpec, ShotSpec};
+
+/// 맵 폴더.
+pub const WORLDS_DIR: &str = "worlds";
+const MANIFEST_FILE: &str = "world.json";
+const MAP_FILE: &str = "map.json";
+
+/// 프로젝트의 맵 목록.
+#[derive(Clone, Debug)]
+pub struct WorldSet {
+    dir: PathBuf,
+    pub manifest: WorldManifest,
+}
+
+/// 연 맵.
+#[derive(Clone, Debug)]
+pub struct Level {
+    pub id: String,
+    pub name: String,
+    /// 시작한 스폰.
+    pub spawn: String,
+    /// 맵과 `game.json` 을 합친 명세.
+    pub spec: GameSpec,
+    pub place: Place,
+    pub terrain: Option<TerrainSpec>,
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// 필드 이름이 같은 타입끼리 옮긴다 (`nexus-world` ↔ `spec.rs`).
+fn convert<T: DeserializeOwned>(from: &impl Serialize, what: &str) -> Result<T, String> {
+    serde_json::to_value(from)
+        .and_then(serde_json::from_value)
+        .map_err(|e| format!("{what}: {e}"))
+}
+
+impl WorldSet {
+    /// 프로젝트의 맵 목록을 읽는다. 맵이 없는 프로젝트면 `Ok(None)`.
+    ///
+    /// # Errors
+    /// 목록 파일이 깨졌으면.
+    pub fn open(project: &Path) -> Result<Option<Self>, String> {
+        let dir = project.join(WORLDS_DIR);
+        let path = dir.join(MANIFEST_FILE);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let manifest = WorldManifest::from_json(&read(&path)?)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Some(Self { dir, manifest }))
+    }
+
+    /// 맵 파일을 읽는다.
+    ///
+    /// # Errors
+    /// 없거나 깨졌으면.
+    pub fn read_map(&self, id: &str) -> Result<Map, String> {
+        if !map_id_ok(id) {
+            return Err(format!("맵 이름 {id:?} 을 쓸 수 없음"));
+        }
+        let dir = self.dir.join(id);
+        let json = read(&dir.join(MAP_FILE))?;
+        let height = std::fs::read(dir.join("height.png")).ok();
+        let layers = std::fs::read(dir.join("layers.png")).ok();
+        Map::from_parts(&json, height.as_deref(), layers.as_deref())
+            .map_err(|e| format!("맵 {id}: {e}"))
+    }
+
+    /// 맵을 연다. `spawn` 이 비었거나 없으면 첫 스폰에서 시작한다.
+    ///
+    /// # Errors
+    /// 맵을 읽지 못하거나 스폰이 없으면.
+    pub fn load(&self, id: &str, spawn: &str, base: &GameSpec) -> Result<Level, String> {
+        let map = self.read_map(id)?;
+        let mut level = build(id, &map, spawn, base)?;
+        level.place.missions = self
+            .manifest
+            .maps
+            .iter()
+            .filter(|m| m.kind != MapKind::Lobby)
+            .map(|m| Mission {
+                map: m.id.clone(),
+                name: m.name.clone(),
+                detail: match self.read_map(&m.id) {
+                    Ok(to) => format!(
+                        "{:.0} × {:.0}m · 거점 {}",
+                        to.size[0],
+                        to.size[1],
+                        to.encounters.len()
+                    ),
+                    Err(_) => String::from("열 수 없음"),
+                },
+            })
+            .collect();
+        Ok(level)
+    }
+}
+
+/// 적 종류의 기본 수치 — `game.json` 에 같은 모델의 적이 없을 때.
+fn archetype(kind: &str) -> EnemySpec {
+    let base = EnemySpec {
+        name: String::from("경비 봇"),
+        pos: [0.0; 3],
+        health: 60,
+        speed: 2.8,
+        damage: 6,
+        attack_range: 26.0,
+        fire_rate: 2.0,
+        accuracy: 0.45,
+        height: 1.82,
+        color: [0.5, 0.52, 0.56],
+        model: String::from("bot_trooper"),
+        shot: ShotSpec::hitscan(),
+    };
+    match kind {
+        "training" => EnemySpec {
+            name: String::from("연습 봇"),
+            health: 40,
+            speed: 2.4,
+            damage: 4,
+            attack_range: 20.0,
+            fire_rate: 1.4,
+            accuracy: 0.35,
+            height: 1.76,
+            model: String::from("bot_training"),
+            ..base
+        },
+        "heavy" => EnemySpec {
+            name: String::from("헤비 봇"),
+            health: 150,
+            speed: 1.7,
+            damage: 14,
+            attack_range: 30.0,
+            fire_rate: 1.0,
+            height: 1.94,
+            model: String::from("bot_heavy"),
+            shot: ShotSpec {
+                size: 0.16,
+                color: [0.75, 0.35, 1.0],
+                ..ShotSpec::bolt(16.0)
+            },
+            ..base
+        },
+        _ => base,
+    }
+}
+
+fn enemy_of(kind: &str, base: &GameSpec, catalog: &WorldCatalog) -> EnemySpec {
+    let fallback = archetype(kind);
+    let model = catalog
+        .find_enemy(kind)
+        .map_or(fallback.model.as_str(), |d| d.model.as_str());
+    base.enemies
+        .iter()
+        .find(|e| e.model == model)
+        .cloned()
+        .unwrap_or(fallback)
+}
+
+/// 거점의 `n` 번째 적이 설 자리 — 반경 안에서 해바라기 씨 배열로 훑으며 막히지 않은 바닥을 찾는다.
+fn stand(map: &Map, center: Vec3, radius: f32, n: usize, total: usize) -> Vec3 {
+    const TRIES: usize = 24;
+    for k in 0..TRIES {
+        let i = (n + k * total) as f32 + 0.5;
+        let r = radius
+            * 0.9
+            * (i / (total * TRIES) as f32 * TRIES as f32 / 2.0)
+                .sqrt()
+                .min(1.0);
+        let (s, c) = (i * 2.399_963).sin_cos();
+        let (x, y) = (center.x + c * r, center.y + s * r);
+        let Some(z) = map.support_height_below(x, y, center.z + 3.0) else {
+            continue;
+        };
+        let body = Aabb::body(Vec3::new(x, y, z + 0.05), 0.6, 2.2);
+        let blocked =
+            map.blocks.iter().any(|b| {
+                Aabb::from_center(Vec3::from(b.center), Vec3::from(b.size)).overlaps(&body)
+            }) || map
+                .props
+                .iter()
+                .any(|p| p.solid && Vec3::from(p.pos).truncate().distance(Vec2::new(x, y)) < 1.8);
+        let flat = map.normal_at(x, y).is_none_or(|n| n.z > 0.8);
+        if !blocked && flat && (z - center.z).abs() < 4.0 {
+            return Vec3::new(x, y, z + 0.02);
+        }
+    }
+    center
+}
+
+/// 맵과 `game.json` 을 합친다.
+fn build(id: &str, map: &Map, spawn: &str, base: &GameSpec) -> Result<Level, String> {
+    let catalog = WorldCatalog::draft();
+    let start = map
+        .spawns
+        .iter()
+        .find(|s| s.id == spawn)
+        .or_else(|| map.spawns.first())
+        .ok_or_else(|| format!("맵 {id}: 스폰이 없음"))?;
+
+    let mut spec = base.clone();
+    spec.title.clone_from(&map.name);
+    spec.environment = convert(&map.environment, "환경")?;
+    spec.blocks = convert(&map.blocks, "블록")?;
+    spec.lights = convert(&map.lights, "광원")?;
+    let mut props: Vec<PropSpec> = convert(&map.props, "소품")?;
+    props.extend(
+        map.interactables
+            .iter()
+            .filter(|i| !i.model.is_empty())
+            .map(|i| PropSpec {
+                model: i.model.clone(),
+                pos: i.pos,
+                yaw_deg: i.yaw_deg,
+                height: 0.0,
+                solid: true,
+            }),
+    );
+    spec.props = props;
+    spec.player.spawn = start.pos;
+    spec.player.yaw_deg = start.yaw_deg;
+
+    spec.enemies.clear();
+    let mut camps = Vec::new();
+    for e in &map.encounters {
+        let first = spec.enemies.len();
+        let total: usize = e.enemies.iter().map(|k| k.count as usize).sum();
+        for group in &e.enemies {
+            let enemy = enemy_of(&group.kind, base, &catalog);
+            for _ in 0..group.count {
+                let n = spec.enemies.len() - first;
+                let at = stand(map, Vec3::from(e.pos), e.radius, n, total);
+                spec.enemies.push(EnemySpec {
+                    pos: at.to_array(),
+                    ..enemy.clone()
+                });
+            }
+        }
+        let at = Vec3::from(e.pos);
+        // 거점 이름 — 그 자리를 품은 지역 이름, 없으면 차례
+        let name = map
+            .regions
+            .iter()
+            .find(|r| {
+                (Vec3::from(r.center) - at)
+                    .abs()
+                    .cmple(Vec3::from(r.size) * 0.5)
+                    .all()
+            })
+            .map_or_else(|| format!("거점 {}", camps.len() + 1), |r| r.name.clone());
+        camps.push(Camp {
+            name,
+            pos: at,
+            respawn: e.respawn_seconds,
+            members: first..spec.enemies.len(),
+            cleared_at: None,
+        });
+    }
+    for note in spec.sanitize() {
+        eprintln!("맵 {id} — {note}");
+    }
+    let enemies = spec.enemies.len();
+    for c in &mut camps {
+        c.members = c.members.start.min(enemies)..c.members.end.min(enemies);
+    }
+
+    let boxed =
+        |center: [f32; 3], size: [f32; 3]| Aabb::from_center(Vec3::from(center), Vec3::from(size));
+    let peaceful = map.kind == MapKind::Lobby;
+    let place = Place {
+        terrain: map.terrain_data.clone().map(Arc::new),
+        half: Some(Vec2::from(map.size) * 0.5),
+        peaceful,
+        open: true,
+        camps,
+        exits: map
+            .exits
+            .iter()
+            .map(|e| Exit {
+                bounds: boxed(e.pos, e.size),
+                map: e.map.clone(),
+                spawn: e.spawn.clone(),
+            })
+            .collect(),
+        interacts: map
+            .interactables
+            .iter()
+            .map(|i| Interact {
+                pos: Vec3::from(i.pos),
+                radius: i.radius,
+                label: i.label.clone(),
+                event: i.event.clone(),
+            })
+            .collect(),
+        regions: map
+            .regions
+            .iter()
+            .map(|r| Region {
+                name: r.name.clone(),
+                bounds: boxed(r.center, r.size),
+            })
+            .collect(),
+        missions: Vec::new(),
+        objective: String::from(if peaceful {
+            "출격 콘솔에서 지역을 고른다"
+        } else {
+            "거점 제압"
+        }),
+    };
+    Ok(Level {
+        id: id.to_owned(),
+        name: map.name.clone(),
+        spawn: start.id.clone(),
+        spec,
+        place,
+        terrain: map.terrain.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests;

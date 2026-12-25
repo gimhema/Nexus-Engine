@@ -28,6 +28,7 @@
 //! | `HT_FIRE=1` · `HT_AIM=1` | 플레이 중 계속 쏜다 · 계속 정조준 |
 //! | `HT_WEAPON=3` | 플레이 시작에 그 번호의 무기를 든다 |
 //! | `HT_SPRINT=1` · `HT_GRAPPLE=1` | 계속 앞으로 달린다 · 플레이 시작에 그래플을 한 번 건다 |
+//! | `HT_MAP=<맵>` · `HT_SPAWN=<스폰>` · `HT_AT=x,y,방향` | 월드맵 프로젝트에서 여는 맵 · 스폰 · 세울 자리(도) |
 //! | `HT_SCREENSHOT=out.png` · `HT_SCREENSHOT_FRAME=30` | 그 프레임을 PNG 로 저장하고 끝낸다 |
 //! | `HT_PERF=1` · `HT_PERF_LOG=perf.csv` | 성능 표시를 켜고 시작 · 1초마다 CSV 한 줄 (저사양 기계 측정용) |
 //! | `HT_QUALITY=low\|high` · `HT_DYNRES=0` · `HT_SCALE=0.6` | 품질 강제 · 동적 해상도 끔 · 렌더 배율 고정 |
@@ -51,6 +52,7 @@ use crate::bake::{self, BakeInput, ProbeGrid};
 use crate::game_ui::{self, Command, GameUi};
 use crate::generate::{GenEvent, Generator};
 use crate::launcher::Launcher;
+use crate::level::{Level, WorldSet};
 use crate::models::ModelLibrary;
 use crate::perf::{self, DynamicResolution, FrameMeter, FrameStats, Quality};
 use crate::project::{self, Project, Turn};
@@ -102,6 +104,8 @@ struct Actions {
     toggle_dynres: bool,
     toggle_perf: bool,
     toggle_style: bool,
+    /// 이 맵을 연다 (맵 메뉴).
+    open_map: Option<String>,
     viewport: Option<[u32; 4]>,
 }
 
@@ -206,7 +210,12 @@ pub struct HyperApp {
     /// 굽는 중인 일.
     baking: Option<BakeJob>,
     /// 올려 둔 구운 지형과 그 입력 열쇠.
-    baked: Option<(MeshId, String, ProbeGrid)>,
+    baked: Vec<BakedMap>,
+    // ── 월드맵 ──
+    /// 프로젝트에 `worlds/` 가 있으면 그 목록.
+    worlds: Option<WorldSet>,
+    /// 지금 맵 — 없으면 `game.json` 의 맵 하나.
+    level: Option<Level>,
     /// 지금 명세의 굽기 열쇠.
     bake_key: String,
     /// 마지막 굽기 결과 한 줄 (성능 표시).
@@ -238,6 +247,18 @@ pub struct HyperApp {
     /// 저장된 설정을 읽었나 — 그때만 시작할 때 창을 바꾼다.
     settings_saved: bool,
 }
+
+/// 올려 둔 구운 맵 하나.
+#[derive(Debug)]
+struct BakedMap {
+    key: String,
+    mesh: MeshId,
+    chunks: Vec<render::TerrainChunk>,
+    probes: ProbeGrid,
+}
+
+/// 구운 맵을 몇 장까지 들고 있을까 — 대기실과 구역을 오갈 때 다시 굽지 않게.
+const KEEP_BAKED: usize = 3;
 
 /// 백그라운드 굽기 하나.
 #[derive(Debug)]
@@ -298,8 +319,19 @@ impl HyperApp {
                 }
                 let (game_ui, problems) = GameUi::load(&project.dir, &project.spec, &self.settings);
                 self.game_ui = Some(game_ui);
+                match WorldSet::open(&project.dir) {
+                    Ok(set) => self.worlds = set,
+                    Err(e) => self.notify(e, true),
+                }
                 self.project = Some(project);
                 self.launcher = None;
+                let start = self.worlds.as_ref().map(|w| {
+                    std::env::var("HT_MAP").unwrap_or_else(|_| w.manifest.start_map.clone())
+                });
+                if let Some(id) = start {
+                    let spawn = std::env::var("HT_SPAWN").unwrap_or_default();
+                    self.load_level(&id, &spawn);
+                }
                 self.rebuild_world();
                 self.reset_view();
                 self.mode = Some(Mode::Observe);
@@ -309,6 +341,24 @@ impl HyperApp {
                 self.report_ui(&problems);
                 if std::env::var_os("HT_PLAY").is_some() {
                     self.play_now();
+                    // 창 없이 볼 때 — `HT_AT=x,y,방향` 의 땅 위에 세운다
+                    if let (Ok(at), Some(w)) = (std::env::var("HT_AT"), self.world.as_mut()) {
+                        let n: Vec<f32> = at
+                            .split(',')
+                            .filter_map(|v| v.trim().parse().ok())
+                            .collect();
+                        if let [x, y, yaw] = n[..] {
+                            let ground = w
+                                .place
+                                .terrain
+                                .as_ref()
+                                .and_then(|t| t.height_at(x, y))
+                                .unwrap_or(0.0);
+                            w.player.pos = Vec3::new(x, y, ground + 0.4);
+                            w.player.prev_pos = w.player.pos;
+                            w.player.yaw = yaw.to_radians();
+                        }
+                    }
                     if let Ok(screen) = std::env::var("HT_UI_SCREEN") {
                         self.show_for_check(&screen);
                     }
@@ -332,14 +382,99 @@ impl HyperApp {
 
     /// 명세로 월드를 처음 상태로 다시 세운다. 정적 지형·빛이 바뀌었으면 다시 굽기 시작한다.
     fn rebuild_world(&mut self) {
+        // 무기·적 수치는 `game.json` 에서 온다 — 프롬프트로 바뀌었을 수 있으니 다시 합친다
+        if let Some((id, spawn)) = self.level.as_ref().map(|l| (l.id.clone(), l.spawn.clone())) {
+            self.load_level(&id, &spawn);
+        }
         if let Some(p) = &self.project {
             self.seed = self.seed.wrapping_add(1);
-            self.world = Some(World::from_spec(&p.spec, self.seed));
+            let spec = self.level.as_ref().map_or(&p.spec, |l| &l.spec);
+            let mut world = World::from_spec(spec, self.seed);
             if let Some(ui) = self.game_ui.as_mut() {
-                ui.note_spec(&p.spec);
+                ui.note_spec(spec);
             }
+            if let Some(l) = &self.level {
+                if let Some(ui) = self.game_ui.as_mut() {
+                    ui.note_place(&l.place);
+                }
+                world = world.with_place(l.place.clone());
+            }
+            self.world = Some(world);
         }
         self.ensure_bake();
+    }
+
+    /// 맵을 읽어 지금 맵으로 삼는다. 못 읽으면 알리고 있던 맵에 머문다.
+    fn load_level(&mut self, id: &str, spawn: &str) -> bool {
+        let (Some(set), Some(p)) = (&self.worlds, &self.project) else {
+            return false;
+        };
+        match set.load(id, spawn, &p.spec) {
+            Ok(level) => {
+                self.level = Some(level);
+                true
+            }
+            Err(e) => {
+                self.notify(e, true);
+                false
+            }
+        }
+    }
+
+    /// 다른 맵으로 넘어간다 — 체력·탄·든 무기는 그대로 가져간다(대기실에서는 회복).
+    fn enter_map(&mut self, id: &str, spawn: &str) {
+        let old = self.world.as_ref().map(|w| w.player.clone());
+        if !self.load_level(id, spawn) {
+            return;
+        }
+        self.rebuild_world();
+        if let (Some(w), Some(old)) = (self.world.as_mut(), old) {
+            if w.place.peaceful {
+                w.player.weapon = old.weapon;
+            } else {
+                w.player.health = old.health.clamp(1, w.player.max_health);
+                w.player.weapon = old.weapon;
+                if old.ammo.len() == w.player.ammo.len() {
+                    w.player.ammo = old.ammo;
+                }
+            }
+        }
+        if self.mode != Some(Mode::Play) {
+            self.reset_view();
+        }
+        let name = self.level.as_ref().map_or("", |l| l.name.as_str());
+        self.notify(format!("맵 — {name}"), false);
+    }
+
+    /// 지금 맵의 구운 것.
+    fn current_baked(&self) -> Option<&BakedMap> {
+        self.baked.iter().find(|b| b.key == self.bake_key)
+    }
+
+    /// 지형이 있는 맵을 아직 굽는 중 — 발밑이 보이지 않으니 기다린다.
+    fn loading(&self) -> bool {
+        self.level.as_ref().is_some_and(|l| l.terrain.is_some()) && self.current_baked().is_none()
+    }
+
+    /// 상호작용 키 — 맵에 적힌 이벤트 이름을 한다.
+    fn interact(&mut self) {
+        let Some(event) = self
+            .world
+            .as_ref()
+            .and_then(World::nearby)
+            .map(|i| i.event.clone())
+        else {
+            return;
+        };
+        match event.as_str() {
+            "open_mission_select" => self.open_screen("mission"),
+            "open_loadout" => self.open_screen("loadout"),
+            _ => {
+                if let Some(w) = self.world.as_mut() {
+                    w.say(String::from("준비 중"));
+                }
+            }
+        }
     }
 
     /// 지금 명세의 구운 지형이 없고 굽는 중도 아니면 굽기 시작한다 — 돌던 것이 다른 명세면 그만두게 한다.
@@ -360,12 +495,16 @@ impl HyperApp {
                 }
             })
             .collect();
-        let input = BakeInput::from_spec(&p.spec, self.quality.bake()).with_occluders(occluders);
-        self.bake_key.clone_from(&input.key);
-        let done = self
-            .baked
+        let spec = self.level.as_ref().map_or(&p.spec, |l| &l.spec);
+        let terrain = self
+            .level
             .as_ref()
-            .is_some_and(|(_, key, _)| *key == input.key);
+            .and_then(|l| Some((l.place.terrain.clone()?, l.terrain.clone()?)));
+        let input = BakeInput::from_spec(spec, self.quality.bake())
+            .with_terrain(terrain)
+            .with_occluders(occluders);
+        self.bake_key.clone_from(&input.key);
+        let done = self.current_baked().is_some();
         let running = self.baking.as_ref().is_some_and(|job| job.key == input.key);
         if done || running {
             return;
@@ -408,18 +547,54 @@ impl HyperApp {
             &baked.indices,
             &parts,
         ));
+        let uploaded = uploaded.and_then(|mesh| {
+            let mut chunks = Vec::with_capacity(baked.chunks.len());
+            for c in &baked.chunks {
+                let mut lods = Vec::with_capacity(c.lods.len());
+                for m in &c.lods {
+                    let parts = [render::baked_part(m.indices.len() as u32)];
+                    lods.push(renderer.load_mesh(&render::cube_desc(
+                        "terrain",
+                        &m.vertices,
+                        &m.indices,
+                        &parts,
+                    ))?);
+                }
+                chunks.push(render::TerrainChunk {
+                    center: c.center,
+                    radius: c.radius,
+                    lods,
+                });
+            }
+            Ok((mesh, chunks))
+        });
         match uploaded {
-            Ok(mesh) => {
+            Ok((mesh, chunks)) => {
                 let probes = baked.probes.count();
-                if let Some((old, ..)) = self.baked.replace((mesh, job.key, baked.probes))
-                    && let Err(e) = renderer.unload_mesh(old)
-                {
-                    eprintln!("옛 지형 메쉬를 풀지 못함 — {e}");
+                self.baked.push(BakedMap {
+                    key: job.key,
+                    mesh,
+                    chunks,
+                    probes: baked.probes,
+                });
+                while self.baked.len() > KEEP_BAKED {
+                    let old = self.baked.remove(0);
+                    let meshes = old.chunks.iter().flat_map(|c| &c.lods).copied();
+                    for id in std::iter::once(old.mesh).chain(meshes) {
+                        if let Err(e) = renderer.unload_mesh(id) {
+                            eprintln!("옛 지형 메쉬를 풀지 못함 — {e}");
+                        }
+                    }
                 }
                 let line = format!(
                     "라이팅 구움 — 면 {} · 정점 {} · 프로브 {probes} · {:.2}초 (품질 {})",
                     baked.faces,
-                    baked.vertices.len(),
+                    baked.vertices.len()
+                        + baked
+                            .chunks
+                            .iter()
+                            .map(|c| c.lods[0].vertices.len())
+                            .sum::<usize>(),
                     baked.elapsed.as_secs_f32(),
                     self.quality.label()
                 );
@@ -439,15 +614,16 @@ impl HyperApp {
         ) else {
             return;
         };
+        let spec = self.level.as_ref().map_or(&project.spec, |l| &l.spec);
         let mut notes = Vec::new();
         let names = world
             .enemies
             .iter()
             .map(|e| e.model.as_str())
             .chain(world.props.iter().map(|p| p.model.as_str()))
-            .chain(project.spec.weapons.iter().map(|w| w.model.as_str()))
-            .chain(project.spec.weapons.iter().map(|w| w.shot.model.as_str()))
-            .chain(project.spec.enemies.iter().map(|e| e.shot.model.as_str()))
+            .chain(spec.weapons.iter().map(|w| w.model.as_str()))
+            .chain(spec.weapons.iter().map(|w| w.shot.model.as_str()))
+            .chain(spec.enemies.iter().map(|e| e.shot.model.as_str()))
             .chain([
                 render::VIEWMODEL_HANDS,
                 render::GRAPPLE_LAUNCHER,
@@ -470,14 +646,15 @@ impl HyperApp {
         else {
             return;
         };
-        let key = crate::sky::key(&project.spec);
+        let spec = self.level.as_ref().map_or(&project.spec, |l| &l.spec);
+        let key = crate::sky::key(spec);
         if self.sky.as_ref().is_some_and(|(_, k)| *k == key) {
             return;
         }
         if let Some((old, _)) = self.sky.take() {
             let _ = renderer.unload_mesh(old);
         }
-        let (v, i) = crate::sky::geometry(&project.spec);
+        let (v, i) = crate::sky::geometry(spec);
         let part = crate::sky::part(i.len() as u32);
         match renderer.load_mesh(&render::cube_desc("sky", &v, &i, &[part])) {
             Ok(mesh) => self.sky = Some((mesh, key)),
@@ -502,7 +679,10 @@ impl HyperApp {
                 continue;
             }
             if let Some(m) = self.models.get(&p.model) {
-                let (min, max) = m.world_bounds(p.pos, p.yaw, p.height);
+                // 맵의 키 0 은 모델 그대로
+                let height = if p.height > 0.0 { p.height } else { m.height() };
+                let (min, max) = m.world_bounds(p.pos, p.yaw, height);
+                world.props[i].height = height;
                 world.set_prop_box(i, crate::sim::Aabb { min, max });
                 new_props = true;
             }
@@ -604,8 +784,10 @@ impl HyperApp {
     /// 관찰 카메라를 시작 자리 뒤 위로.
     fn reset_view(&mut self) {
         let Some(p) = &self.project else { return };
-        let spawn = Vec3::from(p.spec.player.spawn);
-        let yaw = p.spec.player.yaw_deg.to_radians();
+        let spec = self.level.as_ref().map_or(&p.spec, |l| &l.spec);
+        let player = &spec.player;
+        let spawn = Vec3::from(player.spawn);
+        let yaw = player.yaw_deg.to_radians();
         let back = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
         // 시작 자리 조금 뒤 위에서 — 너무 멀리 빼면 둘레 벽 밖으로 나간다
         self.observe_cam.pos = spawn - back * 3.0 + Vec3::Z * 5.0;
@@ -750,6 +932,17 @@ impl HyperApp {
             Command::Observe => self.set_mode(Mode::Observe),
             Command::OpenScreen(name) => self.open_screen(&name),
             Command::SelectWeapon(i) => self.pick_weapon = Some(i),
+            Command::Travel(i) => {
+                let to = self
+                    .world
+                    .as_ref()
+                    .and_then(|w| w.place.missions.get(i))
+                    .map(|m| m.map.clone());
+                if let Some(map) = to {
+                    self.show_hud();
+                    self.enter_map(&map, "");
+                }
+            }
             Command::StepWeapon(step) => {
                 if let Some(w) = self.world.as_ref().filter(|w| !w.weapons.is_empty()) {
                     let next = (w.player.weapon as i64 + step).rem_euclid(w.weapons.len() as i64);
@@ -999,6 +1192,9 @@ impl HyperApp {
         if a.toggle_perf {
             self.show_perf = !self.show_perf;
         }
+        if let Some(id) = a.open_map {
+            self.enter_map(&id, "");
+        }
         if a.toggle_style {
             self.style_on = !self.style_on;
         }
@@ -1044,6 +1240,7 @@ impl HyperApp {
 
     fn run_ui(&mut self) -> Option<(UiFrame, Actions)> {
         let perf_lines = self.show_perf.then(|| self.perf_lines());
+        let loading = self.loading();
         let (ui, target) = (self.ui.as_mut()?, self.target.as_ref()?);
         let raw = ui.state.take_egui_input(target.window());
         let mut actions = Actions::default();
@@ -1064,6 +1261,9 @@ impl HyperApp {
                 up as f32 * down
             }),
             baking: self.baking.is_some(),
+            loading,
+            maps: self.worlds.as_ref().map(|w| &w.manifest),
+            level: self.level.as_ref(),
             quality: self.quality,
             dynres: self.dynres.enabled,
             style: self.style_on,
@@ -1140,6 +1340,10 @@ struct UiView<'a> {
     hud: Option<f32>,
     /// 라이팅을 굽는 중인가.
     baking: bool,
+    /// 맵이 준비되지 않아 게임이 기다리는 중인가.
+    loading: bool,
+    maps: Option<&'a nexus_world::WorldManifest>,
+    level: Option<&'a Level>,
     quality: Quality,
     dynres: bool,
     style: bool,
@@ -1220,6 +1424,16 @@ fn main_ui(
                     a.reset_view = true;
                 }
             });
+            if let Some(maps) = v.maps {
+                ui.menu_button("맵", |ui| {
+                    for m in &maps.maps {
+                        let here = v.level.is_some_and(|l| l.id == m.id);
+                        if ui.radio(here, &m.name).clicked() {
+                            a.open_map = Some(m.id.clone());
+                        }
+                    }
+                });
+            }
             ui.menu_button("보기", |ui| {
                 ui.label("품질");
                 for q in [Quality::Low, Quality::High] {
@@ -1254,7 +1468,7 @@ fn main_ui(
             if let Some(p) = v.project {
                 ui.separator();
                 ui.strong(&p.name);
-                ui.weak(&p.spec.title);
+                ui.weak(v.level.map_or(&p.spec.title, |l| &l.name));
             }
         });
     });
@@ -1292,7 +1506,11 @@ fn prompt_panel(
         .show(ui, |ui| {
             ui.add_space(4.0);
             ui.heading("프롬프트");
-            ui.weak("만들고 싶은 게임을 말로 설명하세요. 보낼 때마다 지금 게임을 고칩니다.");
+            ui.weak(if v.maps.is_some() {
+                "월드맵 프로젝트 — 요청은 무기·이동 능력·적 수치를 고칩니다. 맵은 월드맵 디자이너로 고칩니다."
+            } else {
+                "만들고 싶은 게임을 말로 설명하세요. 보낼 때마다 지금 게임을 고칩니다."
+            });
             ui.separator();
 
             let input_h = 150.0;
@@ -1393,6 +1611,17 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         );
     }
 
+    if v.loading {
+        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(16, 18, 24));
+        label(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            &format!("{} — 들어가는 중…", v.level.map_or("", |l| l.name.as_str())),
+            24.0 * px.max(1.0),
+            text,
+        );
+        return;
+    }
     if v.mode == Mode::Observe {
         let mut hint = String::from(
             "관찰 — 오른쪽 버튼 끌기: 둘러보기 · WASD/QE 이동 · Shift 빠르게 · F5 플레이",
@@ -1407,10 +1636,13 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
             14.0,
             text,
         );
-        let card = format!(
-            "{}\n{}\n목표: {}",
-            p.spec.title, p.spec.description, p.spec.goal.text
-        );
+        let card = match v.level {
+            Some(l) => format!("{}\n목표: {}", l.name, w.goal.text),
+            None => format!(
+                "{}\n{}\n목표: {}",
+                p.spec.title, p.spec.description, p.spec.goal.text
+            ),
+        };
         label(
             rect.left_bottom() + egui::vec2(10.0, -10.0),
             egui::Align2::LEFT_BOTTOM,
@@ -1426,6 +1658,21 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         return;
     }
     let c = rect.center();
+    // 누를 수 있는 것
+    if let Some(i) = w.nearby() {
+        let at = c + egui::vec2(0.0, 90.0) * px;
+        let line = format!("F   {}", i.label);
+        let font = egui::FontId::proportional(18.0 * px);
+        let size = painter.layout_no_wrap(line.clone(), font, text).size();
+        let back = egui::Rect::from_center_size(at, size + egui::vec2(28.0, 14.0) * px);
+        painter.rect_filled(back, 5.0, egui::Color32::from_black_alpha(190));
+        painter.rect_filled(
+            egui::Rect::from_min_size(back.min, egui::vec2(4.0 * px, back.height())),
+            0.0,
+            egui::Color32::from_rgb(255, 204, 36),
+        );
+        label(at, egui::Align2::CENTER_CENTER, &line, 18.0 * px, text);
+    }
     // 그래플 — 사거리 안에 걸 곳이 있으면 조준점 둘레에 고리
     if w.grapple_target().is_some() {
         painter.circle_stroke(
@@ -1741,7 +1988,13 @@ impl App for HyperApp {
                     self.play_now();
                     return;
                 }
-                if self.paused() {
+                if self.paused() || self.loading() {
+                    return;
+                }
+                if pressed(KeyCode::KeyF)
+                    && self.game_ui.as_ref().and_then(GameUi::top) == Some("hud")
+                {
+                    self.interact();
                     return;
                 }
                 let axis = |pos, neg| f32::from(u8::from(key(pos))) - f32::from(u8::from(key(neg)));
@@ -1792,8 +2045,12 @@ impl App for HyperApp {
                     aim: (self.cursor_locked && input.button_held(MouseButton::Right))
                         || self.auto_aim,
                 };
-                if let Some(w) = self.world.as_mut() {
+                let travel = self.world.as_mut().and_then(|w| {
                     w.step(dt, &controls);
+                    w.travel.take()
+                });
+                if let Some((map, spawn)) = travel {
+                    self.enter_map(&map, &spawn);
                 }
             }
             _ => {
@@ -1845,23 +2102,21 @@ impl App for HyperApp {
         self.ensure_sky();
         self.joints.clear();
         // 필드 단위로 빌린다 — 아래에서 self.commands 를 고쳐 쓰므로
-        let (baked, probes) = match &self.baked {
-            Some((mesh, key, probes)) if *key == self.bake_key => (Some(*mesh), Some(probes)),
-            _ => (None, None),
-        };
+        let baked = self.baked.iter().find(|b| b.key == self.bake_key);
         if let (Some(world), Some(project), Some(meshes)) =
             (self.world.as_ref(), self.project.as_ref(), self.meshes)
         {
             render::build(
                 &render::Frame {
                     world,
-                    spec: &project.spec,
+                    spec: self.level.as_ref().map_or(&project.spec, |l| &l.spec),
                     camera: &self.view_cam,
                     playing: self.mode == Some(Mode::Play),
                     alpha,
                     viewport: self.viewport,
-                    baked,
-                    probes,
+                    baked: baked.map(|b| b.mesh),
+                    chunks: baked.map_or(&[], |b| &b.chunks),
+                    probes: baked.map(|b| &b.probes),
                     live_lights: self.quality.live_lights(),
                     models: &self.models,
                     style: self.style_on,
@@ -2019,6 +2274,9 @@ mod tests {
                 busy: None,
                 status: None,
                 hud: None,
+                loading: false,
+                maps: None,
+                level: None,
                 baking: false,
                 quality: Quality::High,
                 dynres: true,

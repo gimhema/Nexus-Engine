@@ -1423,6 +1423,7 @@ dependencies = [
  "nexus-render",
  "nexus-render-wgpu",
  "nexus-ui",
+ "nexus-world",
  "png",
  "schemars",
  "serde",
@@ -1983,6 +1984,17 @@ dependencies = [
  "nexus-core",
  "nexus-render",
  "ron",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nexus-world"
+version = "0.1.0"
+dependencies = [
+ "nexus-core",
+ "nexus-render",
+ "png",
  "serde",
  "serde_json",
 ]
@@ -4734,6 +4746,23 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "world-designer"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-winit",
+ "nexus-assets",
+ "nexus-core",
+ "nexus-platform",
+ "nexus-render",
+ "nexus-render-wgpu",
+ "nexus-world",
+ "png",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "writeable"

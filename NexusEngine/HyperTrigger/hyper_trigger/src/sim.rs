@@ -14,6 +14,7 @@
 //! 물리 엔진(Rapier 등)을 쓰지 않은 이유: 지금 지형이 상자뿐이라 축별 밀어내기로 충분하고, 결정적이다.
 //! 경사면·메쉬 지형이 들어오면 그때 바꾼다.
 
+pub mod place;
 mod shots;
 
 pub use shots::{Impact, ImpactKind, JOIN_TIME, MARK_LIFE, Mark, Projectile};
@@ -21,6 +22,9 @@ pub use shots::{Impact, ImpactKind, JOIN_TIME, MARK_LIFE, Mark, Projectile};
 use std::collections::HashMap;
 
 use nexus_core::{Vec2, Vec3};
+use nexus_world::TerrainData;
+
+pub use place::Place;
 
 use crate::spec::{GameSpec, GoalKind, GoalSpec, MoveSpec, ShotSpec, WeaponSpec};
 
@@ -350,8 +354,10 @@ pub struct Prop {
     pub yaw: f32,
     pub height: f32,
     pub solid: bool,
-    /// 판정 상자 — 아직 모르면(모델을 읽기 전·없음) `None`.
+    /// 모델의 경계 — 아직 모르면(모델을 읽기 전·없음) `None`.
     pub bounds: Option<Aabb>,
+    /// 막는 상자 — 나무는 줄기만.
+    pub body: Option<Aabb>,
 }
 
 /// 적 하나.
@@ -498,6 +504,14 @@ pub struct World {
     /// 화면 효과용 난수 — 게임 난수와 따로라 효과가 결과를 바꾸지 않는다.
     fx_rng: u64,
     scratch: Vec<u32>,
+    /// 맵에서 온 규칙 (`sim/place.rs`) — 맵이 없으면 비어 있다.
+    pub place: Place,
+    /// 넘어갈 맵과 스폰 — 앱이 보고 맵을 바꾼다.
+    pub travel: Option<(String, String)>,
+    in_exit: bool,
+    region: Option<usize>,
+    /// 적의 처음 모습 — 거점이 다시 찰 때 쓴다.
+    fresh: Vec<Enemy>,
 }
 
 impl World {
@@ -613,6 +627,7 @@ impl World {
                     height: p.height,
                     solid: p.solid,
                     bounds: None,
+                    body: None,
                 })
                 .collect(),
             weapons: spec.weapons.clone(),
@@ -627,6 +642,11 @@ impl World {
             rng: seed ^ 0x9E37_79B9_7F4A_7C15,
             fx_rng: seed,
             scratch: Vec::new(),
+            place: Place::default(),
+            travel: None,
+            in_exit: false,
+            region: None,
+            fresh: Vec::new(),
         }
     }
 
@@ -656,14 +676,17 @@ impl World {
             return;
         }
         prop.bounds = Some(bounds);
+        prop.body = Some(if prop.model.contains("_tree") {
+            let c = bounds.center();
+            let thin = bounds.size() * Vec3::new(0.12, 0.12, 1.0);
+            Aabb::from_center(c, thin)
+        } else {
+            bounds
+        });
         // 지형 뒤를 막히는 소품으로 다시 채우고 격자를 새로 — 모델을 처음 읽을 때 한 번씩이라 싸다
         self.blocks.truncate(self.block_colors.len());
-        self.blocks.extend(
-            self.props
-                .iter()
-                .filter(|p| p.solid)
-                .filter_map(|p| p.bounds),
-        );
+        self.blocks
+            .extend(self.props.iter().filter(|p| p.solid).filter_map(|p| p.body));
         self.grid = Grid::build(&self.blocks);
     }
 
@@ -709,10 +732,19 @@ impl World {
             return;
         }
         self.time += dt;
-        self.step_player(dt, controls);
+        let mut controls = *controls;
+        if self.place.peaceful {
+            // 대기실 — 무기를 내린다
+            controls.fire = false;
+            controls.aim = false;
+            controls.reload = false;
+            controls.grapple = false;
+        }
+        self.step_player(dt, &controls);
+        self.step_place();
         self.step_enemies(dt);
         self.step_projectiles(dt);
-        if self.state == State::Playing {
+        if self.state == State::Playing && !self.place.open {
             self.check_goal();
         }
     }
@@ -887,6 +919,7 @@ impl World {
         let moved = move_body(
             &self.blocks,
             &self.grid,
+            self.place.terrain.as_deref(),
             &mut self.scratch,
             p.pos,
             PLAYER_HALF,
@@ -903,6 +936,9 @@ impl World {
         p.on_ground = moved.ground;
         if moved.ground || (moved.ceiling && p.vel.z > 0.0) {
             p.vel.z = 0.0;
+        }
+        if moved.slide {
+            p.vel.z = p.vel.z.max(-4.0);
         }
         if p.pos.z < KILL_Z {
             p.health = 0;
@@ -1008,6 +1044,13 @@ impl World {
                 Some(best.map_or(t, |b| b.min(t)))
             })
             .map(|t| p.z - t)
+            .into_iter()
+            .chain(
+                self.place
+                    .floor(p.x, p.y)
+                    .filter(|h| *h <= p.z && p.z - h <= max_drop),
+            )
+            .reduce(f32::max)
     }
 
     /// 광선이 처음 닿는 거리와 (적이면) 그 적 번호. `skip` 적은 빼고 본다.
@@ -1018,7 +1061,9 @@ impl World {
         range: f32,
         skip: Option<usize>,
     ) -> (f32, Option<usize>) {
-        let mut best = range;
+        let mut best = self
+            .terrain_ray(origin, dir, range)
+            .map_or(range, |(t, _)| t);
         let mut who = None;
         for b in &self.blocks {
             if let Some(t) = b.ray(origin, dir)
@@ -1053,6 +1098,7 @@ impl World {
             .blocks
             .iter()
             .any(|b| b.ray(from, dir).is_some_and(|t| t < len - 0.05))
+            && self.terrain_ray(from, dir, len - 0.05).is_none()
     }
 
     /// 옆걸음을 고른다 (시선 확인과 같은 주기). 사거리 안에서 플레이어를 보고 있으면
@@ -1109,10 +1155,18 @@ impl World {
                 let e = &self.enemies[i];
                 (e.eye(), e.pos.distance(self.player.pos))
             };
+            if self.sleeps(i, dist) {
+                continue;
+            }
+            let sight = if self.place.open {
+                place::OPEN_SIGHT
+            } else {
+                SIGHT_RANGE
+            };
             self.enemies[i].sight_timer -= dt;
             if self.enemies[i].sight_timer <= 0.0 {
                 self.enemies[i].sight_timer += SIGHT_INTERVAL;
-                let sees = dist <= SIGHT_RANGE && self.clear_line(eye, target);
+                let sees = dist <= sight && self.clear_line(eye, target);
                 let now = self.time;
                 let e = &mut self.enemies[i];
                 e.sees_player = sees;
@@ -1151,6 +1205,7 @@ impl World {
             let moved = move_body(
                 &self.blocks,
                 &self.grid,
+                self.place.terrain.as_deref(),
                 &mut self.scratch,
                 e.pos,
                 half,
@@ -1166,6 +1221,8 @@ impl World {
             }
             if moved.ground || moved.ceiling {
                 e.vel_z = 0.0;
+            } else if moved.slide {
+                e.vel_z = e.vel_z.max(-4.0);
             }
             if e.pos.z < KILL_Z {
                 e.health = 0;
@@ -1268,6 +1325,8 @@ struct Moved {
     ground: bool,
     /// 위로 막혔다 (천장).
     ceiling: bool,
+    /// 가파른 지형에서 미끄러지는 중.
+    slide: bool,
 }
 
 /// 몸 상자를 `delta` 만큼 옮긴다 — X, Y, Z 차례로 밀어내고, 땅에 있으면 턱을 올라선다.
@@ -1275,6 +1334,7 @@ struct Moved {
 fn move_body(
     blocks: &[Aabb],
     grid: &Grid,
+    terrain: Option<&TerrainData>,
     scratch: &mut Vec<u32>,
     feet: Vec3,
     half: f32,
@@ -1295,6 +1355,12 @@ fn move_body(
     let blocked = |p: Vec3| -> Option<Aabb> {
         let body = Aabb::body(p, half, height);
         near.iter().find(|b| body.overlaps(b)).copied()
+    };
+
+    // 지형 — 오르막이면 올려 주고, 가파르거나 머리가 막히면 그 축은 못 간다
+    let climbed = |from: Vec3, to: Vec3| match terrain {
+        Some(t) => place::climb(t, from, to).filter(|p| p.z <= to.z || blocked(*p).is_none()),
+        None => Some(to),
     };
 
     let mut pos = feet;
@@ -1324,7 +1390,7 @@ fn move_body(
             if blocked(next).is_none() {
                 pos = next;
             }
-        } else {
+        } else if let Some(next) = climbed(pos, next) {
             pos = next;
         }
     }
@@ -1353,10 +1419,16 @@ fn move_body(
             ground = blocked(probe).is_some();
         }
     }
+    let mut slide = false;
+    if let Some(t) = terrain {
+        let s = place::settle(t, pos, delta, grounded, ground, |p| blocked(p).is_none());
+        (pos, ground, slide) = (s.pos, s.ground, s.slide);
+    }
     Moved {
         pos,
         ground,
         ceiling,
+        slide,
     }
 }
 

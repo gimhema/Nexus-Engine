@@ -117,12 +117,12 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     var out: VsOut;
     out.clip = camera.view_proj * vec4<f32>(world, 1.0);
 
-    // NDC 깊이는 clip.z / w 다 — 정사영이면 w = 1, 원근이면 눌러 넣은 뒤 w 를 다시 곱한다.
+    // NDC 깊이는 clip.z / w 다 — 정사영이면 w = 1, 원근이면 w 를 곱한 식으로 눌러 넣는다(나누면 w = 0 인 정점에서 깨진다).
     // ① 층이 쓰는 구간으로 눌러 넣는다 — 지면이 오브젝트를 가리지 못하게 하는 장치다.
     // ② depth_bias 로 같은 층 안의 앞뒤를 정한다. 화면 위치(x, y)는 건드리지 않으므로
     //    월드 Z 와 달리 표시가 대상에서 떨어지지 않는다.
     let w = out.clip.w;
-    out.clip.z = (inst.depth_span.x + (out.clip.z / w) * inst.depth_span.y - inst.depth_bias) * w;
+    out.clip.z = (inst.depth_span.x - inst.depth_bias) * w + out.clip.z * inst.depth_span.y;
     out.color = inst.color;
     out.uv = uv;
     out.world = world;

@@ -97,7 +97,8 @@ fn to_clip(world: vec3<f32>, span: vec2<f32>, depth: f32) -> vec4<f32> {
     // 화면 좌표 메쉬는 z 가 픽셀이라 투영의 깊이 범위(±1)에 맞게 줄인다 (월드는 1)
     var clip = camera.view_proj * vec4<f32>(world.xy, world.z * depth, 1.0);
     // 원근이면 w != 1 이라 NDC 깊이(z/w)를 구간에 눌러 넣은 뒤 w 를 다시 곱한다 (정사영은 w = 1 이라 같다).
-    clip.z = (span.x + (clip.z / clip.w) * span.y) * clip.w;
+    // w 로 나누지 않는다 — 눈과 같은 평면의 정점(w = 0)에서 삼각형이 통째로 사라진다
+    clip.z = span.x * clip.w + clip.z * span.y;
     return clip;
 }
 

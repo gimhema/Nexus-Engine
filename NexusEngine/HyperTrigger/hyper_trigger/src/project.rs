@@ -302,16 +302,27 @@ pub fn create(parent: &Path, folder: &str, name: &str) -> Result<PathBuf, String
         .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
-/// 엔진에 딸린 샘플 프로젝트(`projects/sample`) — 실행 파일에서 위로 올라가며 찾고, 없으면 빌드한 저장소의 것.
+/// 엔진에 딸린 샘플 — 연습장과 월드맵.
+#[must_use]
+pub fn samples() -> Vec<PathBuf> {
+    sample().into_iter().chain(bundled("frontier")).collect()
+}
+
+/// 엔진에 딸린 샘플 프로젝트(`projects/sample`).
 #[must_use]
 pub fn sample() -> Option<PathBuf> {
+    bundled("sample")
+}
+
+/// `projects/<이름>` — 실행 파일에서 위로 올라가며 찾고, 없으면 빌드한 저장소의 것.
+fn bundled(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok();
     exe.iter()
         .flat_map(|p| p.ancestors())
         .chain(std::iter::once(
             Path::new(env!("CARGO_MANIFEST_DIR")).parent()?,
         ))
-        .map(|p| p.join("projects").join("sample"))
+        .map(|p| p.join("projects").join(name))
         .find(|p| is_project(p))
 }
 

@@ -32,6 +32,67 @@ use crate::spec::{GameSpec, GoalKind};
 const LOG_CHARS: &str =
     "처치 에게 쓰러졌다 자기 폭발에 추락했다 승리! 저장된 진행이 없어 새로 시작 초 m";
 
+/// 월드맵용 기본 화면 — `(이름, 내용, 부품인가)`.
+const WORLD_SCREENS: [(&str, &str, bool); 3] = [
+    ("mission", include_str!("../ui/mission.ui.ron"), false),
+    ("loadout", include_str!("../ui/loadout.ui.ron"), false),
+    (
+        "mission_row",
+        include_str!("../ui/parts/mission_row.ui.ron"),
+        true,
+    ),
+];
+
+/// 월드맵이 더한 목록과 이벤트 — 예전 카탈로그 파일에 없으면 채운다.
+fn extend_catalog(c: &mut Catalog) {
+    use nexus_ui::ValueType::{Bool, Int, Text};
+    let field = |(name, ty): (&str, nexus_ui::ValueType)| nexus_ui::FieldDef {
+        name: name.to_owned(),
+        ty,
+        label: String::new(),
+    };
+    type Fields = &'static [(&'static str, nexus_ui::ValueType)];
+    let lists: [(&str, &str, Fields); 2] = [
+        (
+            "missions",
+            "출격할 수 있는 지역",
+            &[("slot", Int), ("name", Text), ("detail", Text)],
+        ),
+        (
+            "arsenal",
+            "가진 무기 전부",
+            &[
+                ("slot", Int),
+                ("name", Text),
+                ("selected", Bool),
+                ("ammo", Int),
+                ("magazine", Int),
+            ],
+        ),
+    ];
+    for (name, label, fields) in lists {
+        if c.list_def(name).is_none() {
+            c.lists.push(nexus_ui::ListDef {
+                name: name.to_owned(),
+                label: label.to_owned(),
+                fields: fields.iter().copied().map(field).collect(),
+                sample: Vec::new(),
+            });
+        }
+    }
+    if c.event_def("travel").is_none() {
+        c.events.push(nexus_ui::EventDef {
+            name: String::from("travel"),
+            label: String::from("출격"),
+            args: vec![nexus_ui::ArgDef {
+                name: String::from("slot"),
+                ty: Int,
+                label: String::new(),
+            }],
+        });
+    }
+}
+
 /// 디스크(또는 내장)에서 읽은 UI 한 벌.
 struct Assets {
     theme: Theme,
@@ -67,6 +128,11 @@ impl Assets {
             images: builtin::default_images(),
             problems: Vec::new(),
         };
+        // 월드맵용 화면 — 프로젝트에 같은 이름이 있으면 아래에서 덮인다
+        for (id, text, part) in WORLD_SCREENS {
+            let screen = Screen::from_ron(text).expect("내장 화면");
+            if part { &mut a.parts } else { &mut a.screens }.insert(id.to_owned(), screen);
+        }
         let dir = project.join(UI_DIR);
         let mut problems = Vec::new();
         let mut fail = |path: &Path, e: String| problems.push(format!("{}: {e}", path.display()));
@@ -114,6 +180,7 @@ impl Assets {
             }
         }
 
+        extend_catalog(&mut a.catalog);
         let keys: BTreeSet<String> = a.images.keys().cloned().collect();
         let report = check_project(&a.screens, &a.parts, &a.catalog, &a.theme, &keys);
         problems.extend(
@@ -139,6 +206,8 @@ pub enum Command {
     Observe,
     /// 0 부터.
     SelectWeapon(usize),
+    /// 출격 화면의 몇째 지역 (0 부터).
+    Travel(usize),
     /// 다음(1)·이전(-1) 무기.
     StepWeapon(i64),
     OpenScreen(String),
@@ -170,6 +239,7 @@ impl Command {
             "pause" => Self::Pause,
             "quit_to_observe" => Self::Observe,
             "select_weapon" => Self::SelectWeapon(usize::try_from(int()? - 1).ok()?),
+            "travel" => Self::Travel(usize::try_from(int()? - 1).ok()?),
             "next_weapon" => Self::StepWeapon(1),
             "prev_weapon" => Self::StepWeapon(-1),
             "open_screen" => Self::OpenScreen(ev.args.first()?.as_str()?.to_owned()),
@@ -318,6 +388,23 @@ impl GameUi {
         }
         for e in &spec.enemies {
             self.ui.note_text(&e.name);
+        }
+    }
+
+    /// 맵에 적힌 글자를 미리 글자판에 넣는다.
+    pub fn note_place(&mut self, place: &crate::sim::Place) {
+        self.ui
+            .note_text("0123456789/ × m · 거점 진입 제압 출격 콘솔에서 지역을 고른다 준비 중");
+        self.ui.note_text(&place.objective);
+        for text in place
+            .camps
+            .iter()
+            .map(|c| &c.name)
+            .chain(place.regions.iter().map(|r| &r.name))
+            .chain(place.interacts.iter().map(|i| &i.label))
+            .chain(place.missions.iter().flat_map(|m| [&m.name, &m.detail]))
+        {
+            self.ui.note_text(text);
         }
     }
 
@@ -640,12 +727,10 @@ pub fn values(s: &Source<'_>) -> ValueMap {
     };
     // 목록은 앞에서부터 줄 수만큼만 보인다 — 든 무기가 늘 들어오게 창을 옮긴다
     let first = window_start(p.weapon, s.rows.0, w.weapons.len());
-    let weapons = w
+    let arsenal: Vec<Row> = w
         .weapons
         .iter()
         .enumerate()
-        .skip(first)
-        .take(s.rows.0)
         .map(|(i, wp)| {
             row(vec![
                 ("name", text(&wp.name)),
@@ -656,7 +741,23 @@ pub fn values(s: &Source<'_>) -> ValueMap {
             ])
         })
         .collect();
+    let weapons = arsenal.iter().skip(first).take(s.rows.0).cloned().collect();
     m.set_list("weapons", weapons);
+    m.set_list("arsenal", arsenal);
+    let missions = w
+        .place
+        .missions
+        .iter()
+        .enumerate()
+        .map(|(i, to)| {
+            row(vec![
+                ("slot", int(i + 1)),
+                ("name", text(&to.name)),
+                ("detail", text(&to.detail)),
+            ])
+        })
+        .collect();
+    m.set_list("missions", missions);
     let log = w
         .log
         .iter()
@@ -737,6 +838,11 @@ mod tests {
     fn every_catalog_value_and_field_is_supplied_with_the_right_type() {
         let (ui, mut world, settings) = ui();
         world.say(String::from("기록"));
+        world.place.missions.push(crate::sim::place::Mission {
+            map: String::from("wasteland"),
+            name: String::from("황무지"),
+            detail: String::from("384 × 384m"),
+        });
         let m = values(&source(&world, &settings, ui.hud_rows()));
         for def in &ui.catalog.values {
             let v = m.value(&def.name).unwrap_or_else(|| panic!("{}", def.name));

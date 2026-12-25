@@ -420,7 +420,7 @@ pub struct PropSpec {
     pub pos: [f32; 3],
     /// 돌린 방향 (도, 0 = +X, 반시계 +).
     pub yaw_deg: f32,
-    /// 키 (m) — 모델을 이 높이로 늘이고 줄인다.
+    /// 키 (m) — 모델을 이 높이로 늘이고 줄인다. 0 이면 모델의 원래 키.
     pub height: f32,
     /// 막힘 — true 면 지나갈 수 없고 총알도 막는다(엄폐물).
     pub solid: bool,
@@ -762,7 +762,8 @@ impl GameSpec {
         for p in &mut self.props {
             p.pos = point(p.pos);
             p.yaw_deg = finite(p.yaw_deg, 0.0);
-            p.height = finite(p.height, 1.0).clamp(0.1, 30.0);
+            // 0 은 모델 그대로
+            p.height = finite(p.height, 0.0).clamp(0.0, 30.0);
         }
         if self.weapons.len() > MAX_WEAPONS {
             self.weapons.truncate(MAX_WEAPONS);

@@ -69,6 +69,12 @@ impl LoadedModel {
         }
     }
 
+    /// 모델의 원래 키 (m).
+    #[must_use]
+    pub fn height(&self) -> f32 {
+        self.height
+    }
+
     /// 모델 공간의 가장 높은 곳 (m) — 총이면 손잡이 위 조준경·가늠자 높이.
     #[must_use]
     pub fn top(&self) -> f32 {

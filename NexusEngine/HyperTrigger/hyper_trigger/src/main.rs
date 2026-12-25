@@ -11,6 +11,7 @@ mod game_ui;
 mod generate;
 mod icon_art;
 mod launcher;
+mod level;
 mod models;
 mod perf;
 mod project;

@@ -488,6 +488,56 @@ fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<Ren
     }
 }
 
+/// GPU 에 올린 지형 조각.
+#[derive(Clone, Debug)]
+pub struct TerrainChunk {
+    pub center: Vec3,
+    pub radius: f32,
+    /// 거리별 단계 — 0 이 가장 촘촘하다.
+    pub lods: Vec<MeshId>,
+}
+
+/// 지형 단계를 바꾸는 거리 (m) — 조각 가장자리까지.
+const LOD_STEP: f32 = 90.0;
+
+/// 공이 화면에 들어오는가 — 시야를 감싼 원뿔로 넉넉하게 본다. `limit` 보다 멀면 안 보이는 것으로 친다.
+fn in_view(camera: &Camera3d, center: Vec3, radius: f32, limit: f32) -> bool {
+    let d = center - camera.pos;
+    let dist = d.length();
+    if dist <= radius {
+        return true;
+    }
+    if dist - radius > limit {
+        return false;
+    }
+    let tan = (camera.fov_y * 0.5).tan();
+    let (sin, cos) = (tan * camera.aspect().hypot(1.0)).atan().sin_cos();
+    let along = d.dot(camera.forward());
+    let across = (d - camera.forward() * along).length();
+    across * cos - along * sin <= radius
+}
+
+/// 땅에 붙는 판의 변환 — 비탈이면 기울인다.
+fn on_ground(w: &World, at: Vec3, size: f32) -> Mat4 {
+    let normal = w
+        .place
+        .terrain
+        .as_ref()
+        .filter(|t| {
+            t.height_at(at.x, at.y)
+                .is_some_and(|h| (h - at.z).abs() < 0.1)
+        })
+        .and_then(|t| t.normal_at(at.x, at.y))
+        .unwrap_or(Vec3::Z);
+    // 비탈에서는 판이 옆 삼각형에 묻히지 않게 조금 더 띄운다
+    let lift = 0.015 + (1.0 - normal.z) * size * 0.4;
+    Mat4::from_scale_rotation_translation(
+        Vec3::new(size, size, 1.0),
+        Quat::from_rotation_arc(Vec3::Z, normal),
+        at + normal * lift,
+    )
+}
+
 /// 그릴 때 필요한 것들.
 #[derive(Debug)]
 pub struct Frame<'a> {
@@ -500,6 +550,8 @@ pub struct Frame<'a> {
     pub viewport: [u32; 4],
     /// 구운 정적 지형 — 아직 없으면(굽는 중) 큐브로 그린다.
     pub baked: Option<MeshId>,
+    /// 구운 지형 조각 (맵에 지형이 있으면).
+    pub chunks: &'a [TerrainChunk],
     /// 구운 라이트 프로브 — 있으면 캐릭터가 그림자·광원을 이것으로 받고, 명세 광원은 보내지 않는다.
     pub probes: Option<&'a ProbeGrid>,
     /// 실시간 점광원 상한 (품질 단계).
@@ -866,6 +918,12 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     }
 
     let w = f.world;
+    // 안개가 다 덮는 곳은 그리지 않는다
+    let limit = if env.fog.enabled() {
+        env.fog.end
+    } else {
+        f.camera.far
+    };
     // 조명은 늘 켠다 — 반구 주변광(하늘 ↔ 땅)과 안개가 여기 실린다.
     // 주변광은 캐릭터용이다 — 구운 지형은 정점의 빛을 쓰고 이 값을 보지 않는다.
     let character = character_ambient(f.spec);
@@ -967,9 +1025,25 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         }
     }
 
+    for c in f.chunks {
+        if !in_view(f.camera, c.center, c.radius, limit) {
+            continue;
+        }
+        // 낮음 품질은 한 단계 일찍 성기게
+        let near = (c.center.distance(f.camera.pos) - c.radius).max(0.0);
+        let lod = (near / if f.high { LOD_STEP } else { LOD_STEP * 0.6 }) as usize;
+        if let Some(&mesh) = c.lods.get(lod.min(c.lods.len().saturating_sub(1))) {
+            out.push(draw_tinted(mesh, Mat4::IDENTITY, [1.0; 4]));
+        }
+    }
+
     // 블롭 그림자 — 지형 뒤, 적 앞에 낸다(반투명이라 아래 지형이 먼저 그려져 있어야 한다)
     for e in w.enemies.iter().filter(|e| e.alive()) {
         let pos = e.prev_pos.lerp(e.pos, f.alpha);
+        // 그림자는 가까운 것만 보인다
+        if !in_view(f.camera, pos, 2.0, limit.min(90.0)) {
+            continue;
+        }
         let Some(ground) = w.ground_below(pos + Vec3::Z * 0.1, 6.0) else {
             continue;
         };
@@ -978,10 +1052,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         let size = e.half() * 5.5 * (1.0 - lift / 8.0).max(0.4);
         out.push(RenderCommand::DrawMesh {
             mesh: meshes.shadow,
-            transform: boxed(
-                Vec3::new(pos.x, pos.y, ground + 0.015),
-                Vec3::new(size, size, 1.0),
-            ),
+            transform: on_ground(w, Vec3::new(pos.x, pos.y, ground), size),
             tint: [1.0, 1.0, 1.0, (1.0 - lift / 6.0).clamp(0.2, 1.0)],
             joints: None,
             dye: [1.0; 4],
@@ -993,7 +1064,15 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         let Some(model) = f.models.get(&p.model) else {
             continue;
         };
-        let factor = probe_factor(f.probes, p.pos + Vec3::Z * (p.height * 0.5), character);
+        let reach = p
+            .bounds
+            .map_or(p.height.max(1.0), |b| b.size().length() * 0.5);
+        let middle = p.pos + Vec3::Z * (p.height * 0.5);
+        // 멀어서 몇 픽셀밖에 안 되는 것도 뺀다
+        if !in_view(f.camera, middle, reach, limit.min(reach * 130.0)) {
+            continue;
+        }
+        let factor = probe_factor(f.probes, middle, character);
         let [r, g, b] = lit_color([1.0; 3], factor);
         out.push(draw_tinted(
             model.mesh,
@@ -1003,7 +1082,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         let size = model.half_width(p.height) * 4.5;
         out.push(RenderCommand::DrawMesh {
             mesh: meshes.shadow,
-            transform: boxed(p.pos + Vec3::Z * 0.015, Vec3::new(size, size, 1.0)),
+            transform: on_ground(w, p.pos, size),
             tint: [1.0; 4],
             joints: None,
             dye: [1.0; 4],
@@ -1015,6 +1094,9 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     let mut enemy_muzzles: Vec<Option<Vec3>> = vec![None; w.enemies.len()];
     for (index, e) in w.enemies.iter().enumerate() {
         let pos = e.prev_pos.lerp(e.pos, f.alpha);
+        if !in_view(f.camera, pos + Vec3::Z, e.height, limit.min(260.0)) {
+            continue;
+        }
         let half = e.half();
         let factor = probe_factor(f.probes, pos + Vec3::Z * (e.height * 0.6), character);
         if let Some(model) = f.models.get(&e.model) {
@@ -1110,7 +1192,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     }
 
     // 목표 지점
-    if f.spec.goal.kind == GoalKind::Reach {
+    if f.spec.goal.kind == GoalKind::Reach && !w.place.open {
         let c = Vec3::from(f.spec.goal.center);
         let r = f.spec.goal.radius;
         let pulse = 0.75 + 0.25 * (w.time * 4.0).sin();
@@ -1123,6 +1205,28 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
             meshes.glow,
             boxed(c + Vec3::Z * 4.0, Vec3::new(0.12, 0.12, 8.0)),
             [1.0, 0.9, 0.35],
+        ));
+    }
+
+    // 출구 — 빛나는 문틀
+    for e in &w.place.exits {
+        let (b, c) = (e.bounds.size(), e.bounds.center());
+        if !in_view(f.camera, c, b.length(), limit) {
+            continue;
+        }
+        let wide = b.x.max(b.y);
+        let side = if b.x >= b.y { Vec3::X } else { Vec3::Y };
+        let pulse = 0.75 + 0.25 * (w.time * 3.0).sin();
+        let color = [0.3 * pulse, 0.85 * pulse, pulse];
+        let post = Vec3::new(0.16, 0.16, b.z);
+        for k in [-0.5, 0.5] {
+            out.push(draw(meshes.glow, boxed(c + side * (wide * k), post), color));
+        }
+        let bar = side * wide + (Vec3::ONE - side) * 0.16;
+        out.push(draw(
+            meshes.glow,
+            boxed(c + Vec3::Z * (b.z * 0.5), bar),
+            color,
         ));
     }
 
@@ -1145,7 +1249,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     }
 
     // 1인칭 총 모델과 그 총구 (월드) — 내 궤적도 총구에서 나간다
-    let holding = f.playing && w.state != State::Lost;
+    let holding = f.playing && w.state != State::Lost && !w.place.peaceful;
     let kick = if w.player.muzzle > 0.0 { 0.04 } else { 0.0 };
     let gun_model = w
         .weapon()
@@ -1492,6 +1596,7 @@ mod tests {
                     alpha: 0.5,
                     viewport: [0, 0, 800, 600],
                     baked,
+                    chunks: &[],
                     probes: None,
                     live_lights: 4,
                     models: &ModelLibrary::default(),
@@ -1530,6 +1635,7 @@ mod tests {
                     alpha: 0.0,
                     viewport: [0, 0, 1920, 1080],
                     baked: None,
+                    chunks: &[],
                     probes: None,
                     live_lights: 4,
                     models: &ModelLibrary::default(),
@@ -1727,6 +1833,7 @@ mod tests {
                 playing: false,
                 alpha: 0.0,
                 viewport: [0, 0, 800, 600],
+                chunks: &[],
                 baked: Some(MeshId::from_index(9)),
                 probes: None,
                 live_lights: 4,

@@ -14,11 +14,15 @@
 //! 결과는 메쉬 하나([`Baked`])다. 정점 `color` 는 블록 색(선형), `light` 는 구운 빛(선형, `w = 1`).
 //! 같은 입력이면 같은 결과다(난수 없음 — 광선 방향은 정점 위치의 해시로 돌린다).
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use nexus_core::Vec3;
 use nexus_render::MeshVertex;
+use nexus_world::{ChunkCoord, TerrainData, TerrainMesh, TerrainSpec};
 
 use crate::sim::Aabb;
 use crate::spec::{GameSpec, LightSpec, SunSpec};
@@ -39,6 +43,12 @@ const PROBE_MAX_Z: usize = 12;
 const AO_RADIUS: f32 = 3.5;
 /// 이보다 멀리 가면 하늘로 빠져나간 것으로 본다 (m).
 const FAR: f32 = 600.0;
+/// 지형 그림자를 찾는 거리 (m).
+const TERRAIN_SHADOW: f32 = 240.0;
+/// 지형 정점의 표본을 띄우는 높이 (m).
+const TERRAIN_LIFT: f32 = 0.25;
+/// 지형 프로브의 꼭대기 — 땅에서 잰 높이 (m).
+const PROBE_SKY: f32 = 9.8;
 /// 하늘 주변광 배율 — 탁 트인 바닥이 해와 합쳐 알베도 정도가 되게.
 pub const SKY_GAIN: f32 = 0.45;
 /// 먼 벽에 막힌 광선이 돌려주는 반사광 (하늘 주변광 대비).
@@ -75,6 +85,8 @@ pub struct BakeInput {
     /// 반구 광선 수와 격자 칸 (품질 단계).
     rays: usize,
     cell: f32,
+    /// 맵의 지형 — 격자 정점마다 굽는다.
+    terrain: Option<(Arc<TerrainData>, TerrainSpec)>,
     /// 이 입력을 알아보는 열쇠 — 같으면 다시 굽지 않는다.
     pub key: String,
 }
@@ -106,12 +118,37 @@ impl BakeInput {
             ambient: env.ambient,
             rays: rays.max(4),
             cell: cell.clamp(0.25, 4.0),
+            terrain: None,
             key,
         }
     }
 }
 
 impl BakeInput {
+    /// 맵의 지형을 더한다 — 높이·재질이 열쇠에 들어간다.
+    #[must_use]
+    pub fn with_terrain(mut self, terrain: Option<(Arc<TerrainData>, TerrainSpec)>) -> Self {
+        if let Some((data, spec)) = &terrain {
+            let mut h = DefaultHasher::new();
+            data.heights.hash(&mut h);
+            data.layers.hash(&mut h);
+            data.holes.hash(&mut h);
+            for l in &spec.layers {
+                l.color.map(f32::to_bits).hash(&mut h);
+            }
+            self.key.push_str(&format!(
+                "terrain{:x}{:?}{}{}{}",
+                h.finish(),
+                data.map_size,
+                data.cell,
+                data.min_height,
+                data.max_height
+            ));
+        }
+        self.terrain = terrain;
+        self
+    }
+
     /// 소품의 그림자 상자를 더한다 — 열쇠에도 들어가 상자가 바뀌면 다시 굽는다.
     #[must_use]
     pub fn with_occluders(mut self, boxes: Vec<Aabb>) -> Self {
@@ -129,12 +166,25 @@ impl BakeInput {
 pub struct Baked {
     pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u32>,
+    /// 지형 조각 (맵에 지형이 있으면).
+    pub chunks: Vec<BakedChunk>,
     /// 만든 면 수 (묻힌 면은 빠진다).
     pub faces: usize,
     /// 캐릭터용 빛 격자.
     pub probes: ProbeGrid,
     pub elapsed: Duration,
 }
+
+/// 구운 지형 조각 하나 — 거리별 단계마다 메쉬.
+#[derive(Debug)]
+pub struct BakedChunk {
+    pub center: Vec3,
+    pub radius: f32,
+    pub lods: Vec<TerrainMesh>,
+}
+
+/// 지형 거리별 단계 수.
+pub const TERRAIN_LODS: u8 = 3;
 
 /// 굽는다. `cancel` 이 서면 중간에 그만두고 `None`.
 #[must_use]
@@ -149,7 +199,8 @@ pub fn bake(input: &BakeInput, cancel: &AtomicBool) -> Option<Baked> {
         all.extend(input.occluders.iter().copied());
         Some(Bvh::build(&all))
     };
-    let ctx = Ctx::new(input, shading.as_ref().unwrap_or(&bvh), &bvh);
+    let ground = input.terrain.as_ref().map(|(t, _)| t.as_ref());
+    let ctx = Ctx::new(input, shading.as_ref().unwrap_or(&bvh), &bvh, ground);
 
     // 면 목록 — 묻힌 면은 뺀다
     let mut jobs = Vec::new();
@@ -208,14 +259,114 @@ pub fn bake(input: &BakeInput, cancel: &AtomicBool) -> Option<Baked> {
             vertices.extend(face_vertices);
         }
     }
-    let probes = bake_probes(&ctx, &input.boxes, threads, cancel)?;
+    let probes = bake_probes(
+        &ctx,
+        &input.boxes,
+        input.terrain.as_ref().map(|(t, _)| Arc::clone(t)),
+        threads,
+        cancel,
+    )?;
+    let chunks = match &input.terrain {
+        Some((data, spec)) => bake_terrain(&ctx, data, spec, threads, cancel)?,
+        None => Vec::new(),
+    };
     Some(Baked {
+        chunks,
         faces: jobs.len(),
         vertices,
         indices,
         probes,
         elapsed: started.elapsed(),
     })
+}
+
+/// 지형 격자 정점마다 빛을 구해 조각 메쉬에 넣는다. 멀리 볼 때 쓰는 단계도 같은 빛을 나눠 쓴다.
+fn bake_terrain(
+    ctx: &Ctx<'_>,
+    data: &TerrainData,
+    spec: &TerrainSpec,
+    threads: usize,
+    cancel: &AtomicBool,
+) -> Option<Vec<BakedChunk>> {
+    let rows: Vec<u32> = (0..data.rows).collect();
+    let parts: Vec<Option<Vec<(Vec3, Vec3)>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = rows
+            .chunks(rows.len().div_ceil(threads.max(1)).max(1))
+            .map(|part| {
+                scope.spawn(move || {
+                    let mut out = Vec::with_capacity(part.len() * data.cols as usize);
+                    for &gy in part {
+                        if cancel.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        for gx in 0..data.cols {
+                            let (x, y) = data.vertex_xy(gx, gy);
+                            let n = data.vertex_normal(gx, gy);
+                            let (u, v) = n.any_orthonormal_pair();
+                            let p = Vec3::new(x, y, data.vertex_height(gx, gy)) + n * TERRAIN_LIFT;
+                            // 벽 속에 묻힌 정점은 벽 밖 이웃과 이어지며 어두운 띠가 된다 — 하늘 아래로 친다
+                            let bvh = if ctx.bvh.inside(p) {
+                                ctx.empty
+                            } else {
+                                ctx.bvh
+                            };
+                            out.push(ctx.light_at(bvh, p, n, u, v));
+                        }
+                    }
+                    Some(out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    let mut light = Vec::with_capacity(data.cols as usize * data.rows as usize);
+    let mut sky = Vec::with_capacity(light.capacity());
+    for part in parts {
+        for (ambient, direct) in part? {
+            sky.push(ambient);
+            light.push(direct);
+        }
+    }
+    smooth_grid(&mut sky, data.cols as usize);
+    for (l, s) in light.iter_mut().zip(sky) {
+        *l += s;
+    }
+
+    let (nx, ny) = data.chunk_counts();
+    let mut chunks = Vec::with_capacity((nx * ny) as usize);
+    for y in 0..ny {
+        for x in 0..nx {
+            let mut lods = Vec::with_capacity(usize::from(TERRAIN_LODS));
+            for lod in 0..TERRAIN_LODS {
+                let mut mesh = data.chunk_mesh(ChunkCoord { x, y }, lod, spec);
+                for v in &mut mesh.vertices {
+                    // 치마 정점도 xy 는 격자 위다
+                    let gx = ((v.pos[0] + data.map_size[0] * 0.5) / data.cell).round() as u32;
+                    let gy = ((data.map_size[1] * 0.5 - v.pos[1]) / data.cell).round() as u32;
+                    let at = data.vertex_index(gx.min(data.cols - 1), gy.min(data.rows - 1));
+                    let l = light[at];
+                    v.light = [l.x, l.y, l.z, 1.0];
+                }
+                lods.push(mesh);
+            }
+            let (lo, hi) = lods[0].vertices.iter().fold(
+                (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                |(lo, hi), v| (lo.min(Vec3::from(v.pos)), hi.max(Vec3::from(v.pos))),
+            );
+            if lods[0].indices.is_empty() {
+                continue;
+            }
+            chunks.push(BakedChunk {
+                center: (lo + hi) * 0.5,
+                radius: (hi - lo).length() * 0.5,
+                lods,
+            });
+        }
+    }
+    Some(chunks)
 }
 
 /// 상자 면 하나의 격자.
@@ -268,6 +419,10 @@ impl Face {
 
 /// 굽는 동안 바뀌지 않는 것.
 struct Ctx<'a> {
+    /// 맵의 지형 — 상자와 함께 빛을 가린다.
+    ground: Option<&'a TerrainData>,
+    /// 아무것도 없는 것.
+    empty: &'static Bvh,
     bvh: &'a Bvh,
     /// 지형만 — 소품 상자 안에 들어간 지형 점은 이것으로 빛을 잰다 (안 그러면 새까매진다).
     terrain: &'a Bvh,
@@ -282,13 +437,21 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    fn new(input: &'a BakeInput, bvh: &'a Bvh, terrain: &'a Bvh) -> Self {
+    fn new(
+        input: &'a BakeInput,
+        bvh: &'a Bvh,
+        terrain: &'a Bvh,
+        ground: Option<&'a TerrainData>,
+    ) -> Self {
         let sun = if input.sun.intensity > 0.0 && input.sun.elevation_deg > -5.0 {
             linear(input.sun.color) * input.sun.intensity * SUN_GAIN
         } else {
             Vec3::ZERO
         };
+        static EMPTY: LazyLock<Bvh> = LazyLock::new(|| Bvh::build(&[]));
         Self {
+            ground,
+            empty: &EMPTY,
             bvh,
             terrain,
             occluders: &input.occluders,
@@ -305,9 +468,21 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// 상자와 지형 중 먼저 닿는 거리.
+    fn nearest(&self, bvh: &Bvh, p: Vec3, dir: Vec3, far: f32) -> Option<f32> {
+        let hit = bvh.nearest(p, dir, far);
+        let far = hit.unwrap_or(far);
+        self.ground.and_then(|g| march(g, p, dir, far)).or(hit)
+    }
+
+    fn occluded(&self, bvh: &Bvh, p: Vec3, dir: Vec3, far: f32) -> bool {
+        bvh.occluded(p, dir, far) || self.ground.is_some_and(|g| march(g, p, dir, far).is_some())
+    }
+
     fn bake_face(&self, f: &Face, color: [f32; 3]) -> Vec<MeshVertex> {
         let albedo = linear(color);
         let mut out = Vec::with_capacity((f.nu + 1) * (f.nv + 1));
+        let mut sky = Vec::with_capacity(out.capacity());
         // 가장자리 들이기는 면이 아주 좁으면 가운데까지만
         let edge_u = EDGE_EPS.min(f.du * 0.5);
         let edge_v = EDGE_EPS.min(f.dv * 0.5);
@@ -326,7 +501,8 @@ impl<'a> Ctx<'a> {
                     .iter()
                     .any(|o| sample.cmpge(o.min).all() && sample.cmple(o.max).all());
                 let bvh = if inside { self.terrain } else { self.bvh };
-                let light = self.light_at(bvh, sample, f.n, f.u, f.v);
+                let (ambient, light) = self.light_at(bvh, sample, f.n, f.u, f.v);
+                sky.push(ambient);
                 out.push(MeshVertex {
                     pos: pos.to_array(),
                     normal: f.n.to_array(),
@@ -336,11 +512,17 @@ impl<'a> Ctx<'a> {
                 });
             }
         }
+        smooth_grid(&mut sky, f.nv + 1);
+        for (v, sky) in out.iter_mut().zip(sky) {
+            for (l, s) in v.light.iter_mut().zip(sky.to_array()) {
+                *l += s;
+            }
+        }
         out
     }
 
     /// 한 점(면에서 조금 띄운 표본)의 빛 — 선형 RGB.
-    fn light_at(&self, bvh: &Bvh, p: Vec3, n: Vec3, u: Vec3, v: Vec3) -> Vec3 {
+    fn light_at(&self, bvh: &Bvh, p: Vec3, n: Vec3, u: Vec3, v: Vec3) -> (Vec3, Vec3) {
         // 하늘·AO — 반구 광선을 위치 해시만큼 돌려 정점마다 줄무늬가 겹치지 않게
         let spin = hash(p) * std::f32::consts::TAU;
         let (s, c) = spin.sin_cos();
@@ -348,16 +530,17 @@ impl<'a> Ctx<'a> {
         let mut ambient = Vec3::ZERO;
         for d in &self.hemisphere {
             let dir = ru * d.x + rv * d.y + n * d.z;
-            ambient += match bvh.nearest(p, dir, FAR) {
+            ambient += match self.nearest(bvh, p, dir, FAR) {
                 None => self.sky,
                 Some(t) => self.sky * (BOUNCE * (t / AO_RADIUS).min(1.0)),
             };
         }
-        let mut light = ambient * (SKY_GAIN / self.hemisphere.len() as f32);
+        let ambient = ambient * (SKY_GAIN / self.hemisphere.len() as f32);
+        let mut light = Vec3::ZERO;
 
         // 해
         let ndl = n.dot(self.sun_dir);
-        if ndl > 0.0 && self.sun != Vec3::ZERO && !bvh.occluded(p, self.sun_dir, FAR) {
+        if ndl > 0.0 && self.sun != Vec3::ZERO && !self.occluded(bvh, p, self.sun_dir, FAR) {
             light += self.sun * ndl;
         }
 
@@ -370,14 +553,55 @@ impl<'a> Ctx<'a> {
             }
             let dir = to / d;
             let wrap = ((n.dot(dir) + 0.25) / 1.25).max(0.0);
-            if wrap <= 0.0 || bvh.occluded(p, dir, d - 0.05) {
+            if wrap <= 0.0 || self.occluded(bvh, p, dir, d - 0.05) {
                 continue;
             }
             let t = 1.0 - d / radius;
             light += color * (t * t * wrap);
         }
-        light
+        (ambient, light)
     }
+}
+
+/// 하늘빛을 이웃과 고르게 섞는다(3×3, 두 번) — 정점마다 다른 광선의 잡음이
+/// 셀 명암의 경계에 걸려 얼룩이 되지 않게. 해·점광원의 그림자는 섞지 않는다.
+fn smooth_grid(values: &mut Vec<Vec3>, cols: usize) {
+    let rows = values.len() / cols;
+    for _ in 0..2 {
+        let mut out = Vec::with_capacity(values.len());
+        for r in 0..rows {
+            for c in 0..cols {
+                let mut sum = Vec3::ZERO;
+                let mut n = 0.0;
+                for y in r.saturating_sub(1)..(r + 2).min(rows) {
+                    for x in c.saturating_sub(1)..(c + 2).min(cols) {
+                        sum += values[y * cols + x];
+                        n += 1.0;
+                    }
+                }
+                out.push(sum / n);
+            }
+        }
+        *values = out;
+    }
+}
+
+/// 지형에 가려지는 거리 — 멀수록 성기게 훑는다(빛 가림용이라 정확한 교점이 필요 없다).
+fn march(ground: &TerrainData, p: Vec3, dir: Vec3, far: f32) -> Option<f32> {
+    let mut t = ground.cell * 0.5;
+    while t < far.min(TERRAIN_SHADOW) {
+        let q = p + dir * t;
+        if dir.z >= 0.0 && q.z > ground.max_height {
+            return None;
+        }
+        // 맵 밖은 트여 있다
+        ground.world_to_cell(q.x, q.y)?;
+        if ground.height_at(q.x, q.y).is_some_and(|h| q.z < h) {
+            return Some(t);
+        }
+        t += (t * 0.18).max(ground.cell * 0.5);
+    }
+    None
 }
 
 /// 라이트 프로브 격자 — 공중의 점마다 "여기 서 있는 캐릭터가 받는 빛"(선형 RGB).
@@ -391,6 +615,8 @@ pub struct ProbeGrid {
     step: Vec3,
     dims: [usize; 3],
     values: Vec<Option<Vec3>>,
+    /// 지형이 있으면 격자의 높이는 땅에서 잰다 — 언덕 위아래가 같은 촘촘함을 갖는다.
+    ground: Option<Arc<TerrainData>>,
 }
 
 impl ProbeGrid {
@@ -410,6 +636,10 @@ impl ProbeGrid {
         if self.values.is_empty() {
             return None;
         }
+        let p = match self.ground.as_ref().and_then(|g| g.height_at(p.x, p.y)) {
+            Some(h) => p - Vec3::Z * h,
+            None => p,
+        };
         let mut sum = Vec3::ZERO;
         let mut weight = 0.0;
         let mut base = [0usize; 3];
@@ -454,23 +684,37 @@ impl ProbeGrid {
 fn bake_probes(
     ctx: &Ctx<'_>,
     boxes: &[Aabb],
+    ground: Option<Arc<TerrainData>>,
     threads: usize,
     cancel: &AtomicBool,
 ) -> Option<ProbeGrid> {
-    let Some(first) = boxes.first() else {
-        return Some(ProbeGrid::default());
+    let (lo, hi, max_xy) = if let Some(g) = &ground {
+        let half = Vec3::new(g.map_size[0], g.map_size[1], 0.0) * 0.5;
+        (
+            Vec3::Z * 0.8 - half,
+            half + Vec3::Z * PROBE_SKY,
+            PROBE_MAX_XY * 2,
+        )
+    } else {
+        let Some(first) = boxes.first() else {
+            return Some(ProbeGrid::default());
+        };
+        let (lo, hi) = boxes.iter().fold((first.min, first.max), |(lo, hi), b| {
+            (lo.min(b.min), hi.max(b.max))
+        });
+        (
+            lo - Vec3::new(1.0, 1.0, 0.0),
+            hi + Vec3::new(1.0, 1.0, 3.0),
+            PROBE_MAX_XY,
+        )
     };
-    let (lo, hi) = boxes.iter().fold((first.min, first.max), |(lo, hi), b| {
-        (lo.min(b.min), hi.max(b.max))
-    });
-    let lo = lo - Vec3::new(1.0, 1.0, 0.0);
-    let hi = hi + Vec3::new(1.0, 1.0, 3.0);
+    let step_z = if ground.is_some() { 3.0 } else { PROBE_STEP_Z };
     let extent = hi - lo;
     let count = |len: f32, step: f32, max: usize| ((len / step).ceil() as usize + 1).clamp(2, max);
     let dims = [
-        count(extent.x, PROBE_STEP_XY, PROBE_MAX_XY),
-        count(extent.y, PROBE_STEP_XY, PROBE_MAX_XY),
-        count(extent.z, PROBE_STEP_Z, PROBE_MAX_Z),
+        count(extent.x, PROBE_STEP_XY, max_xy),
+        count(extent.y, PROBE_STEP_XY, max_xy),
+        count(extent.z, step_z, PROBE_MAX_Z),
     ];
     let step = Vec3::new(
         extent.x / (dims[0] - 1) as f32,
@@ -482,13 +726,16 @@ fn bake_probes(
         let x = i % dims[0];
         let y = (i / dims[0]) % dims[1];
         let z = i / (dims[0] * dims[1]);
-        lo + Vec3::new(x as f32 * step.x, y as f32 * step.y, z as f32 * step.z)
+        let p = lo + Vec3::new(x as f32 * step.x, y as f32 * step.y, z as f32 * step.z);
+        let floor = ground.as_ref().and_then(|g| g.height_at(p.x, p.y));
+        p + Vec3::Z * floor.unwrap_or(0.0)
     };
     let chunk = total.div_ceil(threads.max(1)).max(1);
     let parts: Vec<Option<Vec<Option<Vec3>>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..total)
             .step_by(chunk)
             .map(|start| {
+                let position = &position;
                 let end = (start + chunk).min(total);
                 scope.spawn(move || {
                     let mut out = Vec::with_capacity(end - start);
@@ -517,6 +764,7 @@ fn bake_probes(
         step,
         dims,
         values,
+        ground,
     })
 }
 
@@ -525,19 +773,19 @@ impl Ctx<'_> {
     fn probe_light(&self, p: Vec3) -> Vec3 {
         let mut sky = Vec3::ZERO;
         for d in &self.hemisphere {
-            sky += match self.bvh.nearest(p, *d, FAR) {
+            sky += match self.nearest(self.bvh, p, *d, FAR) {
                 None => self.sky,
                 Some(t) => self.sky * (BOUNCE * (t / AO_RADIUS).min(1.0)),
             };
         }
         let mut light = sky * (SKY_GAIN * 1.4 / self.hemisphere.len() as f32);
-        if self.sun != Vec3::ZERO && !self.bvh.occluded(p, self.sun_dir, FAR) {
+        if self.sun != Vec3::ZERO && !self.occluded(self.bvh, p, self.sun_dir, FAR) {
             light += self.sun * 0.7;
         }
         for &(pos, radius, color) in &self.lights {
             let to = pos - p;
             let d = to.length();
-            if d >= radius || d < 1e-4 || self.bvh.occluded(p, to / d, d - 0.05) {
+            if d >= radius || d < 1e-4 || self.occluded(self.bvh, p, to / d, d - 0.05) {
                 continue;
             }
             let t = 1.0 - d / radius;
@@ -739,6 +987,50 @@ impl Bvh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 언덕 하나와 낮은 해 — 반대쪽 땅이 그늘지고, 캐릭터 프로브도 따라간다.
+    #[test]
+    fn a_hill_shades_the_ground_and_the_probes_behind_it() {
+        let tspec = TerrainSpec {
+            cell: 2.0,
+            min_height: 0.0,
+            max_height: 40.0,
+            ..TerrainSpec::default()
+        };
+        let mut t = TerrainData::flat([128.0, 128.0], &tspec, 0.0);
+        for gy in 0..t.rows {
+            for gx in 0..t.cols {
+                let (x, y) = t.vertex_xy(gx, gy);
+                t.set_vertex_height(gx, gy, (24.0 - x.hypot(y)).max(0.0));
+            }
+        }
+        let mut spec = GameSpec::starter();
+        spec.blocks.clear();
+        spec.lights.clear();
+        spec.environment.sun.azimuth_deg = 0.0; // 해는 +X 쪽
+        spec.environment.sun.elevation_deg = 25.0;
+        spec.environment.sun.intensity = 1.0;
+        let input = BakeInput::from_spec(&spec, (8, 0.75)).with_terrain(Some((Arc::new(t), tspec)));
+        let baked = bake(&input, &AtomicBool::new(false)).unwrap();
+        assert_eq!(baked.chunks.len(), 4);
+        let light = |x: f32| {
+            baked
+                .chunks
+                .iter()
+                .flat_map(|c| &c.lods[0].vertices)
+                .find(|v| v.pos[0] == x && v.pos[1] == 0.0 && v.pos[2] > -0.1)
+                .unwrap()
+                .light[0]
+        };
+        assert!(
+            light(-30.0) < light(40.0) * 0.6,
+            "{} {}",
+            light(-30.0),
+            light(40.0)
+        );
+        let probe = |x: f32| baked.probes.sample(Vec3::new(x, 0.0, 1.0)).unwrap().x;
+        assert!(probe(-30.0) < probe(40.0) * 0.6);
+    }
     use crate::spec::BlockSpec;
 
     fn block(center: [f32; 3], size: [f32; 3]) -> BlockSpec {

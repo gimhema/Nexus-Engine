@@ -216,7 +216,11 @@ impl World {
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(t, b)| (t, b.normal_at(from + dir * t)));
         self.scratch = near;
-        hit
+        // 지형이 더 가까우면 그쪽
+        match (hit, self.terrain_ray(from, dir, len)) {
+            (Some(b), Some(t)) => Some(if t.0 < b.0 { t } else { b }),
+            (b, t) => b.or(t),
+        }
     }
 
     pub(super) fn step_projectiles(&mut self, dt: f32) {
@@ -375,7 +379,7 @@ impl World {
 }
 
 impl super::Player {
-    fn bounds(&self) -> Aabb {
+    pub(super) fn bounds(&self) -> Aabb {
         Aabb::body(self.pos, PLAYER_HALF, PLAYER_HEIGHT)
     }
 }
