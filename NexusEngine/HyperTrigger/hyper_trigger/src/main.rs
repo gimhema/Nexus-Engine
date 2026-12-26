@@ -27,6 +27,7 @@ mod sim;
 mod sky;
 mod spec;
 mod surface;
+mod traits;
 
 use nexus_platform::WindowConfig;
 

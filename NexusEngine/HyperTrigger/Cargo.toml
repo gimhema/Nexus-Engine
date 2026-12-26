@@ -7,8 +7,10 @@ members = [
     "crates/nexus-platform",
     "crates/nexus-render",
     "crates/nexus-render-wgpu",
+    "crates/nexus-sound",
     "crates/nexus-ui",
     "crates/nexus-world",
+    "apps/sound-designer",
     "apps/ui-designer",
     "apps/world-designer",
     "hyper_trigger",
@@ -30,6 +32,7 @@ nexus-core        = { path = "crates/nexus-core" }
 nexus-platform    = { path = "crates/nexus-platform" }
 nexus-render      = { path = "crates/nexus-render" }
 nexus-render-wgpu = { path = "crates/nexus-render-wgpu" }
+nexus-sound       = { path = "crates/nexus-sound" }
 nexus-ui          = { path = "crates/nexus-ui" }
 nexus-world       = { path = "crates/nexus-world" }
 
@@ -65,3 +68,7 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 all                        = { level = "warn", priority = -1 }
 undocumented_unsafe_blocks = "warn"      # unsafe 가 생기면 SAFETY: 주석 필수
+
+# 소리 합성은 최적화 없이는 손으로 만질 때마다 기다려야 한다.
+[profile.dev.package.nexus-sound]
+opt-level = 3

@@ -7,18 +7,17 @@ use crate::game_ui::{card, image, picture};
 use crate::loot::{Arsenal, BASE_SLOTS, Item, LootTable, STASH_MAX};
 use crate::parts::{FUSE, MAX_TIER, PRESETS, Part, PartSlot};
 use crate::spec::{Element, Rarity, WeaponSpec};
+use crate::traits::SLOTS_MAX;
 use nexus_ui::{Row, UiEvent, Value, ValueMap};
 
 /// 이 화면들이 열려 있을 때만 값을 채운다.
-pub const SCREENS: [&str; 4] = ["inventory", "dismantle", "weapon_mod", "loadout"];
+pub const SCREENS: [&str; 5] = ["inventory", "dismantle", "weapon_mod", "loadout", "traits"];
 /// 보관함 한 쪽의 칸 수 (8 × 5).
 const PAGE: usize = 40;
 /// 부품 한 쪽의 줄 수.
 const PARTS_PAGE: usize = 8;
 /// 달라지는 수치의 줄 수.
 const STATS: usize = 6;
-/// 장비 칸의 상한.
-const SLOTS_MAX: usize = 5;
 const SORTS: [&str; 3] = ["최근 순", "등급 순", "종류 순"];
 
 /// 화면에서 누른 것.
@@ -44,6 +43,9 @@ pub enum Act {
     Preset(usize),
     ApplyPreset,
     SavePreset,
+    /// 특성 표의 몇째 (0 부터).
+    Invest(usize),
+    Respec,
 }
 
 impl Act {
@@ -71,6 +73,8 @@ impl Act {
             "select_preset" => Self::Preset(index()?),
             "apply_preset" => Self::ApplyPreset,
             "save_preset" => Self::SavePreset,
+            "invest_trait" => Self::Invest(usize::try_from(int()?).ok()?),
+            "respec_traits" => Self::Respec,
             _ => return None,
         })
     }
@@ -250,7 +254,7 @@ impl Armory {
             Value::Text(format!("[{}] {name}", rarity.label())),
         );
         m.set("dismantle_warn", Value::Bool(rarity == Rarity::Legendary));
-        let (materials, part) = picked.map_or((0, None), |i| table.parts.salvage(i));
+        let (materials, part) = picked.map_or((0, None), |i| a.salvage(i, table));
         let mut rewards = vec![row([
             ("name", text("공용 재료")),
             ("icon", image("mat_common")),

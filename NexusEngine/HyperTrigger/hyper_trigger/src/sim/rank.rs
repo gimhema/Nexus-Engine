@@ -137,10 +137,14 @@ impl World {
     /// 경험치를 얻는다. 레벨이 오르면 체력이 가득 찬다.
     pub(super) fn earn(&mut self, xp: u32) {
         let Some(rank) = &mut self.rank else { return };
-        if rank.gain(xp) == 0 {
+        let up = rank.gain(xp);
+        if up == 0 {
             return;
         }
-        let line = format!("레벨 {} 달성", rank.level);
+        let mut line = format!("레벨 {} 달성", rank.level);
+        if self.loot.as_ref().is_some_and(|t| !t.traits.is_empty()) {
+            line += &format!(" · 특성 포인트 +{up} [K]");
+        }
         self.ranked_at = Some(self.time);
         self.fit_health();
         self.say(line);

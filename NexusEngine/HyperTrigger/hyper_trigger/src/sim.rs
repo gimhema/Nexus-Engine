@@ -18,6 +18,7 @@ pub mod body;
 pub mod element;
 mod gear;
 pub mod parkour;
+pub mod perks;
 pub mod place;
 pub mod rank;
 mod shots;
@@ -619,6 +620,10 @@ pub struct World {
     pub rank: Option<rank::Rank>,
     /// 마지막으로 레벨이 오른 시각.
     ranked_at: Option<f32>,
+    /// 찍은 특성 (`sim/perks.rs`) 과 싸우는 동안 변하는 것, 특성을 더하기 전의 이동 능력.
+    pub perks: perks::Perks,
+    edge: perks::Edge,
+    base_moves: MoveSpec,
     /// 무기마다 이어지는 옵션 상태 (`sim/gear.rs`).
     trigs: Vec<gear::Trig>,
     /// 방아쇠를 당긴 횟수.
@@ -791,6 +796,9 @@ impl World {
             last_hit: None,
             reacted: None,
             sounds: Vec::new(),
+            perks: perks::Perks::default(),
+            edge: perks::Edge::default(),
+            base_moves: spec.player.moves.clone(),
         }
     }
 
@@ -960,10 +968,11 @@ impl World {
         {
             p.prev_weapon = p.weapon;
             p.weapon = slot;
-            p.cooldown = p.cooldown.max(SWITCH_TIME + self.weapons[slot].tune.switch);
             p.reload = 0.0; // 바꾸면 재장전은 취소
             p.equip_at = now;
             let from = p.prev_weapon;
+            self.player.cooldown = self.player.cooldown.max(self.switch_time(slot));
+            self.stowed(from);
             self.switched(from, slot);
             self.sound(SoundEvent::WeaponEquip);
         }
@@ -1136,6 +1145,7 @@ impl World {
         }
 
         if dodged {
+            self.dodged(DODGE_TIME);
             self.sound(SoundEvent::Dodge);
         }
         if let Some(ev) = grapple_sfx {
@@ -1190,6 +1200,8 @@ impl World {
     /// 재장전과 쏘기.
     fn step_weapon(&mut self, dt: f32, c: &Controls) {
         let now = self.time;
+        self.step_perks(dt);
+        let reload_pace = self.reload_pace();
         let p = &mut self.player;
         // 벽·난간을 잡은 동안은 새로 쏘거나 재장전하지 못한다
         let mut c = *c;
@@ -1203,7 +1215,7 @@ impl World {
         let style = self.weapons.get(p.weapon).map(|w| w.reload_style);
         if p.reload > 0.0 {
             let before = 1.0 - p.reload / p.reload_total;
-            p.reload -= dt;
+            p.reload -= dt * reload_pace;
             if style == Some(crate::spec::ReloadStyle::Pump) {
                 let after = 1.0 - p.reload / p.reload_total;
                 let steps =
@@ -1289,10 +1301,14 @@ impl World {
             let buff = self.trigs.get(self.player.weapon).map_or(0.0, |t| t.buff);
             w.damage = (w.damage as f32 * (1.0 + buff)).round() as u32;
             self.sound(SoundEvent::WeaponFire(w.model.clone()));
-            self.fire_player(&w, last);
+            let breath = self.take_breath();
+            let sway = if breath.is_some() { 0.0 } else { self.sway() };
+            w.spread_deg *= sway;
+            self.fire_player(&w, last, breath.unwrap_or(1.0));
             // 반동은 쏜 다음에 — 첫 발은 조준한 곳으로 간다
             let p = &mut self.player;
-            p.kick = (p.kick + recoil_kick(&w) * w.tune.recoil * (1.0 - 0.5 * p.aim)).min(0.2);
+            p.kick =
+                (p.kick + recoil_kick(&w) * w.tune.recoil * (1.0 - 0.5 * p.aim) * sway).min(0.2);
         }
     }
 
@@ -1313,6 +1329,7 @@ impl World {
         self.player.ammo = weapons.iter().map(|w| w.magazine).collect();
         self.player.weapon = self.player.weapon.min(weapons.len().saturating_sub(1));
         self.weapons = weapons;
+        self.stow_all();
     }
 
     /// 든 무기를 바꾼다. `from` 은 새 칸마다 그 무기가 있던 칸 — 남은 탄이 따라가고, 새로 든 것은 가득 차 있다.
@@ -1325,13 +1342,13 @@ impl World {
                 *now = (*now).min(*n);
             }
         }
+        let switch = self.switch_time(self.player.weapon);
         let p = &mut self.player;
-        if from.get(p.weapon).copied().flatten() != Some(p.weapon)
-            && let Some(w) = self.weapons.get(p.weapon)
+        if from.get(p.weapon).copied().flatten() != Some(p.weapon) && p.weapon < self.weapons.len()
         {
             p.prev_weapon = p.weapon;
             p.reload = 0.0;
-            p.cooldown = p.cooldown.max(SWITCH_TIME + w.tune.switch);
+            p.cooldown = p.cooldown.max(switch);
             p.equip_at = self.time;
         }
     }
@@ -1554,7 +1571,13 @@ impl World {
             self.enemies[i].sight_timer -= dt;
             if self.enemies[i].sight_timer <= 0.0 {
                 self.enemies[i].sight_timer += SIGHT_INTERVAL;
-                let sees = dist <= sight && self.clear_line(eye, target);
+                // 「조용한 발」 — 아직 알아채지 못한 적에게만
+                let near = if self.enemies[i].alert {
+                    sight
+                } else {
+                    sight * (1.0 - self.perks.quiet)
+                };
+                let sees = dist <= near && self.clear_line(eye, target);
                 let now = self.time;
                 let e = &mut self.enemies[i];
                 e.sees_player = sees;
@@ -1572,9 +1595,10 @@ impl World {
             }
 
             let now = self.time;
+            let wounds = self.perks.wounds;
             let e = &mut self.enemies[i];
             // 기절·한기 — 0 이면 움직이지도 쏘지도 않는다
-            let pace = e.pace(now);
+            let pace = e.pace(now, wounds);
             if pace <= 0.0 {
                 e.strafe = 0.0;
             }
@@ -1663,7 +1687,7 @@ impl World {
                 };
                 if e.melee() {
                     // 휘두르기 — 회피 중이면 헛친다
-                    let damage = e.might() as i32;
+                    let damage = e.might(wounds) as i32;
                     self.sound_at(SoundEvent::EnemyFire(fire_kind), eye);
                     if self.player.dodge <= 0.0 {
                         self.hurt_player(damage, Some(i), eye);
@@ -1680,7 +1704,8 @@ impl World {
                 }
                 if e.shot.flies() {
                     // 투사체 — 지금 자리를 겨눈다(움직이면 피할 수 있다). 명중률이 낮을수록 흩어진다
-                    let (shot, damage, range) = (e.shot.clone(), e.might(), e.attack_range * 2.0);
+                    let (shot, damage, range) =
+                        (e.shot.clone(), e.might(wounds), e.attack_range * 2.0);
                     let cone = ((1.0 - e.accuracy) * 5.0).to_radians();
                     let muzzle = e.muzzle();
                     let dir = shots::aim_at(eye, target, &shot);
@@ -1690,7 +1715,7 @@ impl World {
                     continue;
                 }
                 let chance = e.accuracy * (1.0 - 0.5 * (dist / e.attack_range).min(1.0));
-                let damage = e.might() as i32;
+                let damage = e.might(wounds) as i32;
                 let from = e.muzzle();
                 let roll = next_f32(&mut self.rng);
                 self.sound_at(SoundEvent::EnemyFire(fire_kind), eye);

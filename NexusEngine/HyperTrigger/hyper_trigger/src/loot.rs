@@ -12,11 +12,13 @@ use crate::options::{Gear, OptionTable};
 use crate::parts::{Fitted, PRESETS, PartTable, Preset, Stack};
 use crate::sim::rank::Rank;
 use crate::spec::{Element, Rarity, WeaponOption, WeaponSpec};
+use crate::traits::TraitTable;
 use nexus_core::Vec3;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// 기본 장비 칸. 늘릴 때는 [`Arsenal::capacity`] 를 고친다.
+/// 기본 장비 칸. 특성이 늘린다 (`traits.rs`).
 pub const BASE_SLOTS: usize = 3;
 /// 보관함 크기.
 pub const STASH_MAX: usize = 120;
@@ -62,16 +64,23 @@ pub struct LootTable {
     pool: Vec<WeaponSpec>,
     pub options: OptionTable,
     pub parts: PartTable,
+    pub traits: TraitTable,
 }
 
 impl LootTable {
     /// 표가 비었거나 무기가 없으면 전리품이 없는 게임이다.
     #[must_use]
-    pub fn new(pool: &[WeaponSpec], options: OptionTable, parts: PartTable) -> Option<Self> {
+    pub fn new(
+        pool: &[WeaponSpec],
+        options: OptionTable,
+        parts: PartTable,
+        traits: TraitTable,
+    ) -> Option<Self> {
         (!pool.is_empty() && options.can_roll()).then(|| Self {
             pool: pool.to_vec(),
             options,
             parts,
+            traits,
         })
     }
 
@@ -173,7 +182,7 @@ pub fn mode(w: &WeaponSpec) -> &'static str {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Arsenal {
     version: u32,
-    /// 장비 칸 수.
+    /// 장비 칸 수 — 찍은 특성에서 나온다 ([`Arsenal::settle_traits`]).
     pub capacity: usize,
     /// 든 무기 — 칸 차례.
     pub equipped: Vec<Item>,
@@ -188,6 +197,9 @@ pub struct Arsenal {
     /// 공용 재료 — 분해해서 얻는다.
     #[serde(default)]
     pub materials: u32,
+    /// 찍은 특성 — id → 단계 (`traits.rs`).
+    #[serde(default)]
+    pub traits: BTreeMap<String, u32>,
     #[serde(default)]
     pub presets: Vec<Option<Preset>>,
     /// 다음에 붙일 이름표.
@@ -206,6 +218,7 @@ impl Arsenal {
             rank: Rank::default(),
             parts: Vec::new(),
             materials: 0,
+            traits: BTreeMap::new(),
             presets: Vec::new(),
             next_uid: 1,
         };
@@ -299,20 +312,18 @@ impl Arsenal {
 
     /// 본체가 없어진 무기를 들고 있으면 보관함으로 치우고 (없애지 않는다) 빈 칸을 시작 무기로 채운다.
     fn repair(&mut self, table: &LootTable) {
-        self.capacity = self.capacity.clamp(BASE_SLOTS, 5);
         self.rank = self.rank.sanitized();
         let (mut keep, lost): (Vec<_>, Vec<_>) = std::mem::take(&mut self.equipped)
             .into_iter()
             .partition(|i| table.build(i).is_some());
         self.stash.extend(lost);
-        let extra = keep.split_off(keep.len().min(self.capacity));
-        self.stash.extend(extra);
         for item in table.starting() {
             if keep.len() < BASE_SLOTS && !keep.iter().any(|k| k.base == item.base) {
                 keep.push(item);
             }
         }
         self.equipped = keep;
+        self.settle_traits(&table.traits);
         self.label();
     }
 
@@ -387,6 +398,7 @@ pub(crate) mod tests {
             &GameSpec::starter().weapons,
             OptionTable::load(&dir).unwrap(),
             PartTable::load(&dir).unwrap(),
+            TraitTable::load(&dir).unwrap(),
         )
         .unwrap()
     }

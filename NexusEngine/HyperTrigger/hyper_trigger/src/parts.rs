@@ -7,7 +7,7 @@
 //! | 성장 | 무기가 아니라 부품에 쌓인다 — 떼어도 부서지지 않고, 분해하면 돌려받는다 |
 //! | 같은 수치 | 부품끼리 **더한 뒤** 한 번 곱한다 |
 
-use crate::loot::{Arsenal, Item};
+use crate::loot::{Arsenal, Item, LootTable};
 use crate::spec::{Rarity, WeaponSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -399,11 +399,11 @@ impl Arsenal {
     }
 
     /// 보관함의 무기를 분해한다. 들고 있거나 잠긴 것은 안 된다.
-    pub fn dismantle(&mut self, uid: u64, table: &PartTable) -> bool {
+    pub fn dismantle(&mut self, uid: u64, table: &LootTable) -> bool {
         let at = self.stash.iter().position(|i| i.uid == uid && !i.locked);
         let Some(at) = at else { return false };
         let item = self.stash.remove(at);
-        let (materials, part) = table.salvage(&item);
+        let (materials, part) = self.salvage(&item, table);
         self.materials += materials;
         for p in item.parts.into_values().chain(part) {
             self.add_part(p, 1);
@@ -414,6 +414,14 @@ impl Arsenal {
     #[must_use]
     pub fn preset(&self, i: usize) -> Option<&Preset> {
         self.presets.get(i)?.as_ref()
+    }
+
+    /// 분해하면 얻는 것 — 특성 「고물상」까지.
+    #[must_use]
+    pub fn salvage(&self, item: &Item, table: &LootTable) -> (u32, Option<Part>) {
+        let (materials, part) = table.parts.salvage(item);
+        let more = 1.0 + self.perks(&table.traits).scrap;
+        ((materials as f32 * more).round() as u32, part)
     }
 
     /// 지금 든 무기와 부품을 조합으로.
@@ -570,13 +578,13 @@ mod tests {
         let uid = a.stash[0].uid;
         a.add_part(part("dot_sight", 1), 1);
         assert!(a.attach(uid, &part("dot_sight", 1), &t.parts));
-        assert!(!a.dismantle(uid, &t.parts), "잠겼다");
-        assert!(!a.dismantle(a.equipped[0].uid, &t.parts), "들고 있다");
+        assert!(!a.dismantle(uid, &t), "잠겼다");
+        assert!(!a.dismantle(a.equipped[0].uid, &t), "들고 있다");
         a.stash[0].locked = false;
         let (materials, extra) = t.parts.salvage(&a.stash[0]);
         let extra = extra.unwrap();
         assert_eq!((materials, extra.tier), (35, 2));
-        assert!(a.dismantle(uid, &t.parts));
+        assert!(a.dismantle(uid, &t));
         assert_eq!((a.materials, a.stash.len()), (35, 0));
         assert_eq!(total(&a), 2);
         assert!(a.part_count(&extra) >= 1);
@@ -604,7 +612,7 @@ mod tests {
         assert_eq!(a.apply_preset(1), Some(0));
         assert_eq!(a.preset(1), Some(&a.as_preset()));
         // 조합에 든 무기를 분해하면 그 칸 없이 불러온다
-        assert!(a.dismantle(held[0], &t.parts));
+        assert!(a.dismantle(held[0], &t));
         assert_eq!(a.apply_preset(0), Some(0));
         assert_eq!(a.equipped.len(), 2);
         assert!(a.apply_preset(3).is_none(), "빈 조합");

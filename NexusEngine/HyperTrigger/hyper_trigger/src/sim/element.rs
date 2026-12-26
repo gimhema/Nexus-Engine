@@ -281,10 +281,13 @@ impl Enemy {
     }
 
     /// 움직이고 쏘는 빠르기 (배).
-    pub(super) fn pace(&self, now: f32) -> f32 {
+    /// `wounds` 는 「깊은 상처」.
+    pub(super) fn pace(&self, now: f32, wounds: f32) -> f32 {
         if self.stunned(now) {
             0.0
-        } else if self.afflict.has(Element::Cold) || now < self.afflict.slow_until {
+        } else if self.afflict.has(Element::Cold) {
+            COLD_SPEED - wounds
+        } else if now < self.afflict.slow_until {
             COLD_SPEED
         } else {
             1.0
@@ -292,9 +295,9 @@ impl Enemy {
     }
 
     /// 한 발에 주는 피해.
-    pub(super) fn might(&self) -> u32 {
+    pub(super) fn might(&self, wounds: f32) -> u32 {
         if self.afflict.has(Element::Virus) {
-            (self.damage as f32 * VIRUS_DAMAGE).round() as u32
+            (self.damage as f32 * (VIRUS_DAMAGE - wounds)).round() as u32
         } else {
             self.damage
         }
@@ -330,6 +333,7 @@ impl World {
         // 옵션이 만든 탄은 처치·머리·반응 옵션을 일으키지 않는다
         let trigger = gun.filter(|g| !g.made);
         let might = self.might();
+        let (soak, embers) = (self.soak(), self.perks.embers);
         let rng = &mut self.rng;
         let Some(e) = self.enemies.get_mut(i).filter(|e| e.alive()) else {
             return ImpactKind::Enemy;
@@ -391,10 +395,10 @@ impl World {
             reaction = e.afflict.react(gun.element, &mut || next_f32(rng));
             if reaction.is_none() {
                 let full = e.gauge_full();
-                let amount = damage * (1.0 + gear.buildup);
-                if e.afflict
-                    .build(Status::new(gun.element, &gear), amount, full, now)
-                {
+                let amount = damage * (1.0 + gear.buildup) * soak * gun.soak;
+                let mut status = Status::new(gun.element, &gear);
+                status.left *= 1.0 + embers;
+                if e.afflict.build(status, amount, full, now) {
                     applied_status = Some(gun.element);
                 }
             }
@@ -431,6 +435,7 @@ impl World {
             self.sound_at(super::SoundEvent::EnemyDie { boss }, body);
             self.sound(super::SoundEvent::KillConfirm);
             self.earn(xp);
+            self.breathe();
             if let Some(g) = &trigger {
                 self.on_kill(g, i);
             }
@@ -445,6 +450,7 @@ impl World {
         }
         if let Some((r, s)) = reaction {
             self.react(r, i, (1.0 + s.power.0, 1.0 + s.power.1));
+            self.warmed();
             if trigger.is_some() {
                 self.chain(i, gear.map_or((0.0, 0, 0.0), |g| g.chain));
             }
@@ -515,6 +521,7 @@ impl World {
         let at = self.enemies[i].bounds().center();
         let (radius, power) = r.power();
         let might = self.might();
+        let stun = self.perks.stun;
         let radius = radius * wide;
         self.reacted = Some((r, now));
         self.sound_at(super::SoundEvent::Reaction(r), at);
@@ -548,7 +555,7 @@ impl World {
                 e.afflict.weak_until = now + WEAK_TIME;
                 if e.boss() {
                     e.afflict.slow_until = now + STUN_TIME;
-                } else if !e.organic && roll < STUN_CHANCE {
+                } else if !e.organic && roll < STUN_CHANCE + stun {
                     e.afflict.stun_until = now + STUN_TIME;
                 }
                 continue;
@@ -573,6 +580,7 @@ impl World {
     /// 걸린 상태의 시간을 먹이고 화상 피해를 준다.
     pub(super) fn step_afflictions(&mut self, dt: f32) {
         let now = self.time;
+        let hold = GAUGE_HOLD + self.perks.venom;
         for i in 0..self.enemies.len() {
             let e = &mut self.enemies[i];
             if !e.alive() {
@@ -586,7 +594,7 @@ impl World {
                 s.left > 0.0
             });
             a.gauges.retain_mut(|g| {
-                if now - g.2 > GAUGE_HOLD {
+                if now - g.2 > hold {
                     g.1 -= full * GAUGE_DECAY * dt;
                 }
                 g.1 > 0.0
@@ -887,13 +895,13 @@ mod tests {
     fn cold_slows_and_a_boss_is_only_slowed() {
         let mut w = range(&[Element::Cold], &[[10.0, 0.0, 0.0]]);
         shoot(&mut w, 0, 0, 60.0);
-        assert!((w.enemies[0].pace(w.time) - COLD_SPEED).abs() < 1e-6);
+        assert!((w.enemies[0].pace(w.time, 0.0) - COLD_SPEED).abs() < 1e-6);
         let mut w = range(&[Element::Shock, Element::Virus], &[[10.0, 0.0, 0.0]]);
         w.enemies[0].max_health = 1500;
         w.enemies[0].health = 1500;
         shoot(&mut w, 0, 0, 120.0);
         shoot(&mut w, 0, 1, 1.0);
         assert!(!w.enemies[0].stunned(w.time));
-        assert!(w.enemies[0].pace(w.time) < 1.0);
+        assert!(w.enemies[0].pace(w.time, 0.0) < 1.0);
     }
 }

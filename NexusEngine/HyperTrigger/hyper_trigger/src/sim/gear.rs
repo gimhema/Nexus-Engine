@@ -23,6 +23,8 @@ pub(super) struct Pull {
     pub element: Element,
     pub made: bool,
     pub volley: u32,
+    /// 상태를 쌓는 양 (배) — 「숨 고르기」.
+    pub soak: f32,
 }
 
 /// 플레이어 탄에 실리는 것.
@@ -36,6 +38,7 @@ pub struct Gun {
     pub(super) volley: u32,
     /// 처음 닿는 곳에서 터진다 (피해, 반경) — 「삼세번」.
     pub(super) burst: Option<(f32, f32)>,
+    soak: f32,
     gear: Gear,
     left: u32,
 }
@@ -48,6 +51,7 @@ impl Gun {
             made: false,
             volley,
             burst: None,
+            soak: 1.0,
             gear: *gear,
             left: MAX_CHAIN,
         }
@@ -98,6 +102,7 @@ impl Gun {
                 element: self.element,
                 made: self.made,
                 volley: self.volley,
+                soak: self.soak,
             }),
         }
     }
@@ -155,14 +160,15 @@ impl World {
         }
     }
 
-    /// 방아쇠 한 번 — `last` 는 탄창의 마지막 발인가.
-    pub(super) fn fire_player(&mut self, w: &WeaponSpec, last: bool) {
+    /// 방아쇠 한 번 — `last` 는 탄창의 마지막 발인가, `soak` 은 상태를 쌓는 양 (배).
+    pub(super) fn fire_player(&mut self, w: &WeaponSpec, last: bool, soak: f32) {
         let slot = self.player.weapon;
         let eye = self.player.eye();
         let fwd = self.player.forward();
         let gear = self.gear_of(slot);
         self.volley += 1;
         let mut gun = Gun::new(slot, w.element, self.volley, &gear);
+        gun.soak = soak;
         let trig = self.trig(slot);
         let fresh = std::mem::take(&mut trig.fresh);
         if std::mem::take(&mut trig.armed) {

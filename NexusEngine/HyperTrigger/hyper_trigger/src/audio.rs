@@ -3,6 +3,7 @@
 //! | | |
 //! |---|---|
 //! | 찾는 순서 | ① `<프로젝트>/assets/audio/` → ② 엔진 `assets/audio/`(`HT_AUDIO` 또는 실행 파일 위쪽) → ③ 내장 합성([`crate::sfx_gen`]) |
+//! | 변주 | `이름_02.wav` ~ `이름_08.wav` 가 옆에 있으면 돌려 가며 낸다 — 연사가 기계음처럼 들리지 않게. 사운드 디자이너(`apps/sound-designer`)가 만든다 |
 //! | 덮어쓰기 | 외부 도구(ElevenLabs·Suno 등)로 만든 `.wav`/`.ogg` 를 같은 이름으로 두면 코드 변경 없이 즉시 교체된다 |
 //! | 크기 | 소리마다의 크기는 [`level`], 자리에 따른 크기와 좌우는 [`hear`]. 음량은 보기 메뉴(설정 파일) |
 //! | 음소거 | 소리 장치가 없거나 `HT_MUTE=1` 또는 스크린샷 자동 실행이면 조용히 넘긴다 |
@@ -22,6 +23,9 @@ use crate::spec::{Element, Rarity, ReloadStyle};
 /// SFX 하위 폴더 검색 순서.
 const SFX_SUBDIRS: [&str; 6] = ["", "weapons", "combat", "movement", "enemies", "ui_loot"];
 
+/// 변주의 가장 큰 번호 (`이름_08`).
+const MAX_VARIANTS: u32 = 8;
+
 /// 앱이 들고 있는 오디오 재생기.
 #[derive(Debug, Default)]
 pub struct SoundBank {
@@ -31,6 +35,10 @@ pub struct SoundBank {
     tried: HashSet<String>,
     /// 같은 소리가 한 tick 에 여러 번 겹쳐 찢어지는 것을 막는다 (산탄 8펠릿 등).
     last_played: HashMap<String, Instant>,
+    /// 변주가 있는 소리 — 재생할 이름들과 방금 낸 차례.
+    variants: HashMap<String, (Vec<String>, usize)>,
+    /// 변주 고르기의 난수. 게임 결과와는 상관없다.
+    dice: u32,
     /// 낸 소리를 적는다 (`HT_SOUND_LOG=1` — 소리 없이 확인용).
     log: bool,
 }
@@ -69,6 +77,7 @@ impl SoundBank {
         }
         self.project = dir;
         self.tried.clear();
+        self.variants.clear();
         // 싸우다가 파일을 읽느라 끊기지 않게 미리 다 읽는다
         if self.audio.is_some() {
             for key in sfx_on_disk(self.project.as_deref()) {
@@ -104,16 +113,17 @@ impl SoundBank {
             return;
         }
         self.last_played.insert(key.to_owned(), now);
-        if self.log {
-            println!("소리 {key} {:.2} {:.2}", gain.0, gain.1);
-        }
         self.ensure_sfx(key);
+        let voice = self.next_variant(key);
+        if self.log {
+            println!("소리 {voice} {:.2} {:.2}", gain.0, gain.1);
+        }
         if let Some(audio) = self.audio.as_mut() {
             // 재장전은 무기를 바꾸면 끊긴다
             if key.starts_with("wpn_reload_") {
-                audio.play_voice(key, gain);
+                audio.play_voice(&voice, gain);
             } else {
-                audio.play(key, gain);
+                audio.play(&voice, gain);
             }
         }
     }
@@ -151,6 +161,21 @@ impl SoundBank {
         }
     }
 
+    /// 이번에 낼 변주 — 바로 앞과 같은 것은 피한다.
+    fn next_variant(&mut self, key: &str) -> String {
+        let Some((names, last)) = self.variants.get_mut(key) else {
+            return key.to_owned();
+        };
+        self.dice = self
+            .dice
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        // 앞의 것을 뺀 나머지에서 고른다
+        let step = 1 + (self.dice >> 16) as usize % (names.len() - 1);
+        *last = (*last + step) % names.len();
+        names[*last].clone()
+    }
+
     fn ensure_sfx(&mut self, key: &str) {
         if self.tried.contains(key) {
             return;
@@ -159,10 +184,25 @@ impl SoundBank {
         let Some(audio) = self.audio.as_mut() else {
             return;
         };
-        if let Some(bytes) = load_from_disk(self.project.as_deref(), "sfx", &SFX_SUBDIRS, key) {
+        if let Some(path) = find_on_disk(self.project.as_deref(), "sfx", &SFX_SUBDIRS, key)
+            && let Ok(bytes) = std::fs::read(&path)
+        {
             if let Err(e) = audio.load(key, bytes) {
                 eprintln!("오디오 {key} 디코드 실패 — {e}");
             } else {
+                let mut names = vec![key.to_owned()];
+                for (name, path) in variants_beside(&path, key) {
+                    let loaded = std::fs::read(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|bytes| audio.load(&name, bytes));
+                    match loaded {
+                        Ok(()) => names.push(name),
+                        Err(e) => eprintln!("오디오 {name} 디코드 실패 — {e}"),
+                    }
+                }
+                if names.len() > 1 {
+                    self.variants.insert(key.to_owned(), (names, 0));
+                }
                 return;
             }
         }
@@ -181,7 +221,8 @@ impl SoundBank {
         let Some(audio) = self.audio.as_mut() else {
             return;
         };
-        if let Some(bytes) = load_from_disk(self.project.as_deref(), "bgm", &[""], key)
+        if let Some(path) = find_on_disk(self.project.as_deref(), "bgm", &[""], key)
+            && let Ok(bytes) = std::fs::read(&path)
             && let Err(e) = audio.load(key, bytes)
         {
             eprintln!("배경음악 {key} 디코드 실패 — {e}");
@@ -280,7 +321,26 @@ fn level(key: &str) -> f32 {
     }
 }
 
-/// 디스크에 있는 효과음의 이름 모두.
+/// `이름_02` 처럼 다른 소리의 변주인 이름인가.
+fn is_variant(name: &str) -> bool {
+    (2..=MAX_VARIANTS).any(|n| name.ends_with(&format!("_{n:02}")))
+}
+
+/// 원래 파일과 **같은 폴더**의 변주들 — 프로젝트가 소리를 바꿨는데 엔진 쪽 변주가 섞이면 안 된다.
+fn variants_beside(path: &Path, key: &str) -> Vec<(String, PathBuf)> {
+    (2..=MAX_VARIANTS)
+        .filter_map(|n| {
+            let name = format!("{key}_{n:02}");
+            ["wav", "ogg"]
+                .map(|ext| path.with_file_name(format!("{name}.{ext}")))
+                .into_iter()
+                .find(|p| p.is_file())
+                .map(|p| (name, p))
+        })
+        .collect()
+}
+
+/// 디스크에 있는 효과음의 이름 모두 (변주는 빼고).
 fn sfx_on_disk(project: Option<&Path>) -> Vec<String> {
     let mut keys: Vec<String> = roots(project)
         .iter()
@@ -291,6 +351,7 @@ fn sfx_on_disk(project: Option<&Path>) -> Vec<String> {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "wav" || e == "ogg"))
         .filter_map(|p| Some(p.file_stem()?.to_str()?.to_owned()))
+        .filter(|name| !is_variant(name))
         .collect();
     keys.sort();
     keys.dedup();
@@ -332,13 +393,13 @@ fn min_interval(key: &str) -> Duration {
     }
 }
 
-/// 프로젝트 폴더 → 엔진 오디오 폴더 순으로 `.ogg`/`.wav` 파일을 읽는다.
-fn load_from_disk(
+/// 프로젝트 폴더 → 엔진 오디오 폴더 순으로 `.wav`/`.ogg` 파일을 찾는다.
+fn find_on_disk(
     project: Option<&Path>,
     group: &str,
     subdirs: &[&str],
     key: &str,
-) -> Option<Vec<u8>> {
+) -> Option<PathBuf> {
     for root in roots(project) {
         let base = root.join(group);
         for sub in subdirs {
@@ -349,10 +410,8 @@ fn load_from_disk(
             };
             for ext in ["wav", "ogg"] {
                 let path = dir.join(format!("{key}.{ext}"));
-                if path.is_file()
-                    && let Ok(bytes) = std::fs::read(&path)
-                {
-                    return Some(bytes);
+                if path.is_file() {
+                    return Some(path);
                 }
             }
         }
@@ -412,10 +471,43 @@ mod tests {
         audio.set_volumes(0.0, 0.0);
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         for key in sfx_on_disk(Some(&dir)) {
-            let bytes = load_from_disk(Some(&dir), "sfx", &SFX_SUBDIRS, &key).unwrap();
-            audio.load(&key, bytes).unwrap();
-            audio.play(&key, (1.0, 1.0));
-            audio.play(&key, (0.2, 1.0));
+            let path = find_on_disk(Some(&dir), "sfx", &SFX_SUBDIRS, &key).unwrap();
+            let mut files = variants_beside(&path, &key);
+            files.push((key, path));
+            for (name, path) in files {
+                audio.load(&name, std::fs::read(path).unwrap()).unwrap();
+                audio.play(&name, (1.0, 1.0));
+                audio.play(&name, (0.2, 1.0));
+            }
         }
+    }
+
+    /// 변주는 같은 폴더에서만 찾고, 잇달아 같은 것이 나오지 않으면서 모두 쓰인다.
+    #[test]
+    fn variants_rotate_without_repeating() {
+        let dir = std::env::temp_dir().join(format!("ht-variants-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["shot.wav", "shot_02.wav", "shot_03.wav", "other_02.wav"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let found = variants_beside(&dir.join("shot.wav"), "shot");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut names = vec!["shot".to_owned()];
+        names.extend(found.into_iter().map(|(n, _)| n));
+        assert_eq!(names, ["shot", "shot_02", "shot_03"]);
+        assert!(is_variant("shot_02") && !is_variant("shot") && !is_variant("shot_01"));
+
+        let mut bank = SoundBank::default();
+        bank.variants.insert("shot".into(), (names, 0));
+        let mut before = String::new();
+        let mut seen = HashSet::new();
+        for _ in 0..60 {
+            let now = bank.next_variant("shot");
+            assert_ne!(now, before);
+            seen.insert(now.clone());
+            before = now;
+        }
+        assert_eq!(seen.len(), 3);
+        assert_eq!(bank.next_variant("alone"), "alone");
     }
 }

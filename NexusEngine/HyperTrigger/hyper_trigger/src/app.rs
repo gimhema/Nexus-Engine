@@ -72,6 +72,7 @@ use crate::settings::Settings;
 use crate::sim::{Controls, EYE_HEIGHT, State, World};
 use crate::spec::{Rarity, WeaponSpec};
 use crate::surface;
+use crate::traits::TraitTable;
 
 /// 오른쪽 프롬프트 창 폭 (논리 포인트).
 const PROMPT_WIDTH: f32 = 360.0;
@@ -459,7 +460,13 @@ impl HyperApp {
                         notes.push(e);
                         PartTable::default()
                     });
-                    if let Some(table) = LootTable::new(&spec.weapons, table, parts).map(Arc::new) {
+                    let traits = TraitTable::load(&p.dir).unwrap_or_else(|e| {
+                        notes.push(e);
+                        TraitTable::default()
+                    });
+                    if let Some(table) =
+                        LootTable::new(&spec.weapons, table, parts, traits).map(Arc::new)
+                    {
                         let arsenal = self.arsenal.get_or_insert_with(|| {
                             let saved = match &self.arsenal_path {
                                 Some(path) => Arsenal::load(path, &table),
@@ -472,6 +479,11 @@ impl HyperApp {
                                 })
                                 .unwrap_or_else(|| Arsenal::new(&table))
                         });
+                        if let Some(level) = self.auto_level {
+                            arsenal.rank.level = level;
+                        }
+                        // 표를 고치고 다시 시작했을 수도 있다
+                        arsenal.settle_traits(&table.traits);
                         if let Some(ui) = self.game_ui.as_mut() {
                             ui.note_loot(&table);
                         }
@@ -483,10 +495,10 @@ impl HyperApp {
                             .unzip();
                         world.loot = Some(table);
                         world.set_weapons(held);
-                        if let Some(level) = self.auto_level {
-                            arsenal.rank.level = level;
-                        }
                         world.set_rank(arsenal.rank);
+                        if let Some(t) = &world.loot {
+                            world.set_perks(arsenal.perks(&t.traits));
+                        }
                     }
                 }
                 Ok(table) => {
@@ -575,6 +587,7 @@ impl HyperApp {
                 .map(|id| self.held.iter().position(|h| h == id))
                 .collect();
             w.rearm(specs, &from);
+            w.set_perks(a.perks(&table.traits));
             self.held = ids;
         }
         self.save_arsenal();
@@ -625,7 +638,7 @@ impl HyperApp {
                 return;
             }
             Act::Dismantle => {
-                let done = a.dismantle(v.picked, &table.parts);
+                let done = a.dismantle(v.picked, &table);
                 self.close_screen();
                 done
             }
@@ -653,6 +666,19 @@ impl HyperApp {
                 }
                 None => false,
             },
+            Act::Invest(i) => {
+                let slots = a.capacity;
+                let done = a.invest(&table.traits, i);
+                if a.capacity > slots {
+                    w.say(format!(
+                        "장비 칸 {}개 — 보관함에서 무기를 고르세요",
+                        a.capacity
+                    ));
+                }
+                done
+            }
+            // 화면의 단추는 대기실에서만 보인다
+            Act::Respec => w.place.peaceful && a.respec(&table.traits),
             Act::ApplyPreset => match v.preset.and_then(|i| a.apply_preset(i)) {
                 Some(missing) => {
                     if missing > 0 {
@@ -1179,7 +1205,8 @@ impl HyperApp {
         }
     }
 
-    /// `HT_PICK` — 보관함 화면에서 차례로 누른 셈 친다: `w50`(무기) · `s1`(부품 칸) · `p2`(부품) · `c1`(조합).
+    /// `HT_PICK` — 보관함 화면에서 차례로 누른 셈 친다: `w50`(무기) · `s1`(부품 칸) · `p2`(부품) · `c1`(조합) ·
+    /// `t6`(특성, 0 부터) · `r0`(특성 되돌리기).
     fn pick_for_check(&mut self, picks: &str) {
         for pick in picks.split(',') {
             let Some((kind, n)) = pick.split_at_checked(1) else {
@@ -1192,6 +1219,8 @@ impl HyperApp {
                 "s" => self.armory_act(Act::Slot(index)),
                 "p" => self.armory_act(Act::Part(i64::from(n))),
                 "c" => self.armory_act(Act::Preset(index)),
+                "t" => self.armory_act(Act::Invest(n as usize)),
+                "r" => self.armory_act(Act::Respec),
                 _ => {}
             }
         }
@@ -2562,6 +2591,20 @@ impl App for HyperApp {
                         _ => {}
                     }
                 }
+                // K — 특성
+                if pressed(KeyCode::KeyK)
+                    && self
+                        .world
+                        .as_ref()
+                        .and_then(|w| w.loot.as_ref())
+                        .is_some_and(|t| !t.traits.is_empty())
+                {
+                    match self.game_ui.as_ref().and_then(GameUi::top) {
+                        Some("hud") => self.open_screen("traits"),
+                        Some("traits") => self.close_screen(),
+                        _ => {}
+                    }
+                }
                 let axis = |pos, neg| f32::from(u8::from(key(pos))) - f32::from(u8::from(key(neg)));
                 let (mx, my) = input.mouse_motion();
                 let look = if self.cursor_locked && !std::mem::take(&mut self.drop_look) {
@@ -2795,6 +2838,49 @@ mod tests {
             mode: Some(Mode::Observe),
             ..HyperApp::default()
         }
+    }
+
+    /// 특성으로 칸을 늘려 네 자루를 들고, 대기실에서만 되돌린다 — 줄어든 칸의 무기는 보관함에.
+    #[test]
+    fn trait_slots_add_a_weapon_and_respec_only_at_home() {
+        let dir = project::sample().unwrap().with_file_name("frontier");
+        let (project, _) = Project::open(&dir).unwrap();
+        let mut app = HyperApp {
+            worlds: WorldSet::open(&project.dir).unwrap(),
+            project: Some(project),
+            mode: Some(Mode::Observe),
+            auto_level: Some(12),
+            ..HyperApp::default()
+        };
+        let enter = |app: &mut HyperApp, map: &str| {
+            assert!(app.load_level(map, ""));
+            app.rebuild_world();
+            app.world.as_ref().unwrap().weapons.len()
+        };
+        assert_eq!(enter(&mut app, "wasteland"), 3);
+        let table = app.world.as_ref().unwrap().loot.clone().unwrap();
+        let at = |id: &str| table.traits.traits.iter().position(|t| t.id == id).unwrap();
+        for id in ["quick_hands", "holster_reload", "long_embers", "extra_belt"] {
+            for _ in 0..3 {
+                app.armory_act(Act::Invest(at(id)));
+            }
+        }
+        let a = app.arsenal.as_mut().unwrap();
+        assert_eq!((a.capacity, a.trait_points(&table.traits)), (4, 1));
+        let mut seed = 3;
+        let item = table.roll(Rarity::Rare, &mut || crate::sim::next_f32(&mut seed));
+        a.take(item).unwrap();
+        app.rearm();
+        assert_eq!(app.world.as_ref().unwrap().weapons.len(), 4);
+        app.world.as_mut().unwrap().player.weapon = 3;
+        app.armory_act(Act::Respec);
+        assert_eq!(app.arsenal.as_ref().unwrap().capacity, 4, "대기실이 아니다");
+        assert_eq!(enter(&mut app, "lobby"), 4, "맵을 옮겨도 이어진다");
+        app.world.as_mut().unwrap().player.weapon = 3;
+        app.armory_act(Act::Respec);
+        let (a, w) = (app.arsenal.as_ref().unwrap(), app.world.as_ref().unwrap());
+        assert_eq!((a.capacity, a.equipped.len(), a.stash.len()), (3, 3, 1));
+        assert_eq!((w.weapons.len(), w.player.weapon), (3, 2));
     }
 
     /// 줍기 · 바로 들기 · 무기고에서 바꾸기 — 다시 시작해도 가진 무기가 이어진다.

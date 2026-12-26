@@ -36,7 +36,7 @@ const LOG_CHARS: &str =
     "처치 에게 쓰러졌다 자기 폭발에 추락했다 승리! 저장된 진행이 없어 새로 시작 초 m";
 
 /// 게임이 더한 기본 화면 — `(이름, 내용, 부품인가)`. 전투 화면과 카드는 `ui_samples/weapon_system` 에서 왔다.
-const GAME_SCREENS: [(&str, &str, bool); 19] = [
+const GAME_SCREENS: [(&str, &str, bool); 21] = [
     ("hud", include_str!("../ui/hud.ui.ron"), false),
     (
         "weapon_card",
@@ -59,6 +59,12 @@ const GAME_SCREENS: [(&str, &str, bool); 19] = [
     ("inventory", include_str!("../ui/inventory.ui.ron"), false),
     ("dismantle", include_str!("../ui/dismantle.ui.ron"), false),
     ("weapon_mod", include_str!("../ui/weapon_mod.ui.ron"), false),
+    ("traits", include_str!("../ui/traits.ui.ron"), false),
+    (
+        "trait_row",
+        include_str!("../ui/parts/trait_row.ui.ron"),
+        true,
+    ),
     (
         "equip_slot_row",
         include_str!("../ui/parts/equip_slot_row.ui.ron"),
@@ -532,6 +538,18 @@ impl GameUi {
             self.ui.note_text(&r.name);
             self.ui.note_text("단계");
         }
+        for t in &table.traits.traits {
+            self.ui.note_text(&t.name);
+            for rank in 1..=t.max() {
+                self.ui.note_text(&t.describe(rank));
+            }
+        }
+        for l in &table.traits.lines {
+            self.ui.note_text(&l.name);
+            self.ui.note_text(&l.text);
+        }
+        self.ui
+            .note_text("준비 중 · 포인트 부족 완료 하나만 선택 윗줄에 더 장비 칸 개 되돌리기는 언제든 무료입니다 대기실에서 할 수 있습니다 무기를 고르세요 특성 [K] + ◆");
         for t in table.options.texts() {
             self.ui.note_text(t);
         }
@@ -1188,6 +1206,7 @@ pub fn values(s: &Source<'_>) -> ValueMap {
     m.set_list("log", log);
     if let (true, Some((a, view)), Some(table)) = (s.browsing, s.armory, table) {
         view.fill(&mut m, a, table, p.weapon, w.might());
+        crate::traits::fill(&mut m, a, &table.traits, w.place.peaceful);
     }
     m
 }
@@ -1372,6 +1391,9 @@ mod tests {
         let part = table.parts.by_number(1).unwrap();
         arsenal.add_part(part.clone(), 3);
         arsenal.materials = 60;
+        arsenal.rank.level = 9;
+        assert!(arsenal.invest(&table.traits, 0));
+        world.place.peaceful = true;
         let mut view = Armory::default();
         view.open(&arsenal, 1);
         assert_eq!(view.picked, arsenal.equipped[1].uid);
@@ -1384,6 +1406,7 @@ mod tests {
             ("weapon_mod", "btn_fuse_parts", Act::Fuse),
             ("weapon_mod", "btn_craft_part", Act::Craft),
             ("dismantle", "btn_dismantle_confirm", Act::Dismantle),
+            ("traits", "tr_respec", Act::Respec),
         ] {
             ui.show_only("hud");
             ui.open(screen);
