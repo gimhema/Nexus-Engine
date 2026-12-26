@@ -695,6 +695,26 @@ pub trait Renderer {
     /// [`RenderError::TextureFailed`].
     fn load_texture(&mut self, desc: &TextureDesc<'_>) -> Result<TextureId, RenderError>;
 
+    /// 되풀이해 까는 텍스처 (지형 표면) — UV 가 0..1 밖으로 나가면 이어지고, 멀리서 자글거리지 않게 부드럽게 줄인다.
+    ///
+    /// 기본 구현은 [`load_texture`](Self::load_texture) 와 같다.
+    ///
+    /// # Errors
+    /// [`load_texture`](Self::load_texture) 와 같다.
+    fn load_tiled_texture(&mut self, desc: &TextureDesc<'_>) -> Result<TextureId, RenderError> {
+        self.load_texture(desc)
+    }
+
+    /// 3D 모델에 입히는 텍스처 — 되풀이하지 않고, 가까이서는 부드럽게 멀리서는 밉맵으로 줄인다.
+    ///
+    /// 기본 구현은 [`load_texture`](Self::load_texture) 와 같다.
+    ///
+    /// # Errors
+    /// [`load_texture`](Self::load_texture) 와 같다.
+    fn load_smooth_texture(&mut self, desc: &TextureDesc<'_>) -> Result<TextureId, RenderError> {
+        self.load_texture(desc)
+    }
+
     /// [`load_texture`](Self::load_texture) + **발광 마스크** — 같은 크기의 sRGB RGBA.
     /// 조명이 켜진 장면에서 마스크의 불투명 픽셀은 어둠과 상관없이 그 색으로 빛난다 (등불 유리·불씨 눈).
     ///

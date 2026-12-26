@@ -59,6 +59,8 @@ pub struct Camp {
     /// 다시 차는 데 걸리는 시간 (초). 0 이면 다시 나오지 않는다.
     pub respawn: f32,
     pub members: Range<usize>,
+    /// 지역 레벨.
+    pub level: u32,
     /// 다 쓰러뜨린 시각.
     pub cleared_at: Option<f32>,
 }
@@ -202,6 +204,16 @@ impl World {
     /// 맵의 규칙을 얹는다. 거점의 적은 이미 `enemies` 에 들어 있어야 한다.
     #[must_use]
     pub fn with_place(mut self, place: Place) -> Self {
+        for camp in &place.camps {
+            for e in self
+                .enemies
+                .get_mut(camp.members.clone())
+                .into_iter()
+                .flatten()
+            {
+                e.set_level(camp.level);
+            }
+        }
         self.fresh = self.enemies.clone();
         let feet = self.player.bounds();
         // 출구 안에서 시작했으면 한 번 나갔다 들어와야 열린다
@@ -251,8 +263,7 @@ impl World {
         true
     }
 
-    /// 한 tick 의 맵 규칙 — 가장자리, 출구, 지역 이름, 거점.
-    /// 1인칭 총과 손을 그리는가 — 대기실에서는 감추고, 훈련장 구역에서만 보인다.
+    /// 1인칭으로 총과 손을 보는 곳인가 — 대기실은 3인칭이고, 그 안의 훈련장 구역만 1인칭이다.
     #[must_use]
     pub fn hands_visible(&self) -> bool {
         !self.place.peaceful
@@ -261,6 +272,7 @@ impl World {
                 .is_some_and(|i| self.place.regions[i].show_hands)
     }
 
+    /// 한 tick 의 맵 규칙 — 가장자리, 출구, 지역 이름, 거점.
     pub(super) fn step_place(&mut self) {
         if !self.place.open {
             return;
@@ -293,16 +305,14 @@ impl World {
             .iter()
             .position(|r| feet.cmpge(r.bounds.min).all() && feet.cmple(r.bounds.max).all());
         if region != self.region {
-            let shown = self.hands_visible();
             self.region = region;
-            if !shown && self.hands_visible() {
-                // 막 보이기 시작하면 꺼내는 동작부터
-                self.player.prev_weapon = self.player.weapon;
-                self.player.equip_at = self.time - super::SWITCH_TIME * 0.5;
-            }
             if let Some(i) = region {
                 let name = self.place.regions[i].name.clone();
-                self.say(format!("{name} 진입"));
+                let camp = self.place.camps.iter().find(|c| c.name == name);
+                self.say(match camp {
+                    Some(c) => format!("{name} 진입 · 레벨 {}", c.level),
+                    None => format!("{name} 진입"),
+                });
             }
         }
 
@@ -317,6 +327,7 @@ impl World {
                     let line = format!("{} 제압", camp.name);
                     self.place.camps[c].cleared_at = Some(self.time);
                     self.say(line);
+                    self.sound(super::SoundEvent::CampClear);
                     changed = true;
                 }
                 Some(at)
@@ -493,12 +504,13 @@ mod tests {
                 pos: Vec3::new(8.0, 0.0, 0.0),
                 respawn: 5.0,
                 members: 0..2,
+                level: 1,
                 cleared_at: None,
             });
         });
         assert_eq!(w.goal.text, "거점 제압 0/1");
         for i in 0..2 {
-            w.hurt_enemy(i, 10_000);
+            w.hurt_enemy(i, 10_000, Vec3::ZERO);
         }
         w.step(DT, &Controls::default());
         assert_eq!(w.goal.text, "거점 제압 1/1");
@@ -521,7 +533,7 @@ mod tests {
                 ..GameSpec::starter().enemies[0].clone()
             });
         });
-        w.hurt_enemy(0, 1);
+        w.hurt_enemy(0, 1, Vec3::ZERO);
         w.enemies[0].pos.x = 500.0;
         w.step(DT, &Controls::default());
         assert!(!w.enemies[0].alert);

@@ -43,6 +43,9 @@ const SYSTEM: &str = "\
 - 지형: 축 정렬 상자(blocks)만. 바닥·벽·기둥·계단·다리·건물·엄폐물을 모두 상자로 쌓습니다. 회전·경사는 없습니다.
   계단은 높이 0.4m 이하 단을 이어 붙이면 걸어서 오릅니다. 그보다 높은 단은 점프(jump_speed)로 오릅니다.
 - 플레이어: 걷기·점프·사격. 무기는 숫자키 1~9 로 바꿉니다.
+- 속성(element): 속성 탄으로 피해를 주면 상태가 쌓여 걸립니다 — Fire 화상, Cold 느려짐, Shock 실드에 강함, Virus 적의 공격 약화. Physical 은 상태가 없습니다.
+  걸린 적을 짝 속성으로 맞히면 반응합니다: Fire+Physical 폭발, Shock+Virus 전자전(기절), Shock+Fire 방사능. 무기를 여럿 줄 때는 짝이 되는 속성을 섞으세요.
+  머리를 맞히면 1.5배입니다. 적의 shield 는 체력보다 먼저 깎이는 실드 — 강한 적에게만 조금 주세요.
 - 탄(무기와 적의 shot): speed 0 이면 즉발(히트스캔 — 권총·소총·산탄총·저격). speed 를 주면 눈에 보이게 날아가는 투사체입니다 —
   로켓(speed 30, blast_radius 4), 유탄(speed 20, gravity 1, bounces 2, blast_radius 4.5), 플라즈마(speed 40, 폭발 없음).
   폭발은 거리에 따라 줄고 벽 뒤는 막아 주며, 자기 폭발에는 조금 다치고 밀려납니다(로켓 점프).
@@ -61,11 +64,17 @@ const SYSTEM: &str = "\
   빛은 벽을 뚫지 않습니다. 광원은 지형에 미리 구워지므로 많이 둬도(최대 256) 느려지지 않습니다 —
   밤·실내·지하는 ambient 를 낮추고 횃불·등·창문 빛 같은 광원을 넉넉히 두어 분위기를 만드십시오.
   노을은 해를 낮게(10~20도) 주황색으로, 안개 낀 날은 fog 를 가깝게 둡니다.
-- 모델: 적은 봇 모델로 그립니다 — bot_training(연습용·약한 적), bot_trooper(기본 병사), bot_heavy(중장갑·엘리트, 체력을 높게).
+- 모델: 적은 봇 모델로 그립니다 — bot_training(연습용·약한 적), bot_trooper(기본 병사), bot_heavy(중장갑·엘리트, 체력을 높게),
+  bot_assassin(근접 — attack_range 2.4, speed 6 이상), bot_shield(guard 0.85 — 옆·뒤로 돌아가야 뚫린다), bot_sniper(attack_range 60 이상, 느린 연사, shot.speed 75),
+  bot_boss_spider·bot_boss_titan(보스 — 체력 800 이상, 폭발하는 투사체, 한 판에 하나, 넓은 공간에). 섞어 쓰면 싸움이 다채로워집니다.
+ 
   무기마다 1인칭 모델을 고릅니다 — weapon_pistol·weapon_smg·weapon_assault_rifle·weapon_shotgun·weapon_sniper_rifle·
   weapon_grenade_launcher·weapon_rocket_launcher·weapon_plasma_rifle (성능에 맞게).
   재장전 방식(reload_style)은 모델에 맞춥니다 — 권총 Pistol, 기관단총·소총·로켓·플라즈마 Mag, 산탄총·유탄 발사기 Pump, 저격 Bolt.
   투사체는 탄 모델(shot.model)도 고릅니다 — projectile_grenade·projectile_rocket·projectile_plasma. 즉발은 빈 문자열.
+- 표면 텍스처(blocks[].texture): 요청에 적힌 이름 중에서 재질에 맞게 고릅니다. 무늬만 입히고 색은 color 가 정하므로
+  color 는 재질의 색으로 둡니다(벽돌은 붉은 갈색, 나무는 황토색, 풀밭은 초록). 이 프로젝트의 그림은 제 색이 있으니 color 를 [1,1,1] 로.
+  넓은 바닥·벽·상자에는 되도록 입히고, 얇은 띠·장식·네온처럼 단색이 나은 것은 빈 문자열로 둡니다.
 - 소품(props): 요청 맨 앞에 적힌 소품 모델로 장식·엄폐물을 놓습니다(화로·상자·기둥·나무·바위 등). solid 면 막히고 총알도 막습니다.
   키(height)는 실제 크기로 — 통 1m, 기둥 3~4m, 나무 5~8m. 목록에 없는 이름은 쓰지 마십시오.
 - 화풍(environment.style): 기본은 Comic — 굵은 잉크 외곽선, 끊긴 명암 단계(bands), 그늘의 빗금(hatching),
@@ -124,12 +133,13 @@ impl Generator {
         history: &[(String, String)],
         prompt: &str,
         fresh: bool,
+        textures: &[String],
     ) -> bool {
         if self.pending.is_some() {
             return false;
         }
         let props = crate::models::prop_catalog();
-        let text = request_text(current, history, prompt, fresh, &props);
+        let text = request_text(current, history, prompt, fresh, &props, textures);
         let (tx, rx) = channel();
         let started = Instant::now();
         let spawned = std::thread::Builder::new()
@@ -185,6 +195,7 @@ pub fn request_text(
     prompt: &str,
     fresh: bool,
     props: &[String],
+    textures: &[String],
 ) -> String {
     let mut text = String::new();
     if !props.is_empty() {
@@ -192,6 +203,14 @@ pub fn request_text(
         text.push_str(&props.join(", "));
         text.push_str("\n\n");
     }
+    let builtin = crate::surface::BUILTIN.map(|(name, _, what)| format!("{name}({what})"));
+    text.push_str("쓸 수 있는 표면 텍스처(blocks[].texture): ");
+    text.push_str(&builtin.join(", "));
+    if !textures.is_empty() {
+        text.push_str(" / 이 프로젝트의 그림: ");
+        text.push_str(&textures.join(", "));
+    }
+    text.push_str("\n\n");
     let skip = history.len().saturating_sub(HISTORY_LIMIT);
     if history.len() > skip {
         text.push_str("지금까지의 요청과 결과 (오래된 것부터):\n");
@@ -283,7 +302,7 @@ mod tests {
         let history: Vec<(String, String)> = (0..10)
             .map(|i| (format!("요청{i}"), format!("결과{i}")))
             .collect();
-        let text = request_text(&spec, &history, "  적을 두 배로  ", false, &[]);
+        let text = request_text(&spec, &history, "  적을 두 배로  ", false, &[], &[]);
         assert!(text.contains("\"title\": \"연습장\""));
         assert!(text.ends_with("요청: 적을 두 배로"));
         assert!(!text.contains("요청3"), "오래된 것은 뺀다");
@@ -295,7 +314,9 @@ mod tests {
             "사막 기지",
             true,
             &[String::from("dungeon_brazier")],
+            &[String::from("poster")],
         );
+        assert!(fresh.contains("brick(벽돌 벽)") && fresh.contains("이 프로젝트의 그림: poster"));
         assert!(fresh.starts_with("쓸 수 있는 소품 모델(props[].model): dungeon_brazier"));
         assert!(
             !fresh.contains("\"title\""),

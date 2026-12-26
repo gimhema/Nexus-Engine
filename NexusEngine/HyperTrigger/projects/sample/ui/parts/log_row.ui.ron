@@ -13,7 +13,7 @@
             ),
             kind: Text(
                 format: "+ {.text}",
-                scale: 0.88,
+                scale: 0.78,
             ),
         ),
     ],

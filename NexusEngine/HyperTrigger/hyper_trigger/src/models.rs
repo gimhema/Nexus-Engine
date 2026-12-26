@@ -42,6 +42,15 @@ impl LoadedModel {
         (size.x + size.y) * 0.25 * 0.8 * scale
     }
 
+    /// 머리(거미는 포탑)가 시작되는 높이 — 키의 비율.
+    #[must_use]
+    pub fn head_from(&self) -> Option<f32> {
+        let node = ["head", "turret"]
+            .into_iter()
+            .find_map(|n| self.skeleton.node(n, None, 0.0))?;
+        (self.height > 1e-4).then(|| (node.w_axis.z - self.min_z) / self.height)
+    }
+
     /// `feet` 에 `yaw` 로 키 `height` 로 세웠을 때의 월드 경계 (돌린 네 모서리를 감싼 축 정렬 상자).
     #[must_use]
     pub fn world_bounds(&self, feet: Vec3, yaw: f32, height: f32) -> (Vec3, Vec3) {
@@ -340,11 +349,13 @@ fn upload(renderer: &mut dyn Renderer, path: &Path) -> Result<LoadedModel, Strin
     let mut textures: Vec<TextureId> = Vec::with_capacity(model.images.len());
     for (i, image) in model.images.iter().enumerate() {
         let name = format!("{label}#{i}");
-        textures.push(
-            renderer
-                .load_texture(&image.desc(&name))
-                .map_err(|e| e.to_string())?,
-        );
+        // 도트로 표시한 그림(`.canvas` 기본)만 픽셀 그대로, 나머지는 멀리서 자글거리지 않게
+        let id = if model.pixel_images.get(i) == Some(&true) {
+            renderer.load_texture(&image.desc(&name))
+        } else {
+            renderer.load_smooth_texture(&image.desc(&name))
+        };
+        textures.push(id.map_err(|e| e.to_string())?);
     }
     let mut parts = model.mesh_parts(&textures);
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -518,7 +529,16 @@ mod tests {
     fn the_worldcanvas_bots_and_guns_load() {
         // 저장소의 WorldCanvas 결과물이 있을 때만 — 없는 머신에서는 건너뛴다
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../WorldCanvas/models");
-        for bot in ["bot_training", "bot_trooper", "bot_heavy"] {
+        for bot in [
+            "bot_training",
+            "bot_trooper",
+            "bot_heavy",
+            "bot_assassin",
+            "bot_shield",
+            "bot_sniper",
+            "bot_boss_spider",
+            "bot_boss_titan",
+        ] {
             let Ok(bytes) = std::fs::read(dir.join(format!("{bot}.glb"))) else {
                 eprintln!("건너뜀 — {bot} 없음");
                 return;
@@ -526,7 +546,7 @@ mod tests {
             let model = Model::from_glb(&bytes).expect("glb");
             assert!(model.joint_count() > 0, "{bot}: 스킨 모델");
             assert!(
-                (1.5..2.2).contains(&model.height()),
+                (1.5..3.0).contains(&model.height()),
                 "{bot}: {}",
                 model.height()
             );
@@ -608,6 +628,39 @@ mod tests {
             "용인 클립: {:?}, 키 {:.2}",
             model.animations,
             model.height()
+        );
+    }
+
+    /// 3인칭 전신 — 대기·걷기가 있고, 걸음 길이가 그리는 쪽의 값과 맞는다(발이 미끄러지지 않게).
+    #[test]
+    fn the_player_body_walks_without_sliding() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../WorldCanvas/models/{}.glb",
+            crate::render::PLAYER_BODY
+        ));
+        let Ok(bytes) = std::fs::read(path) else {
+            eprintln!("건너뜀 — 전신 모델 없음");
+            return;
+        };
+        let model = Model::from_glb(&bytes).expect("glb");
+        assert!(model.clip_duration("idle").is_some());
+        let d = model.clip_duration("walk").expect("walk");
+        let foot = |i: i32| {
+            model
+                .node("foot_l", Some("walk"), d * i as f32 / 64.0)
+                .expect("foot_l")
+                .w_axis
+        };
+        // 땅을 딛고 있는 발이 뒤로 밀리는 거리 = 그동안 몸이 나아가는 거리
+        let (lo, hi) = (0..64).fold((f32::MAX, f32::MIN), |(l, h), i| {
+            (l.min(foot(i).x), h.max(foot(i).x))
+        });
+        let stride = (hi - lo) * 2.0;
+        println!("걸음 {stride} m / {d} 초, 키 {}", model.height());
+        let used = crate::render::BODY_STRIDE;
+        assert!(
+            (stride - used).abs() < 0.15,
+            "잰 값 {stride}, 쓰는 값 {used}"
         );
     }
 }

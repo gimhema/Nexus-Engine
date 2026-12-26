@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
+use rodio::source::ChannelVolume;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 /// 디코더가 읽는 바이트 — 효과음을 낼 때마다 복사하지 않게 공유한다.
@@ -30,6 +31,8 @@ pub struct Audio {
     clips: HashMap<String, Clip>,
     /// 지금 도는 배경음악. 버리면 멈춘다.
     music: Option<(String, Player)>,
+    /// 중간에 끊을 수 있는 소리 하나 (재장전). 버리면 멈춘다.
+    voice: Option<Player>,
     effect_volume: f32,
     music_volume: f32,
 }
@@ -53,6 +56,7 @@ impl Audio {
             sink,
             clips: HashMap::new(),
             music: None,
+            voice: None,
             effect_volume: 1.0,
             music_volume: 1.0,
         })
@@ -80,18 +84,34 @@ impl Audio {
         Ok(())
     }
 
-    /// 효과음을 한 번 낸다 — 겹쳐도 된다. 읽어 두지 않은 이름이면 아무 일도 없다.
-    pub fn play(&self, key: &str) {
-        let Some(clip) = self.clips.get(key) else {
-            return;
-        };
-        let Ok(source) = Decoder::new(Cursor::new(clip.clone())) else {
-            return;
-        };
+    /// 효과음을 한 번 낸다 — 겹쳐도 된다. `gain` 은 왼쪽·오른쪽 크기이고, 둘이 다르면 모노로 합쳐 그쪽에서 들리게 한다.
+    /// 읽어 두지 않은 이름이면 아무 일도 없다.
+    pub fn play(&self, key: &str, gain: (f32, f32)) {
+        if let Some(player) = self.start(key, gain) {
+            player.detach();
+        }
+    }
+
+    /// [`stop_voice`](Self::stop_voice) 로 끊을 수 있는 소리를 낸다. 앞의 것은 끊긴다.
+    pub fn play_voice(&mut self, key: &str, gain: (f32, f32)) {
+        self.voice = self.start(key, gain);
+    }
+
+    pub fn stop_voice(&mut self) {
+        self.voice = None;
+    }
+
+    fn start(&self, key: &str, (left, right): (f32, f32)) -> Option<Player> {
+        let source = Decoder::new(Cursor::new(self.clips.get(key)?.clone())).ok()?;
         let player = Player::connect_new(self.sink.mixer());
-        player.set_volume(self.effect_volume);
-        player.append(source);
-        player.detach();
+        if (left - right).abs() < 1e-3 {
+            player.set_volume(self.effect_volume * left);
+            player.append(source);
+        } else {
+            player.set_volume(self.effect_volume);
+            player.append(ChannelVolume::new(source, vec![left, right]));
+        }
+        Some(player)
     }
 
     /// 배경음악을 바꾼다. 같은 곡이면 처음으로 돌리지 않고, `None` 이면 멈춘다.

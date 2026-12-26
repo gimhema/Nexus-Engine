@@ -352,6 +352,145 @@ impl ShotSpec {
     }
 }
 
+/// 무기의 속성. 물리는 상태를 걸지 않고, 불붙은 적을 터뜨린다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum Element {
+    /// 물리 — 상태 없음. 불붙은 적을 맞히면 폭발.
+    Physical,
+    /// 불 — 화상(지속 피해). 감전된 적과 만나면 방사능.
+    Fire,
+    /// 냉기 — 한기(느려짐).
+    Cold,
+    /// 전기 — 감전(실드에 강함).
+    Shock,
+    /// 바이러스 — 감염(적의 공격이 약해짐). 감전된 적과 만나면 전자전(기절·약화).
+    Virus,
+}
+
+impl Element {
+    pub const ALL: [Self; 5] = [
+        Self::Physical,
+        Self::Fire,
+        Self::Cold,
+        Self::Shock,
+        Self::Virus,
+    ];
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Physical => "물리",
+            Self::Fire => "불",
+            Self::Cold => "냉기",
+            Self::Shock => "전기",
+            Self::Virus => "바이러스",
+        }
+    }
+
+    /// 걸리는 상태의 이름 (물리는 없음).
+    #[must_use]
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Physical => "",
+            Self::Fire => "화상",
+            Self::Cold => "한기",
+            Self::Shock => "감전",
+            Self::Virus => "감염",
+        }
+    }
+
+    /// 상태가 이어지는 시간 (초).
+    #[must_use]
+    pub fn status_seconds(self) -> f32 {
+        match self {
+            Self::Physical => 0.0,
+            Self::Virus => 8.0,
+            _ => 5.0,
+        }
+    }
+
+    /// 화면 그림 이름 (`ui/images/<이름>.png`).
+    #[must_use]
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Physical => "el_physical",
+            Self::Fire => "el_fire",
+            Self::Cold => "el_cold",
+            Self::Shock => "el_shock",
+            Self::Virus => "el_virus",
+        }
+    }
+
+    /// 이펙트 색, sRGB 0..1.
+    #[must_use]
+    pub fn color(self) -> [f32; 3] {
+        match self {
+            Self::Physical => [1.0, 0.92, 0.55],
+            Self::Fire => [1.0, 0.45, 0.12],
+            Self::Cold => [0.45, 0.85, 1.0],
+            Self::Shock => [1.0, 0.95, 0.25],
+            Self::Virus => [0.45, 1.0, 0.3],
+        }
+    }
+}
+
+/// 무기 등급 — 옵션 개수를 정한다. 피해는 등급과 상관없다.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rarity {
+    #[default]
+    Common,
+    Uncommon,
+    Rare,
+    Epic,
+    Legendary,
+}
+
+impl Rarity {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Common => "일반",
+            Self::Uncommon => "고급",
+            Self::Rare => "희귀",
+            Self::Epic => "영웅",
+            Self::Legendary => "전설",
+        }
+    }
+
+    /// 등급 띠 그림 이름.
+    #[must_use]
+    pub fn strip(self) -> &'static str {
+        match self {
+            Self::Common => "strip_common",
+            Self::Uncommon => "strip_uncommon",
+            Self::Rare => "strip_rare",
+            Self::Epic => "strip_epic",
+            Self::Legendary => "strip_legendary",
+        }
+    }
+
+    /// 빛기둥 색, sRGB 0..1.
+    #[must_use]
+    pub fn color(self) -> [f32; 3] {
+        match self {
+            Self::Common => [0.72, 0.74, 0.77],
+            Self::Uncommon => [0.37, 0.82, 0.41],
+            Self::Rare => [0.29, 0.64, 1.0],
+            Self::Epic => [0.69, 0.42, 1.0],
+            Self::Legendary => [1.0, 0.69, 0.18],
+        }
+    }
+}
+
+/// 무기에 붙은 옵션 — 옵션 표(`options.rs`)의 번호와 굴린 값.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WeaponOption {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub values: std::collections::BTreeMap<String, f32>,
+}
+
 /// 무기 하나.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WeaponSpec {
@@ -379,8 +518,22 @@ pub struct WeaponSpec {
     pub reload_seconds: f32,
     /// 재장전 방식 — 손 동작이 달라진다. 권총 Pistol, 기관단총·소총·로켓·플라즈마 Mag, 산탄총·유탄 발사기 Pump, 볼트 저격 Bolt.
     pub reload_style: ReloadStyle,
+    /// 속성 — 상태를 걸고 다른 속성과 만나 반응한다. 무기마다 다르게 주면 바꿔 들 이유가 생긴다.
+    pub element: Element,
     /// 탄이 나가는 방식.
     pub shot: ShotSpec,
+    /// 붙은 옵션 — Claude 에게는 보이지 않는다(고친 뒤에도 [`GameSpec::keep_options`] 가 이어 준다).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(skip)]
+    pub options: Vec<WeaponOption>,
+    /// 등급 — 전리품이 있는 게임에서 뽑기가 채운다. `game.json` 에는 적지 않는다.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub rarity: Rarity,
+    /// 끼운 부품이 손맛에 주는 것 — 역시 `game.json` 에는 적지 않는다.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub tune: crate::parts::Tune,
 }
 
 /// 재장전 방식 (1인칭 손 동작).
@@ -465,6 +618,8 @@ pub struct BlockSpec {
     pub size: [f32; 3],
     /// 색, sRGB 0..1.
     pub color: [f32; 3],
+    /// 표면 텍스처 이름 (예: "brick"). 무늬만 입히고 색은 color 를 따른다. 빈 문자열이면 단색.
+    pub texture: String,
 }
 
 /// 적 하나. 플레이어를 보면 다가와 쏜다.
@@ -478,7 +633,7 @@ pub struct EnemySpec {
     pub speed: f32,
     /// 한 발 피해.
     pub damage: u32,
-    /// 쏘는 거리 (m).
+    /// 쏘는 거리 (m). 3.5 이하면 총이 아니라 근접 공격 — 붙어서 때리고, 탄창을 갈지 않는다.
     pub attack_range: f32,
     /// 초당 공격 수.
     pub fire_rate: f32,
@@ -491,8 +646,17 @@ pub struct EnemySpec {
     /// 겉모습 모델 이름. 빈 문자열이면 상자. 판정은 모델과 상관없이 상자다.
     /// 있는 모델: "bot_training"(연습용 봇 — 흰·주황 장갑, 한 바퀴로 굴러다님, 1.76m),
     /// "bot_trooper"(이족 보행 경비 봇 — 회색 장갑·붉은 바이저, 기본 병사, 1.82m),
-    /// "bot_heavy"(중장갑 헤비 봇 — 두꺼운 장갑·노란 경고 띠, 탱커·엘리트, 1.94m).
+    /// "bot_heavy"(중장갑 헤비 봇 — 두꺼운 장갑·노란 경고 띠, 탱커·엘리트, 1.94m),
+    /// "bot_assassin"(암살자 — 팔의 칼날로 베는 근접 엘리트, 1.89m), "bot_shield"(방패 봇 — 에너지 방패, 2.08m),
+    /// "bot_sniper"(저격 봇 — 긴 레일건, 1.95m), "bot_boss_spider"(네 발 거미 보스, 2.19m),
+    /// "bot_boss_titan"(거대 메크 보스, 2.86m).
     pub model: String,
+    /// 정면에서 맞은 피해를 막는 비율 0..0.95 — 방패. 0 이면 없음. 방패를 든 적은 천천히 돌아서 옆·뒤로 돌아가면 뚫린다.
+    pub guard: f32,
+    /// 실드 — 체력보다 먼저 깎인다. 0 이면 없음. 전기와 전자전에 약하다.
+    pub shield: u32,
+    /// 생체류인가 (방사능에 약하고 기절하지 않는다). 봇은 false.
+    pub organic: bool,
     /// 탄이 나가는 방식. 즉발은 명중률로만 정해져 피할 수 없고, 투사체는 보고 피할 수 있다.
     pub shot: ShotSpec,
 }
@@ -536,6 +700,17 @@ pub struct GoalSpec {
 }
 
 impl GameSpec {
+    /// 이름이 같은 무기의 옵션을 `old` 에서 이어받는다 — Claude 가 돌려준 명세에는 옵션이 없다.
+    pub fn keep_options(&mut self, old: &Self) {
+        for w in &mut self.weapons {
+            if w.options.is_empty()
+                && let Some(o) = old.weapons.iter().find(|o| o.name == w.name)
+            {
+                w.options.clone_from(&o.options);
+            }
+        }
+    }
+
     /// 새 프로젝트의 시작 게임 — 작은 연습장. 프롬프트 없이도 바로 돌려 볼 수 있게.
     #[must_use]
     pub fn starter() -> Self {
@@ -546,6 +721,7 @@ impl GameSpec {
             center: [0.0, 0.0, -0.5],
             size: [40.0, 40.0, 1.0],
             color: floor,
+            texture: String::from("concrete"),
         }];
         // 둘레 벽
         for (center, size) in [
@@ -558,6 +734,7 @@ impl GameSpec {
                 center,
                 size,
                 color: wall,
+                texture: String::from("brick"),
             });
         }
         // 엄폐물·단
@@ -572,6 +749,7 @@ impl GameSpec {
                 center,
                 size,
                 color: crate_c,
+                texture: String::from("wood"),
             });
         }
         let enemy = |name: &str, pos: [f32; 3], model: &str| EnemySpec {
@@ -586,6 +764,9 @@ impl GameSpec {
             height: 1.8,
             color: [0.78, 0.24, 0.22],
             model: model.to_owned(),
+            guard: 0.0,
+            shield: 0,
+            organic: false,
             shot: ShotSpec::hitscan(),
         };
         Self {
@@ -625,6 +806,10 @@ impl GameSpec {
                     magazine: 30,
                     reload_seconds: 1.8,
                     reload_style: ReloadStyle::Mag,
+                    element: Element::Fire,
+                    options: Vec::new(),
+                    rarity: Rarity::Common,
+                    tune: crate::parts::Tune::default(),
                     shot: ShotSpec::hitscan(),
                 },
                 WeaponSpec {
@@ -639,6 +824,10 @@ impl GameSpec {
                     magazine: 6,
                     reload_seconds: 2.4,
                     reload_style: ReloadStyle::Pump,
+                    element: Element::Physical,
+                    options: Vec::new(),
+                    rarity: Rarity::Common,
+                    tune: crate::parts::Tune::default(),
                     shot: ShotSpec::hitscan(),
                 },
                 WeaponSpec {
@@ -653,6 +842,10 @@ impl GameSpec {
                     magazine: 4,
                     reload_seconds: 2.4,
                     reload_style: ReloadStyle::Pump,
+                    element: Element::Virus,
+                    options: Vec::new(),
+                    rarity: Rarity::Common,
+                    tune: crate::parts::Tune::default(),
                     shot: ShotSpec {
                         speed: 22.0,
                         gravity: 1.0,
@@ -675,6 +868,10 @@ impl GameSpec {
                     magazine: 3,
                     reload_seconds: 2.6,
                     reload_style: ReloadStyle::Mag,
+                    element: Element::Cold,
+                    options: Vec::new(),
+                    rarity: Rarity::Common,
+                    tune: crate::parts::Tune::default(),
                     shot: ShotSpec {
                         speed: 32.0,
                         gravity: 0.0,
@@ -697,6 +894,10 @@ impl GameSpec {
                     magazine: 25,
                     reload_seconds: 1.8,
                     reload_style: ReloadStyle::Mag,
+                    element: Element::Shock,
+                    options: Vec::new(),
+                    rarity: Rarity::Common,
+                    tune: crate::parts::Tune::default(),
                     shot: ShotSpec {
                         color: [0.75, 0.35, 1.0],
                         ..ShotSpec::bolt(45.0)
@@ -717,6 +918,7 @@ impl GameSpec {
                         color: [0.75, 0.35, 1.0],
                         ..ShotSpec::bolt(14.0)
                     },
+                    shield: 60,
                     ..enemy("헤비 봇", [12.0, 0.0, 2.0], "bot_heavy")
                 },
             ],
@@ -848,6 +1050,9 @@ impl GameSpec {
             b.center = point(b.center);
             b.size = b.size.map(|s| s.min(2.0 * WORLD_LIMIT));
             b.color = color(b.color);
+            if !model_name_ok(&b.texture) {
+                b.texture.clear();
+            }
         }
         for e in &mut self.enemies {
             e.pos = point(e.pos);
@@ -856,6 +1061,7 @@ impl GameSpec {
             e.attack_range = finite(e.attack_range, 15.0).clamp(0.5, 500.0);
             e.fire_rate = finite(e.fire_rate, 1.0).clamp(0.05, 20.0);
             e.accuracy = finite(e.accuracy, 0.5).clamp(0.0, 1.0);
+            e.guard = finite(e.guard, 0.0).clamp(0.0, 0.95);
             e.height = finite(e.height, 1.8).clamp(0.3, 20.0);
             e.color = color(e.color);
             e.shot.sanitize();
@@ -948,6 +1154,18 @@ fn upgrade(value: &mut serde_json::Value) {
             moves.entry(key).or_insert_with(|| serde_json::json!(v));
         }
     }
+    // 표면 텍스처 (2026-12-26 추가) — 없으면 단색 그대로
+    if let Some(blocks) = value
+        .get_mut("blocks")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for b in blocks
+            .iter_mut()
+            .filter_map(serde_json::Value::as_object_mut)
+        {
+            b.entry("texture").or_insert_with(|| serde_json::json!(""));
+        }
+    }
     // 소품 (2026-12-21 추가)
     if let Some(root) = value.as_object_mut() {
         root.entry("props")
@@ -970,6 +1188,11 @@ fn upgrade(value: &mut serde_json::Value) {
                 *model = serde_json::Value::String(String::from("bot_trooper"));
             }
             upgrade_shot(e);
+            // 방패 (2026-12-26 추가)
+            e.entry("guard").or_insert_with(|| serde_json::json!(0.0));
+            e.entry("shield").or_insert_with(|| serde_json::json!(0));
+            e.entry("organic")
+                .or_insert_with(|| serde_json::json!(false));
         }
     }
     // 무기 모델 (2026-12-21 추가) — 없으면 성능에 맞는 것으로
@@ -1011,6 +1234,9 @@ fn upgrade(value: &mut serde_json::Value) {
                 w.insert("reload_style".into(), style);
             }
             upgrade_shot(w);
+            // 속성 (2026-12-26 추가)
+            w.entry("element")
+                .or_insert_with(|| serde_json::json!("Physical"));
         }
     }
     let Some(env) = value
@@ -1086,11 +1312,13 @@ mod tests {
             center: [f32::NAN, 5000.0, 0.0],
             size: [1.0, -2.0, 1.0],
             color: [2.0, -1.0, 0.5],
+            texture: String::new(),
         });
         spec.blocks.push(BlockSpec {
             center: [f32::NAN, 5000.0, 0.0],
             size: [1.0, 1.0, 1.0],
             color: [2.0, -1.0, 0.5],
+            texture: String::new(),
         });
         spec.enemies[0].accuracy = 7.0;
         spec.player.health = 0;
@@ -1294,5 +1522,16 @@ mod tests {
         let schema = serde_json::to_string(&schemars::schema_for!(GameSpec)).unwrap();
         assert!(!schema.contains("additionalProperties\":true"), "{schema}");
         assert!(schema.contains("KillAll"));
+    }
+
+    /// 텍스처가 생기기 전의 파일은 단색 그대로 열린다.
+    #[test]
+    fn blocks_without_a_texture_stay_plain() {
+        let mut v = serde_json::to_value(GameSpec::starter()).unwrap();
+        for b in v["blocks"].as_array_mut().unwrap() {
+            b.as_object_mut().unwrap().remove("texture");
+        }
+        let spec = GameSpec::from_json(&v.to_string()).unwrap();
+        assert!(spec.0.blocks.iter().all(|b| b.texture.is_empty()));
     }
 }

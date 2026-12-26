@@ -85,6 +85,7 @@
       "magazine": 30,
       "reload_seconds": 1.8,
       "reload_style": "Mag",
+      "element": "Fire",
       "shot": {
         "speed": 0,
         "gravity": 0,
@@ -115,6 +116,7 @@
       "magazine": 6,
       "reload_seconds": 2.4,
       "reload_style": "Pump",
+      "element": "Physical",
       "shot": {
         "speed": 0,
         "gravity": 0,
@@ -145,6 +147,7 @@
       "magazine": 4,
       "reload_seconds": 2.4,
       "reload_style": "Pump",
+      "element": "Virus",
       "shot": {
         "speed": 22,
         "gravity": 1,
@@ -175,6 +178,7 @@
       "magazine": 3,
       "reload_seconds": 2.6,
       "reload_style": "Mag",
+      "element": "Cold",
       "shot": {
         "speed": 32,
         "gravity": 0,
@@ -205,6 +209,7 @@
       "magazine": 25,
       "reload_seconds": 1.8,
       "reload_style": "Mag",
+      "element": "Shock",
       "shot": {
         "speed": 45,
         "gravity": 0,
@@ -236,7 +241,8 @@
         0.32,
         0.34,
         0.38
-      ]
+      ],
+      "texture": "concrete"
     },
     {
       "center": [
@@ -253,7 +259,8 @@
         0.55,
         0.57,
         0.62
-      ]
+      ],
+      "texture": "brick"
     },
     {
       "center": [
@@ -270,7 +277,8 @@
         0.55,
         0.57,
         0.62
-      ]
+      ],
+      "texture": "brick"
     },
     {
       "center": [
@@ -287,7 +295,8 @@
         0.55,
         0.57,
         0.62
-      ]
+      ],
+      "texture": "brick"
     },
     {
       "center": [
@@ -304,7 +313,8 @@
         0.55,
         0.57,
         0.62
-      ]
+      ],
+      "texture": "brick"
     },
     {
       "center": [
@@ -321,7 +331,8 @@
         0.62,
         0.45,
         0.26
-      ]
+      ],
+      "texture": "wood"
     },
     {
       "center": [
@@ -338,7 +349,8 @@
         0.62,
         0.45,
         0.26
-      ]
+      ],
+      "texture": "wood"
     },
     {
       "center": [
@@ -355,7 +367,8 @@
         0.62,
         0.45,
         0.26
-      ]
+      ],
+      "texture": "wood"
     },
     {
       "center": [
@@ -372,7 +385,8 @@
         0.62,
         0.45,
         0.26
-      ]
+      ],
+      "texture": "wood"
     },
     {
       "center": [
@@ -389,7 +403,8 @@
         0.62,
         0.45,
         0.26
-      ]
+      ],
+      "texture": "wood"
     }
   ],
   "enemies": [
@@ -413,6 +428,8 @@
         0.22
       ],
       "model": "bot_training",
+      "shield": 0,
+      "organic": false,
       "shot": {
         "speed": 0,
         "gravity": 0,
@@ -447,6 +464,8 @@
         0.22
       ],
       "model": "bot_training",
+      "shield": 0,
+      "organic": false,
       "shot": {
         "speed": 0,
         "gravity": 0,
@@ -481,6 +500,8 @@
         0.22
       ],
       "model": "bot_heavy",
+      "shield": 60,
+      "organic": false,
       "shot": {
         "speed": 14,
         "gravity": 0,

@@ -19,6 +19,7 @@ use serde::de::DeserializeOwned;
 
 use crate::sim::Aabb;
 use crate::sim::place::{Camp, Exit, Interact, Mission, Place, Region};
+use crate::sim::rank::MAX_LEVEL;
 use crate::spec::{EnemySpec, GameSpec, PropSpec, ShotSpec};
 
 /// 맵 폴더.
@@ -105,12 +106,18 @@ impl WorldSet {
                 map: m.id.clone(),
                 name: m.name.clone(),
                 detail: match self.read_map(&m.id) {
-                    Ok(to) => format!(
-                        "{:.0} × {:.0}m · 거점 {}",
-                        to.size[0],
-                        to.size[1],
-                        to.encounters.len()
-                    ),
+                    Ok(to) => {
+                        let levels = to.encounters.iter().map(|e| camp_level(&e.extra));
+                        let (lo, hi) = (levels.clone().min(), levels.max());
+                        format!(
+                            "{:.0} × {:.0}m · 거점 {} · 레벨 {}~{}",
+                            to.size[0],
+                            to.size[1],
+                            to.encounters.len(),
+                            lo.unwrap_or(1),
+                            hi.unwrap_or(1),
+                        )
+                    }
                     Err(_) => String::from("열 수 없음"),
                 },
             })
@@ -133,6 +140,9 @@ fn archetype(kind: &str) -> EnemySpec {
         height: 1.82,
         color: [0.5, 0.52, 0.56],
         model: String::from("bot_trooper"),
+        guard: 0.0,
+        shield: 0,
+        organic: false,
         shot: ShotSpec::hitscan(),
     };
     match kind {
@@ -156,6 +166,7 @@ fn archetype(kind: &str) -> EnemySpec {
             attack_range: 30.0,
             fire_rate: 1.0,
             height: 1.94,
+            shield: 60,
             model: String::from("bot_heavy"),
             shot: ShotSpec {
                 size: 0.16,
@@ -164,8 +175,95 @@ fn archetype(kind: &str) -> EnemySpec {
             },
             ..base
         },
+        // 빠르게 붙어 칼날로 벤다 — 회피로 흘리거나 다가오기 전에 쓰러뜨린다
+        "assassin" => EnemySpec {
+            name: String::from("암살자 봇"),
+            health: 80,
+            speed: 6.4,
+            damage: 16,
+            attack_range: 2.4,
+            fire_rate: 1.1,
+            accuracy: 1.0,
+            height: 1.89,
+            model: String::from("bot_assassin"),
+            ..base
+        },
+        // 정면은 방패가 막는다 — 돌아서는 것이 느리다
+        "shield" => EnemySpec {
+            name: String::from("방패 봇"),
+            health: 140,
+            speed: 2.6,
+            damage: 9,
+            attack_range: 16.0,
+            fire_rate: 1.2,
+            height: 2.08,
+            model: String::from("bot_shield"),
+            guard: 0.85,
+            ..base
+        },
+        // 멀리서 한 발씩 세게 — 빠르지만 보고 피할 수 있는 탄
+        "sniper" => EnemySpec {
+            name: String::from("저격 봇"),
+            health: 55,
+            speed: 2.2,
+            damage: 28,
+            attack_range: 70.0,
+            fire_rate: 0.35,
+            accuracy: 0.95,
+            height: 1.95,
+            model: String::from("bot_sniper"),
+            shot: ShotSpec {
+                size: 0.08,
+                color: [0.3, 1.0, 0.45],
+                ..ShotSpec::bolt(75.0)
+            },
+            ..base
+        },
+        "boss_spider" => EnemySpec {
+            name: String::from("거미 워커"),
+            health: 900,
+            speed: 3.2,
+            damage: 18,
+            attack_range: 34.0,
+            fire_rate: 1.6,
+            accuracy: 0.8,
+            height: 2.19,
+            model: String::from("bot_boss_spider"),
+            shot: ShotSpec {
+                size: 0.24,
+                color: [0.75, 0.35, 1.0],
+                blast_radius: 1.8,
+                ..ShotSpec::bolt(20.0)
+            },
+            ..base
+        },
+        "boss_titan" => EnemySpec {
+            name: String::from("타이탄 메크"),
+            health: 1500,
+            speed: 1.9,
+            damage: 30,
+            attack_range: 45.0,
+            fire_rate: 0.9,
+            accuracy: 0.85,
+            height: 2.86,
+            model: String::from("bot_boss_titan"),
+            shot: ShotSpec {
+                size: 0.2,
+                color: [1.0, 0.55, 0.2],
+                blast_radius: 3.2,
+                model: String::from("projectile_rocket"),
+                ..ShotSpec::bolt(22.0)
+            },
+            ..base
+        },
         _ => base,
     }
+}
+
+/// 거점의 지역 레벨 — `map.json` 의 덧붙인 필드 `level`. 없으면 1.
+fn camp_level(extra: &nexus_world::ExtraFields) -> u32 {
+    let level = extra.get("level").and_then(serde_json::Value::as_u64);
+    level.map_or(1, |l| l.clamp(1, u64::from(MAX_LEVEL)) as u32)
 }
 
 fn enemy_of(kind: &str, base: &GameSpec, catalog: &WorldCatalog) -> EnemySpec {
@@ -181,7 +279,7 @@ fn enemy_of(kind: &str, base: &GameSpec, catalog: &WorldCatalog) -> EnemySpec {
 }
 
 /// 거점의 `n` 번째 적이 설 자리 — 반경 안에서 해바라기 씨 배열로 훑으며 막히지 않은 바닥을 찾는다.
-fn stand(map: &Map, center: Vec3, radius: f32, n: usize, total: usize) -> Vec3 {
+fn stand(map: &Map, center: Vec3, radius: f32, (n, total): (usize, usize), height: f32) -> Vec3 {
     const TRIES: usize = 24;
     for k in 0..TRIES {
         let i = (n + k * total) as f32 + 0.5;
@@ -195,7 +293,7 @@ fn stand(map: &Map, center: Vec3, radius: f32, n: usize, total: usize) -> Vec3 {
         let Some(z) = map.support_height_below(x, y, center.z + 3.0) else {
             continue;
         };
-        let body = Aabb::body(Vec3::new(x, y, z + 0.05), 0.6, 2.2);
+        let body = Aabb::body(Vec3::new(x, y, z + 0.05), height * 0.33, height + 0.3);
         let blocked =
             map.blocks.iter().any(|b| {
                 Aabb::from_center(Vec3::from(b.center), Vec3::from(b.size)).overlaps(&body)
@@ -224,7 +322,17 @@ fn build(id: &str, map: &Map, spawn: &str, base: &GameSpec) -> Result<Level, Str
     let mut spec = base.clone();
     spec.title.clone_from(&map.name);
     spec.environment = convert(&map.environment, "환경")?;
-    spec.blocks = convert(&map.blocks, "블록")?;
+    // 텍스처는 블록의 덧붙인 필드 — 없는 맵이 많다
+    let mut blocks = serde_json::to_value(&map.blocks).map_err(|e| format!("블록: {e}"))?;
+    for b in blocks
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_object_mut)
+    {
+        b.entry("texture").or_insert_with(|| serde_json::json!(""));
+    }
+    spec.blocks = convert(&blocks, "블록")?;
     spec.lights = convert(&map.lights, "광원")?;
     let mut props: Vec<PropSpec> = convert(&map.props, "소품")?;
     props.extend(
@@ -252,7 +360,7 @@ fn build(id: &str, map: &Map, spawn: &str, base: &GameSpec) -> Result<Level, Str
             let enemy = enemy_of(&group.kind, base, &catalog);
             for _ in 0..group.count {
                 let n = spec.enemies.len() - first;
-                let at = stand(map, Vec3::from(e.pos), e.radius, n, total);
+                let at = stand(map, Vec3::from(e.pos), e.radius, (n, total), enemy.height);
                 spec.enemies.push(EnemySpec {
                     pos: at.to_array(),
                     ..enemy.clone()
@@ -274,6 +382,7 @@ fn build(id: &str, map: &Map, spawn: &str, base: &GameSpec) -> Result<Level, Str
         camps.push(Camp {
             name,
             pos: at,
+            level: camp_level(&e.extra),
             respawn: e.respawn_seconds,
             members: first..spec.enemies.len(),
             cleared_at: None,

@@ -4,20 +4,41 @@
     name: "무기 줄 부품",
     widgets: [
         (
-            id: "selected_accent",
+            id: "row_rarity_strip",
             anchor: Left,
             pos: (0, 0),
-            size: Some((5, 28)),
+            size: Some((5, 26)),
+            kind: Image(
+                path: "ui/images/strip_common.png",
+                value: Some(".rarity_strip"),
+                fit: Stretch,
+            ),
+        ),
+        (
+            id: "row_selected_bar",
+            anchor: Right,
+            pos: (0, 0),
+            size: Some((4, 26)),
             show: Some(".selected"),
             kind: Fill(
                 color: (1.0, 0.8, 0.14, 1.0),
             ),
         ),
         (
+            id: "row_element_icon",
+            anchor: Left,
+            pos: (7, 0),
+            size: Some((24, 24)),
+            kind: Image(
+                path: "ui/images/el_physical.png",
+                value: Some(".element_icon"),
+            ),
+        ),
+        (
             id: "weapon_label",
             anchor: Left,
-            pos: (10, 0),
-            size: Some((162, 28)),
+            pos: (34, 0),
+            size: Some((162, 26)),
             kind: Text(
                 format: "[{.slot}] {.name}",
                 scale: 0.9,
@@ -27,13 +48,13 @@
             id: "weapon_ammo",
             anchor: Right,
             pos: (-8, 0),
-            size: Some((66, 28)),
+            size: Some((58, 26)),
             style: (
-                text: Some((1.0, 0.82, 0.24, 1.0)),
+                text: Some((1.0, 0.84, 0.3, 1.0)),
             ),
             kind: Text(
                 format: "{.ammo}/{.magazine}",
-                scale: 0.86,
+                scale: 0.78,
                 align: Right,
             ),
         ),

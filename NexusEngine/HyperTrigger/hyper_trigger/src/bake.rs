@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use nexus_core::Vec3;
 use nexus_render::MeshVertex;
-use nexus_world::{ChunkCoord, TerrainData, TerrainMesh, TerrainSpec};
+use nexus_world::{ChunkCoord, TerrainData, TerrainLayer, TerrainMesh, TerrainSpec};
 
 use crate::sim::Aabb;
 use crate::spec::{GameSpec, LightSpec, SunSpec};
@@ -77,6 +77,8 @@ const FACES: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
 pub struct BakeInput {
     boxes: Vec<Aabb>,
     colors: Vec<[f32; 3]>,
+    /// 상자마다 표면 텍스처 이름 (빈 문자열 = 단색).
+    textures: Vec<String>,
     /// 그림자만 드리우는 상자 (소품) — 면을 만들지 않고, 지형 면을 묻힌 것으로 치지도 않는다.
     occluders: Vec<Aabb>,
     lights: Vec<LightSpec>,
@@ -112,6 +114,7 @@ impl BakeInput {
                 .map(|b| Aabb::from_center(Vec3::from(b.center), Vec3::from(b.size)))
                 .collect(),
             colors: spec.blocks.iter().map(|b| b.color).collect(),
+            textures: spec.blocks.iter().map(|b| b.texture.clone()).collect(),
             occluders: Vec::new(),
             lights: spec.lights.clone(),
             sun: env.sun.clone(),
@@ -135,6 +138,7 @@ impl BakeInput {
             data.holes.hash(&mut h);
             for l in &spec.layers {
                 l.color.map(f32::to_bits).hash(&mut h);
+                layer_texture(l).hash(&mut h);
             }
             self.key.push_str(&format!(
                 "terrain{:x}{:?}{}{}{}",
@@ -161,11 +165,31 @@ impl BakeInput {
     }
 }
 
+/// 텍스처가 같은 인덱스 구간.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    /// 표면 이름 ([`crate::surface`]) — 빈 문자열이면 단색.
+    pub texture: String,
+    pub first: u32,
+    pub count: u32,
+}
+
+/// 지형 겹의 텍스처 이름 — 맵 파일의 덧붙인 필드 `"texture"`.
+fn layer_texture(layer: &TerrainLayer) -> &str {
+    layer
+        .extra
+        .get("texture")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+}
+
 /// 구운 정적 지형.
 #[derive(Debug)]
 pub struct Baked {
     pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u32>,
+    /// 텍스처마다 한 구간 — 드로우 콜도 그만큼이다.
+    pub groups: Vec<Group>,
     /// 지형 조각 (맵에 지형이 있으면).
     pub chunks: Vec<BakedChunk>,
     /// 만든 면 수 (묻힌 면은 빠진다).
@@ -180,7 +204,7 @@ pub struct Baked {
 pub struct BakedChunk {
     pub center: Vec3,
     pub radius: f32,
-    pub lods: Vec<TerrainMesh>,
+    pub lods: Vec<(TerrainMesh, Vec<Group>)>,
 }
 
 /// 지형 거리별 단계 수.
@@ -213,6 +237,9 @@ pub fn bake(input: &BakeInput, cancel: &AtomicBool) -> Option<Baked> {
         }
     }
 
+    // 같은 텍스처끼리 모은다 — 한 번에 그리게
+    jobs.sort_by(|a, b| input.textures[a.0].cmp(&input.textures[b.0]));
+
     // 면 단위로 나눠 여러 스레드가 굽는다
     let threads = std::thread::available_parallelism()
         .map_or(4, std::num::NonZero::get)
@@ -229,7 +256,7 @@ pub fn bake(input: &BakeInput, cancel: &AtomicBool) -> Option<Baked> {
                         if cancel.load(Ordering::Relaxed) {
                             return None;
                         }
-                        out.push(ctx.bake_face(f, input.colors[*bi]));
+                        out.push(ctx.bake_face(f, input.colors[*bi], &input.textures[*bi]));
                     }
                     Some(out)
                 })
@@ -243,10 +270,21 @@ pub fn bake(input: &BakeInput, cancel: &AtomicBool) -> Option<Baked> {
 
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
     let mut job = jobs.iter();
     for part in results {
         for face_vertices in part? {
-            let (_, _, f) = job.next()?;
+            let (bi, _, f) = job.next()?;
+            let texture = &input.textures[*bi];
+            let count = (f.nu * f.nv * 6) as u32;
+            match groups.last_mut() {
+                Some(g) if g.texture == *texture => g.count += count,
+                _ => groups.push(Group {
+                    texture: texture.clone(),
+                    first: indices.len() as u32,
+                    count,
+                }),
+            }
             let base = vertices.len() as u32;
             let row = f.nv as u32 + 1;
             let at = |i: u32, j: u32| base + i * row + j;
@@ -275,6 +313,7 @@ pub fn bake(input: &BakeInput, cancel: &AtomicBool) -> Option<Baked> {
         faces: jobs.len(),
         vertices,
         indices,
+        groups,
         probes,
         elapsed: started.elapsed(),
     })
@@ -350,13 +389,14 @@ fn bake_terrain(
                     let l = light[at];
                     v.light = [l.x, l.y, l.z, 1.0];
                 }
-                lods.push(mesh);
+                let groups = split_layers(&mut mesh, data, spec);
+                lods.push((mesh, groups));
             }
-            let (lo, hi) = lods[0].vertices.iter().fold(
+            let (lo, hi) = lods[0].0.vertices.iter().fold(
                 (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
                 |(lo, hi), v| (lo.min(Vec3::from(v.pos)), hi.max(Vec3::from(v.pos))),
             );
-            if lods[0].indices.is_empty() {
+            if lods[0].0.indices.is_empty() {
                 continue;
             }
             chunks.push(BakedChunk {
@@ -367,6 +407,64 @@ fn bake_terrain(
         }
     }
     Some(chunks)
+}
+
+/// 지형 조각을 겹 텍스처로 나눈다 — 삼각형마다 가장 많이 칠한 겹의 것. UV 는 위에서 내려다본 월드 좌표.
+fn split_layers(mesh: &mut TerrainMesh, data: &TerrainData, spec: &TerrainSpec) -> Vec<Group> {
+    let names: Vec<&str> = spec.layers.iter().map(layer_texture).collect();
+    let whole = |mesh: &TerrainMesh| Group {
+        texture: String::new(),
+        first: 0,
+        count: mesh.indices.len() as u32,
+    };
+    if names.iter().all(|n| n.is_empty()) {
+        return vec![whole(mesh)];
+    }
+    let weights = |v: u32| {
+        let p = mesh.vertices[v as usize].pos;
+        let gx = ((p[0] + data.map_size[0] * 0.5) / data.cell).round() as u32;
+        let gy = ((data.map_size[1] * 0.5 - p[1]) / data.cell).round() as u32;
+        data.layers[data.vertex_index(gx.min(data.cols - 1), gy.min(data.rows - 1))]
+    };
+    let mut by: Vec<Vec<u32>> = vec![Vec::new(); names.len()];
+    for tri in mesh.indices.chunks_exact(3) {
+        let mut sum = [0u32; 4];
+        for &v in tri {
+            for (s, w) in sum.iter_mut().zip(weights(v)) {
+                *s += u32::from(w);
+            }
+        }
+        let top = (0..names.len().min(4))
+            .max_by_key(|&i| (sum[i], std::cmp::Reverse(i)))
+            .unwrap_or(0);
+        by[top].extend_from_slice(tri);
+    }
+    // 겹마다 무늬 크기가 달라 정점을 나눠 갖는다
+    let source = std::mem::take(&mut mesh.vertices);
+    mesh.indices.clear();
+    let mut groups = Vec::new();
+    for (list, name) in by.iter().zip(names) {
+        if list.is_empty() {
+            continue;
+        }
+        let mut moved = vec![u32::MAX; source.len()];
+        groups.push(Group {
+            texture: name.to_owned(),
+            first: mesh.indices.len() as u32,
+            count: list.len() as u32,
+        });
+        for &i in list {
+            let slot = &mut moved[i as usize];
+            if *slot == u32::MAX {
+                *slot = mesh.vertices.len() as u32;
+                let mut v = source[i as usize];
+                v.uv = crate::surface::uv(name, Vec3::from(v.pos), Vec3::X, Vec3::Y);
+                mesh.vertices.push(v);
+            }
+            mesh.indices.push(*slot);
+        }
+    }
+    groups
 }
 
 /// 상자 면 하나의 격자.
@@ -479,7 +577,7 @@ impl<'a> Ctx<'a> {
         bvh.occluded(p, dir, far) || self.ground.is_some_and(|g| march(g, p, dir, far).is_some())
     }
 
-    fn bake_face(&self, f: &Face, color: [f32; 3]) -> Vec<MeshVertex> {
+    fn bake_face(&self, f: &Face, color: [f32; 3], texture: &str) -> Vec<MeshVertex> {
         let albedo = linear(color);
         let mut out = Vec::with_capacity((f.nu + 1) * (f.nv + 1));
         let mut sky = Vec::with_capacity(out.capacity());
@@ -506,6 +604,7 @@ impl<'a> Ctx<'a> {
                 out.push(MeshVertex {
                     pos: pos.to_array(),
                     normal: f.n.to_array(),
+                    uv: crate::surface::uv(texture, pos, f.u, f.v),
                     color: [albedo.x, albedo.y, albedo.z, 1.0],
                     light: [light.x, light.y, light.z, 1.0],
                     ..MeshVertex::default()
@@ -1017,7 +1116,7 @@ mod tests {
             baked
                 .chunks
                 .iter()
-                .flat_map(|c| &c.lods[0].vertices)
+                .flat_map(|c| &c.lods[0].0.vertices)
                 .find(|v| v.pos[0] == x && v.pos[1] == 0.0 && v.pos[2] > -0.1)
                 .unwrap()
                 .light[0]
@@ -1038,6 +1137,7 @@ mod tests {
             center,
             size,
             color: [0.5; 3],
+            texture: String::new(),
         }
     }
 
@@ -1277,5 +1377,40 @@ mod tests {
                 .fold(None, |m: Option<f32>, t| Some(m.map_or(t, |m| m.min(t))));
             assert_eq!(bvh.nearest(o, d, 100.0), brute, "광선 {k}");
         }
+    }
+
+    /// 텍스처가 같은 면끼리 한 구간으로 모이고, 이웃 상자의 무늬가 월드 좌표로 이어진다.
+    #[test]
+    fn faces_are_grouped_by_texture_with_world_aligned_uvs() {
+        let mut spec = GameSpec::starter();
+        let textured = |x: f32, name: &str| BlockSpec {
+            texture: name.to_owned(),
+            ..block([x, 0.0, 0.5], [1.0, 1.0, 1.0])
+        };
+        spec.blocks = vec![
+            textured(0.0, "brick"),
+            textured(5.0, ""),
+            textured(1.5, "brick"),
+        ];
+        let input = BakeInput::from_spec(&spec, (4, 1.0));
+        let b = bake(&input, &AtomicBool::new(false)).unwrap();
+        let names: Vec<_> = b
+            .groups
+            .iter()
+            .map(|g| (g.texture.as_str(), g.count))
+            .collect();
+        assert_eq!(names, [("", 36), ("brick", 72)]);
+        assert_eq!(b.groups[1].first, 36);
+        for &i in &b.indices[36..] {
+            let v = &b.vertices[i as usize];
+            if v.normal == [0.0, 0.0, 1.0] {
+                assert!((v.uv[0] - v.pos[0] / 2.0).abs() < 1e-5);
+                assert!((v.uv[1] + v.pos[1] / 2.0).abs() < 1e-5);
+            }
+        }
+        // 텍스처만 바꿔도 다시 굽는다
+        let key = input.key;
+        spec.blocks[1].texture = String::from("wood");
+        assert_ne!(BakeInput::from_spec(&spec, (4, 1.0)).key, key);
     }
 }

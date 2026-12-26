@@ -173,6 +173,8 @@ pub struct Model {
     pub parts: Vec<ModelPart>,
     /// glTF 에 든 그림 — 앱이 올린다.
     pub images: Vec<Image>,
+    /// 도트로 읽을 그림인가 (`images` 순서) — glTF 샘플러의 확대 필터가 NEAREST.
+    pub pixel_images: Vec<bool>,
     /// 모델 공간 경계 (엔진 축, m) — 묶기 자세 기준.
     pub min: Vec3,
     pub max: Vec3,
@@ -360,6 +362,12 @@ impl Model {
 
         // ── 그림 ──
         let mut images = Vec::new();
+        let mut pixel_images = vec![false; doc.images().count()];
+        for t in doc.textures() {
+            if t.sampler().mag_filter() == Some(gltf::texture::MagFilter::Nearest) {
+                pixel_images[t.source().index()] = true;
+            }
+        }
         for image in doc.images() {
             let bytes = match image.source() {
                 gltf::image::Source::View { view, mime_type } => {
@@ -573,6 +581,7 @@ impl Model {
             indices,
             parts,
             images,
+            pixel_images,
             min,
             max,
             animations,

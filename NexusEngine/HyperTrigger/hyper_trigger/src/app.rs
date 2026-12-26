@@ -24,16 +24,22 @@
 //! | `HT_PROJECT=<폴더>` | 이 프로젝트를 연다 (`--project` 와 같다) |
 //! | `HT_PLAY=1` | 열자마자 플레이 (메인 화면 없이) |
 //! | `HT_UI_SCREEN=<이름>` | `HT_PLAY` 와 함께 — 이 게임 화면을 띄운다 (main_menu·pause·settings·result) |
+//! | `HT_PICK=w50,s1,p2,c1` | `HT_UI_SCREEN` 이 보관함 화면일 때 — 무기 · 부품 칸 · 부품 · 조합을 고른다 |
 //! | `HT_TURN=<도>` | 플레이 시작 시 시점을 이만큼 돌린다 (+ 가 왼쪽) |
 //! | `HT_FIRE=1` · `HT_AIM=1` | 플레이 중 계속 쏜다 · 계속 정조준 |
-//! | `HT_WEAPON=3` | 플레이 시작에 그 번호의 무기를 든다 |
+//! | `HT_WEAPON=3` · `HT_WEAPON=1,2` | 플레이 시작에 그 번호의 무기를 든다 · 1.5초마다 번갈아 든다 (반응 확인용) |
+//! | `HT_LEVEL=8` | 전리품이 있는 게임을 그 레벨로 시작한다 (저장되니 시험용 설정 폴더로) |
+//! | `HT_LOOT=1` | 전리품이 있는 게임에서 플레이를 시작하면 앞에 전설 무기를 하나 놓는다 |
 //! | `HT_SPRINT=1` · `HT_JUMP=1` · `HT_GRAPPLE=1` | 계속 앞으로 달린다 · 점프를 누르고 있는다 · 플레이 시작에 그래플을 한 번 건다 |
 //! | `HT_MAP=<맵>` · `HT_SPAWN=<스폰>` · `HT_AT=x,y,방향` | 월드맵 프로젝트에서 여는 맵 · 스폰 · 세울 자리(도) |
 //! | `HT_SCREENSHOT=out.png` · `HT_SCREENSHOT_FRAME=30` | 그 프레임을 PNG 로 저장하고 끝낸다 |
 //! | `HT_PERF=1` · `HT_PERF_LOG=perf.csv` | 성능 표시를 켜고 시작 · 1초마다 CSV 한 줄 (저사양 기계 측정용) |
 //! | `HT_QUALITY=low\|high` · `HT_DYNRES=0` · `HT_SCALE=0.6` | 품질 강제 · 동적 해상도 끔 · 렌더 배율 고정 |
+//! | `HT_TEXTURE=0` | 표면 텍스처 없이 단색으로 (비교용 — 보기 메뉴의 「표면 텍스처」와 같다) |
+//! | `HT_MUTE=1` · `HT_SOUND_LOG=1` | 소리 없이 · 낸 소리의 이름과 좌우 크기를 콘솔에 적는다(스크린샷 자동 실행처럼 소리가 꺼져 있어도) |
 //! | `HT_STYLE=0` | 명세가 코믹이어도 부드러운 명암으로 (비교용 — 보기 메뉴의 「코믹 화풍」과 같다) |
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,21 +50,28 @@ use std::time::{Duration, Instant};
 use nexus_core::{Camera3d, Vec2, Vec3};
 use nexus_platform::winit::window::CursorGrabMode;
 use nexus_platform::{App, Input, KeyCode, MouseButton, WindowEvent, WindowTarget};
-use nexus_render::{FrameStatus, MeshId, RenderCommand, RenderError, Renderer};
+use nexus_render::{FrameStatus, MeshId, RenderCommand, RenderError, Renderer, TextureId};
 use nexus_render_wgpu::{TextureCarry, UiFrame, WgpuRenderer, egui};
 use nexus_ui::UiInput;
 
+use crate::armory::{Act, Armory};
+use crate::audio::SoundBank;
 use crate::bake::{self, BakeInput, ProbeGrid};
 use crate::game_ui::{self, Command, GameUi};
 use crate::generate::{GenEvent, Generator};
 use crate::launcher::Launcher;
 use crate::level::{Level, WorldSet};
+use crate::loot::{Arsenal, LootTable};
 use crate::models::ModelLibrary;
+use crate::options::OptionTable;
+use crate::parts::PartTable;
 use crate::perf::{self, DynamicResolution, FrameMeter, FrameStats, Quality};
 use crate::project::{self, Project, Turn};
 use crate::render::{self, Meshes};
 use crate::settings::Settings;
 use crate::sim::{Controls, EYE_HEIGHT, State, World};
+use crate::spec::{Rarity, WeaponSpec};
+use crate::surface;
 
 /// 오른쪽 프롬프트 창 폭 (논리 포인트).
 const PROMPT_WIDTH: f32 = 360.0;
@@ -104,6 +117,10 @@ struct Actions {
     toggle_dynres: bool,
     toggle_perf: bool,
     toggle_style: bool,
+    toggle_texture: bool,
+    /// 효과음·배경음악 음량.
+    set_volumes: Option<(f32, f32)>,
+    save_volumes: bool,
     /// 이 맵을 연다 (맵 메뉴).
     open_map: Option<String>,
     viewport: Option<[u32; 4]>,
@@ -202,6 +219,8 @@ pub struct HyperApp {
     auto_fire: bool,
     /// 다음 tick 에 이 무기를 든다 (0 부터) — UI 에서 골랐거나 `HT_WEAPON`(1 부터).
     pick_weapon: Option<usize>,
+    /// `HT_WEAPON` 에 여럿을 적었으면 번갈아 들 무기들.
+    weapon_cycle: Vec<usize>,
     /// `HT_AIM` — 플레이 중 늘 정조준 (창 없이 확인용).
     auto_aim: bool,
     /// `HT_SPRINT` — 플레이 중 늘 앞으로 달린다 · `HT_GRAPPLE` — 플레이를 시작하면 그래플을 한 번 건다 (창 없이 확인용).
@@ -209,6 +228,18 @@ pub struct HyperApp {
     auto_grapple: bool,
     /// `HT_JUMP` — 플레이 중 점프를 누르고 있는다 (창 없이 벽 타기 확인용).
     auto_jump: bool,
+    /// 가진 무기 (전리품이 있는 게임만)와 저장 파일. 보관함은 화면에 보일 모양으로도 들고 있는다.
+    arsenal: Option<Arsenal>,
+    arsenal_path: Option<PathBuf>,
+    /// 월드의 무기 칸마다 든 무기의 이름표.
+    held: Vec<u64>,
+    armory: Armory,
+    /// `HT_LOOT` — 플레이를 시작하면 앞에 전설 무기를 하나 놓는다 (창 없이 확인용).
+    auto_loot: bool,
+    /// `HT_LEVEL` — 이 레벨로 시작한다 (창 없이 확인용).
+    auto_level: Option<u32>,
+    /// 저장하지 않은 경험치가 있으면 마지막으로 저장한 때.
+    saved_at: Option<Instant>,
     /// 굽는 중인 일.
     baking: Option<BakeJob>,
     /// 올려 둔 구운 지형과 그 입력 열쇠.
@@ -248,6 +279,12 @@ pub struct HyperApp {
     draft: Option<Settings>,
     /// 저장된 설정을 읽었나 — 그때만 시작할 때 창을 바꾼다.
     settings_saved: bool,
+    /// 올라간 표면 텍스처 — (파일 경로 또는 내장 이름) → (텍스처, 밝기 배율). 못 읽은 것은 단색으로 남긴다.
+    surfaces: HashMap<PathBuf, (TextureId, f32)>,
+    /// 표면 텍스처를 그린다 (보기 메뉴 — 끄면 비교용 단색, `HT_TEXTURE=0`).
+    texture_off: bool,
+    /// 오디오 재생기 (`nexus-audio` + 디스크 덮어쓰기 + 내장 합성).
+    sound: SoundBank,
 }
 
 /// 올려 둔 구운 맵 하나.
@@ -292,12 +329,16 @@ impl HyperApp {
             .unwrap_or(0.0)
             .to_radians();
         app.auto_fire = std::env::var_os("HT_FIRE").is_some();
-        app.pick_weapon = std::env::var("HT_WEAPON")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .and_then(|n| n.checked_sub(1));
+        app.weapon_cycle = std::env::var("HT_WEAPON")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|v| v.trim().parse::<usize>().ok()?.checked_sub(1))
+            .collect();
+        app.pick_weapon = app.weapon_cycle.first().copied();
         app.auto_aim = std::env::var_os("HT_AIM").is_some();
         app.auto_sprint = std::env::var_os("HT_SPRINT").is_some();
+        app.auto_level = std::env::var("HT_LEVEL").ok().and_then(|v| v.parse().ok());
+        app.auto_loot = std::env::var_os("HT_LOOT").is_some();
         app.auto_grapple = std::env::var_os("HT_GRAPPLE").is_some();
         app.auto_jump = std::env::var_os("HT_JUMP").is_some();
         if let Some(saved) = Settings::load() {
@@ -322,6 +363,9 @@ impl HyperApp {
                 }
                 let (game_ui, problems) = GameUi::load(&project.dir, &project.spec, &self.settings);
                 self.game_ui = Some(game_ui);
+                self.arsenal = None;
+                self.arsenal_path = crate::loot::save_path(&project.dir);
+                self.sound.set_project(Some(project.dir.clone()));
                 match WorldSet::open(&project.dir) {
                     Ok(set) => self.worlds = set,
                     Err(e) => self.notify(e, true),
@@ -364,6 +408,9 @@ impl HyperApp {
                     }
                     if let Ok(screen) = std::env::var("HT_UI_SCREEN") {
                         self.show_for_check(&screen);
+                        if let Ok(pick) = std::env::var("HT_PICK") {
+                            self.pick_for_check(&pick);
+                        }
                     }
                 }
             }
@@ -385,6 +432,7 @@ impl HyperApp {
 
     /// 명세로 월드를 처음 상태로 다시 세운다. 정적 지형·빛이 바뀌었으면 다시 굽기 시작한다.
     fn rebuild_world(&mut self) {
+        self.keep_rank(true);
         // 무기·적 수치는 `game.json` 에서 온다 — 프롬프트로 바뀌었을 수 있으니 다시 합친다
         if let Some((id, spawn)) = self.level.as_ref().map(|l| (l.id.clone(), l.spawn.clone())) {
             self.load_level(&id, &spawn);
@@ -402,7 +450,58 @@ impl HyperApp {
                 }
                 world = world.with_place(l.place.clone());
             }
+            // 무기 옵션 — 표를 고치고 다시 시작하면 바로 바뀐다
+            let mut notes = Vec::new();
+            match OptionTable::load(&p.dir) {
+                // 월드맵이 있는 게임은 가진 무기를 들고 시작한다 (`loot.rs`)
+                Ok(table) if self.level.is_some() && table.can_roll() => {
+                    let parts = PartTable::load(&p.dir).unwrap_or_else(|e| {
+                        notes.push(e);
+                        PartTable::default()
+                    });
+                    if let Some(table) = LootTable::new(&spec.weapons, table, parts).map(Arc::new) {
+                        let arsenal = self.arsenal.get_or_insert_with(|| {
+                            let saved = match &self.arsenal_path {
+                                Some(path) => Arsenal::load(path, &table),
+                                None => Ok(None),
+                            };
+                            saved
+                                .unwrap_or_else(|e| {
+                                    notes.push(e);
+                                    None
+                                })
+                                .unwrap_or_else(|| Arsenal::new(&table))
+                        });
+                        if let Some(ui) = self.game_ui.as_mut() {
+                            ui.note_loot(&table);
+                        }
+                        let held;
+                        (self.held, held) = arsenal
+                            .equipped
+                            .iter()
+                            .filter_map(|i| Some((i.uid, table.build(i)?)))
+                            .unzip();
+                        world.loot = Some(table);
+                        world.set_weapons(held);
+                        if let Some(level) = self.auto_level {
+                            arsenal.rank.level = level;
+                        }
+                        world.set_rank(arsenal.rank);
+                    }
+                }
+                Ok(table) => {
+                    for (gear, w) in world.gear.iter_mut().zip(&spec.weapons) {
+                        let (g, n) = table.gear(w);
+                        *gear = g;
+                        notes.extend(n);
+                    }
+                }
+                Err(e) => notes.push(e),
+            }
             self.world = Some(world);
+            for n in notes {
+                self.notify(n, true);
+            }
         }
         self.ensure_bake();
     }
@@ -444,6 +543,8 @@ impl HyperApp {
         }
         if self.mode != Some(Mode::Play) {
             self.reset_view();
+        } else {
+            self.sound.play("travel_warp");
         }
         let name = self.level.as_ref().map_or("", |l| l.name.as_str());
         self.notify(format!("맵 — {name}"), false);
@@ -459,8 +560,191 @@ impl HyperApp {
         self.level.as_ref().is_some_and(|l| l.terrain.is_some()) && self.current_baked().is_none()
     }
 
-    /// 상호작용 키 — 맵에 적힌 이벤트 이름을 한다.
+    /// 가진 무기가 바뀌었다 — 월드의 무기를 맞추고 저장한다.
+    fn rearm(&mut self) {
+        if let (Some(w), Some(a)) = (self.world.as_mut(), self.arsenal.as_ref())
+            && let Some(table) = w.loot.clone()
+        {
+            let (ids, specs): (Vec<u64>, Vec<WeaponSpec>) = a
+                .equipped
+                .iter()
+                .filter_map(|i| Some((i.uid, table.build(i)?)))
+                .unzip();
+            let from: Vec<_> = ids
+                .iter()
+                .map(|id| self.held.iter().position(|h| h == id))
+                .collect();
+            w.rearm(specs, &from);
+            self.held = ids;
+        }
+        self.save_arsenal();
+    }
+
+    /// 쓰러뜨려 얻은 부품을 넣고 저장한다.
+    fn keep_parts(&mut self) {
+        let (Some(w), Some(a)) = (self.world.as_mut(), self.arsenal.as_mut()) else {
+            return;
+        };
+        if w.found.is_empty() {
+            return;
+        }
+        for part in w.found.drain(..) {
+            a.add_part(part, 1);
+        }
+        self.save_arsenal();
+    }
+
+    /// 보관함·부품·조합 화면에서 누른 것을 한다.
+    fn armory_act(&mut self, act: Act) {
+        let (Some(w), Some(a)) = (self.world.as_mut(), self.arsenal.as_mut()) else {
+            return;
+        };
+        let Some(table) = w.loot.clone() else { return };
+        let v = &mut self.armory;
+        let sfx = match &act {
+            Act::EquipTo(_) | Act::ApplyPreset | Act::SavePreset | Act::Craft => "ui_click",
+            Act::Lock => "ui_lock",
+            Act::Dismantle => "weapon_dismantle",
+            Act::Attach => "mod_attach",
+            Act::Detach => "mod_detach",
+            Act::Fuse => "mod_fuse",
+            Act::AskDismantle | Act::OpenMod => "ui_click",
+            _ => "ui_click",
+        };
+        let done = match act {
+            Act::EquipTo(slot) => a.equip_to(v.picked, slot),
+            Act::Lock => {
+                if let Some(i) = a.find_mut(v.picked) {
+                    i.locked = !i.locked;
+                }
+                true
+            }
+            Act::AskDismantle => {
+                self.sound.play("ui_click");
+                self.open_screen("dismantle");
+                return;
+            }
+            Act::Dismantle => {
+                let done = a.dismantle(v.picked, &table.parts);
+                self.close_screen();
+                done
+            }
+            Act::OpenMod => {
+                self.sound.play("ui_click");
+                self.open_screen("weapon_mod");
+                return;
+            }
+            Act::Attach => match v.part.clone() {
+                Some(p) => a.attach(v.picked, &p, &table.parts),
+                None => false,
+            },
+            Act::Detach => a.detach(v.picked, v.slot),
+            Act::Fuse => match v.part.as_ref().and_then(|p| a.fuse(p)) {
+                Some(up) => {
+                    v.part = Some(up);
+                    true
+                }
+                None => false,
+            },
+            Act::Craft => match v.part.as_ref().and_then(|p| a.craft(p, &table.parts)) {
+                Some(new) => {
+                    v.part = Some(new);
+                    true
+                }
+                None => false,
+            },
+            Act::ApplyPreset => match v.preset.and_then(|i| a.apply_preset(i)) {
+                Some(missing) => {
+                    if missing > 0 {
+                        self.notify(format!("찾지 못한 부품 {missing}개는 비워 둠"), false);
+                    }
+                    true
+                }
+                None => false,
+            },
+            Act::SavePreset => {
+                if let Some(i) = v.preset {
+                    a.save_preset(i);
+                }
+                true
+            }
+            pick => {
+                v.browse(pick, a, &table);
+                self.sound.play("ui_click");
+                return;
+            }
+        };
+        if done {
+            self.sound.play(sfx);
+            self.rearm();
+        } else {
+            self.sound.play("ui_error");
+        }
+    }
+
+    /// 월드에서 얻은 경험치를 옮겨 적는다 — 레벨이 올랐거나 `now` 면 바로, 아니면 5초에 한 번 저장한다.
+    fn keep_rank(&mut self, now: bool) {
+        let (Some(a), Some(rank)) = (
+            self.arsenal.as_mut(),
+            self.world.as_ref().and_then(|w| w.rank),
+        ) else {
+            return;
+        };
+        let up = rank.level != a.rank.level;
+        if rank != a.rank {
+            a.rank = rank;
+            self.saved_at.get_or_insert_with(Instant::now);
+        }
+        let due = |at: Instant| now || up || at.elapsed().as_secs_f32() > 5.0;
+        if self.saved_at.is_some_and(due) {
+            self.saved_at = None;
+            self.save_arsenal();
+        }
+    }
+
+    fn save_arsenal(&mut self) {
+        let (Some(a), Some(path)) = (&self.arsenal, &self.arsenal_path) else {
+            return;
+        };
+        if let Err(e) = a.save(path) {
+            self.notify(format!("무기를 저장하지 못함 — {e}"), true);
+        }
+    }
+
+    /// 앞에 떨어진 무기를 줍는다. `hold` 면 지금 든 무기와 바꿔 든다. 주울 것이 없으면 `false`.
+    fn pick_up(&mut self, hold: bool) -> bool {
+        let (Some(w), Some(a)) = (self.world.as_mut(), self.arsenal.as_mut()) else {
+            return false;
+        };
+        let Some(i) = w.pickup() else { return false };
+        if !hold && a.stash_full() && a.equipped.len() >= a.capacity {
+            self.sound.play("ui_error");
+            return true; // 화면이 가득 찼다고 알리고 있다
+        }
+        let drop = w.drops.remove(i);
+        let back = if hold {
+            a.swap_in(w.player.weapon, drop.item)
+        } else {
+            a.take(drop.item).err()
+        };
+        if let Some(item) = back {
+            w.add_drop(item, drop.pos);
+        }
+        w.say(format!(
+            "{} {} 획득",
+            drop.weapon.rarity.label(),
+            drop.weapon.name
+        ));
+        self.sound.play("loot_pickup");
+        self.rearm();
+        true
+    }
+
+    /// 상호작용 키 — 맵에 적힌 이벤트 이름을 한다. 없으면 앞에 떨어진 무기를 줍는다.
     fn interact(&mut self) {
+        if self.world.as_ref().is_some_and(|w| w.nearby().is_none()) && self.pick_up(false) {
+            return;
+        }
         let Some(event) = self
             .world
             .as_ref()
@@ -471,7 +755,7 @@ impl HyperApp {
         };
         match event.as_str() {
             "open_mission_select" => self.open_screen("mission"),
-            "open_loadout" => self.open_screen("loadout"),
+            "open_loadout" => self.open_screen("inventory"),
             _ => {
                 if let Some(w) = self.world.as_mut() {
                     w.say(String::from("준비 중"));
@@ -503,9 +787,14 @@ impl HyperApp {
             .level
             .as_ref()
             .and_then(|l| Some((l.place.terrain.clone()?, l.terrain.clone()?)));
-        let input = BakeInput::from_spec(spec, self.quality.bake())
+        let mut input = BakeInput::from_spec(spec, self.quality.bake())
             .with_terrain(terrain)
             .with_occluders(occluders);
+        // 같은 이름이라도 프로젝트마다 그림이 다를 수 있다
+        input.key.push_str(&p.dir.to_string_lossy());
+        if self.texture_off {
+            input.key.push_str("단색");
+        }
         self.bake_key.clone_from(&input.key);
         let done = self.current_baked().is_some();
         let running = self.baking.as_ref().is_some_and(|job| job.key == input.key);
@@ -543,7 +832,45 @@ impl HyperApp {
         let (Some(job), Some(baked), Some(renderer)) = (job, result, self.renderer.as_mut()) else {
             return;
         };
-        let parts = [render::baked_part(baked.indices.len() as u32)];
+        // 쓰는 표면을 먼저 올린다 — 못 읽으면 단색으로 그리고 한 번 알린다
+        let dir = self
+            .project
+            .as_ref()
+            .map(|p| p.dir.clone())
+            .unwrap_or_default();
+        let mut missing = Vec::new();
+        let mut parts_of = |renderer: &mut WgpuRenderer, groups: &[bake::Group]| {
+            groups
+                .iter()
+                .map(|g| {
+                    let look = if g.texture.is_empty() || self.texture_off {
+                        (TextureId::WHITE, 1.0)
+                    } else {
+                        let key = surface::file(&dir, &g.texture)
+                            .unwrap_or_else(|| PathBuf::from(&g.texture));
+                        *self.surfaces.entry(key).or_insert_with(|| {
+                            let loaded = surface::load(&dir, &g.texture).and_then(|s| {
+                                let id = renderer
+                                    .load_tiled_texture(&nexus_render::TextureDesc {
+                                        label: &g.texture,
+                                        width: s.width,
+                                        height: s.height,
+                                        rgba: &s.rgba,
+                                    })
+                                    .map_err(|e| e.to_string())?;
+                                Ok((id, s.gain))
+                            });
+                            loaded.unwrap_or_else(|e| {
+                                missing.push(e);
+                                (TextureId::WHITE, 1.0)
+                            })
+                        })
+                    };
+                    render::baked_part(g.first, g.count, look)
+                })
+                .collect::<Vec<_>>()
+        };
+        let parts = parts_of(renderer, &baked.groups);
         let uploaded = renderer.load_mesh(&render::cube_desc(
             "baked-terrain",
             &baked.vertices,
@@ -554,8 +881,8 @@ impl HyperApp {
             let mut chunks = Vec::with_capacity(baked.chunks.len());
             for c in &baked.chunks {
                 let mut lods = Vec::with_capacity(c.lods.len());
-                for m in &c.lods {
-                    let parts = [render::baked_part(m.indices.len() as u32)];
+                for (m, groups) in &c.lods {
+                    let parts = parts_of(renderer, groups);
                     lods.push(renderer.load_mesh(&render::cube_desc(
                         "terrain",
                         &m.vertices,
@@ -596,7 +923,7 @@ impl HyperApp {
                         + baked
                             .chunks
                             .iter()
-                            .map(|c| c.lods[0].vertices.len())
+                            .map(|c| c.lods[0].0.vertices.len())
                             .sum::<usize>(),
                     baked.elapsed.as_secs_f32(),
                     self.quality.label()
@@ -605,6 +932,9 @@ impl HyperApp {
                 self.bake_note = line;
             }
             Err(e) => self.notify(format!("구운 지형을 올리지 못함 — {e}"), true),
+        }
+        for e in missing {
+            self.notify(format!("텍스처를 입히지 못함 — {e}"), true);
         }
     }
 
@@ -631,7 +961,9 @@ impl HyperApp {
                 render::VIEWMODEL_HANDS,
                 render::GRAPPLE_LAUNCHER,
                 render::GRAPPLE_HOOK,
-            ]);
+            ])
+            // 전신은 3인칭으로 보는 곳에서만 읽는다
+            .chain(world.place.peaceful.then_some(render::PLAYER_BODY));
         for name in names {
             if let Some(note) = self.models.ensure(renderer, &project.dir, name) {
                 notes.push(note);
@@ -674,6 +1006,9 @@ impl HyperApp {
         for e in &mut world.enemies {
             if let Some(m) = self.models.get(&e.model) {
                 e.fit_width(m.half_width(e.height));
+                if let Some(from) = m.head_from() {
+                    e.fit_head(from);
+                }
             }
         }
         for i in 0..world.props.len() {
@@ -802,6 +1137,7 @@ impl HyperApp {
         if self.mode == Some(mode) {
             return;
         }
+        self.keep_rank(true);
         if mode == Mode::Play {
             self.rebuild_world();
             if let Some(w) = self.world.as_mut() {
@@ -843,6 +1179,24 @@ impl HyperApp {
         }
     }
 
+    /// `HT_PICK` — 보관함 화면에서 차례로 누른 셈 친다: `w50`(무기) · `s1`(부품 칸) · `p2`(부품) · `c1`(조합).
+    fn pick_for_check(&mut self, picks: &str) {
+        for pick in picks.split(',') {
+            let Some((kind, n)) = pick.split_at_checked(1) else {
+                continue;
+            };
+            let Ok(n) = n.parse::<u32>() else { continue };
+            let index = (n as usize).saturating_sub(1);
+            match kind {
+                "w" => self.armory_act(Act::Select(u64::from(n))),
+                "s" => self.armory_act(Act::Slot(index)),
+                "p" => self.armory_act(Act::Part(i64::from(n))),
+                "c" => self.armory_act(Act::Preset(index)),
+                _ => {}
+            }
+        }
+    }
+
     /// `HT_UI_SCREEN` — 창 없이 화면 모양을 확인한다.
     fn show_for_check(&mut self, screen: &str) {
         match screen {
@@ -869,7 +1223,16 @@ impl HyperApp {
         if name == "settings" {
             self.draft = Some(self.settings.clone());
         }
-        if !self.game_ui.as_mut().is_some_and(|ui| ui.open(name)) {
+        if crate::armory::SCREENS.contains(&name)
+            && let (Some(a), Some(w)) = (&self.arsenal, &self.world)
+        {
+            self.armory.open(a, w.player.weapon);
+        }
+        if !self
+            .game_ui
+            .as_mut()
+            .is_some_and(|ui| ui.back_to(name) || ui.open(name))
+        {
             self.notify(format!("게임 화면 '{name}' 이 없습니다"), true);
         }
     }
@@ -917,24 +1280,38 @@ impl HyperApp {
 
     /// 게임 UI 의 버튼 하나를 처리한다.
     fn handle(&mut self, cmd: Command) {
+        match &cmd {
+            Command::Armory(_) => {}
+            Command::Resume | Command::CloseScreen => self.sound.play("ui_back"),
+            _ => self.sound.play("ui_click"),
+        }
         match cmd {
             Command::StartGame => self.show_hud(),
             Command::LoadGame => {
-                // 진행 저장이 아직 없다 — 알리고 새로 시작한다
-                let line = "저장된 진행이 없어 새로 시작";
+                // 무기는 늘 저장된 것을 든다 — 그 밖의 진행 저장은 아직 없다
+                let line = if self.arsenal_path.as_ref().is_some_and(|p| p.is_file()) {
+                    "저장된 무기로 이어서 시작"
+                } else {
+                    "저장된 진행이 없어 새로 시작"
+                };
                 self.notify(line.to_owned(), false);
                 if let Some(w) = self.world.as_mut() {
                     w.say(line.to_owned());
                 }
                 self.show_hud();
             }
-            Command::QuitGame => self.exit = true,
+            Command::QuitGame => {
+                self.keep_rank(true);
+                self.exit = true;
+            }
             Command::Restart => self.play_now(),
             Command::Pause => self.open_screen("pause"),
             Command::Resume | Command::CloseScreen => self.close_screen(),
             Command::Observe => self.set_mode(Mode::Observe),
             Command::OpenScreen(name) => self.open_screen(&name),
-            Command::SelectWeapon(i) => self.pick_weapon = Some(i),
+            Command::SelectWeapon(i) => {
+                self.pick_weapon = Some(i);
+            }
             Command::Travel(i) => {
                 let to = self
                     .world
@@ -952,6 +1329,7 @@ impl HyperApp {
                     self.pick_weapon = Some(next as usize);
                 }
             }
+            Command::Armory(act) => self.armory_act(act),
             Command::ApplySettings => self.apply_settings(),
             edit => {
                 let Some(d) = self.draft.as_mut() else { return };
@@ -1010,6 +1388,7 @@ impl HyperApp {
             let scoped = scope_on(world);
             let settings = self.draft.as_ref().unwrap_or(&self.settings);
             ui.sync(world.state, scoped);
+            ui.set_calm(world.third_person());
             ui.set_reticle(settings);
             let values = game_ui::values(&game_ui::Source {
                 world,
@@ -1018,6 +1397,8 @@ impl HyperApp {
                 playing,
                 scoped,
                 rows: ui.hud_rows(),
+                armory: self.arsenal.as_ref().map(|a| (a, &self.armory)),
+                browsing: ui.browsing(),
             });
             let view = (self.viewport[2] as f32, self.viewport[3] as f32);
             ui.prepare(renderer, view, &values);
@@ -1072,10 +1453,13 @@ impl HyperApp {
             .iter()
             .map(|t| (t.prompt.clone(), t.summary.clone()))
             .collect();
-        if self
-            .generator
-            .start(&project.spec, &history, &text, self.fresh)
-        {
+        if self.generator.start(
+            &project.spec,
+            &history,
+            &text,
+            self.fresh,
+            &surface::project_names(&project.dir),
+        ) {
             self.status = Some(Status {
                 text: format!("생성 중 — {text}"),
                 error: false,
@@ -1100,6 +1484,8 @@ impl HyperApp {
                 let Some(project) = self.project.as_mut() else {
                     return;
                 };
+                let mut spec = spec;
+                spec.keep_options(&project.spec);
                 project.replace(
                     *spec,
                     Some(Turn {
@@ -1201,6 +1587,24 @@ impl HyperApp {
         if a.toggle_style {
             self.style_on = !self.style_on;
         }
+        if let Some((sfx, music)) = a.set_volumes {
+            for s in [Some(&mut self.settings), self.draft.as_mut()]
+                .into_iter()
+                .flatten()
+            {
+                (s.sfx_volume, s.music_volume) = (sfx, music);
+            }
+            self.sound.set_volumes(sfx, music);
+        }
+        if a.save_volumes
+            && let Err(e) = self.settings.save()
+        {
+            self.notify(format!("음량을 저장하지 못함 — {e}"), true);
+        }
+        if a.toggle_texture {
+            self.texture_off = !self.texture_off;
+            self.ensure_bake();
+        }
     }
 
     fn save_project(&mut self) {
@@ -1237,6 +1641,10 @@ impl HyperApp {
             },
             _ => self.observe_cam,
         };
+        // 대기실은 어깨 뒤에서 본다
+        if let (Some(Mode::Play), Some(w)) = (self.mode, &self.world) {
+            cam.pos = w.camera_from(cam.pos, alpha);
+        }
         cam.viewport = (self.viewport[2].max(1), self.viewport[3].max(1));
         cam
     }
@@ -1263,6 +1671,13 @@ impl HyperApp {
                 let (up, down) = game_ui::fit(self.viewport[2] as f32, self.viewport[3] as f32);
                 up as f32 * down
             }),
+            threats: self.mode == Some(Mode::Play)
+                && matches!(
+                    self.game_ui.as_ref().and_then(GameUi::top),
+                    Some("hud" | "scope")
+                ),
+            texture: !self.texture_off,
+            volumes: self.settings.volumes(),
             baking: self.baking.is_some(),
             loading,
             maps: self.worlds.as_ref().map(|w| &w.manifest),
@@ -1329,6 +1744,28 @@ impl HyperApp {
             self.exit = true;
         }
     }
+
+    /// 지금 화면·맵·전투 상태에 맞는 배경음악을 튼다 (파일이 없으면 조용히 넘어간다).
+    fn sync_music(&mut self) {
+        let track = if self.mode != Some(Mode::Play) {
+            None
+        } else if self.game_ui.as_ref().and_then(GameUi::top) == Some("main_menu") {
+            Some("bgm_main_menu")
+        } else if let Some(w) = &self.world {
+            if w.place.peaceful {
+                Some("bgm_lobby")
+            } else if w.enemies.iter().any(|e| e.alive() && e.alert && e.boss()) {
+                Some("bgm_boss")
+            } else if w.enemies.iter().any(|e| e.alive() && e.alert) {
+                Some("bgm_wasteland_combat")
+            } else {
+                Some("bgm_wasteland_explore")
+            }
+        } else {
+            None
+        };
+        self.sound.play_music(track);
+    }
 }
 
 /// UI 가 읽는 것.
@@ -1350,6 +1787,10 @@ struct UiView<'a> {
     quality: Quality,
     dynres: bool,
     style: bool,
+    texture: bool,
+    volumes: (f32, f32),
+    /// 맞은 방향을 그린다 (전투 화면·조준경).
+    threats: bool,
     /// 성능 표시 — 켜져 있으면 줄들.
     perf: Option<Vec<String>>,
 }
@@ -1449,6 +1890,19 @@ fn main_ui(
                     }
                 }
                 ui.separator();
+                let (mut sfx, mut music) = v.volumes;
+                let bars = [("효과음", &mut sfx), ("배경음악", &mut music)].map(|(name, at)| {
+                    let bar = egui::Slider::new(at, 0.0..=1.0)
+                        .text(name)
+                        .custom_formatter(|x, _| format!("{:.0}%", x * 100.0));
+                    ui.add(bar)
+                });
+                if bars.iter().any(egui::Response::changed) {
+                    a.set_volumes = Some((sfx, music));
+                }
+                // 끄는 동안에는 소리만 바꾸고, 놓으면 저장한다
+                a.save_volumes = bars.iter().any(|b| b.drag_stopped() || b.lost_focus());
+                ui.separator();
                 if ui
                     .checkbox(&mut v.dynres.clone(), "동적 해상도 (60fps 지키기)")
                     .clicked()
@@ -1460,6 +1914,9 @@ fn main_ui(
                     .clicked()
                 {
                     a.toggle_style = true;
+                }
+                if ui.checkbox(&mut v.texture.clone(), "표면 텍스처").clicked() {
+                    a.toggle_texture = true;
                 }
                 if ui.button("성능 표시   F3").clicked() {
                     a.toggle_perf = true;
@@ -1585,6 +2042,75 @@ fn prompt_panel(
 
 /// 뷰 위에 덧그리는 것 — 관찰 안내·성능 표시와, 게임 UI([`crate::game_ui`])에 아직 자리가 없는
 /// 이동 능력 표시(회피·공중 점프·그래플·호버).
+/// 맞은 방향 — 쏜 쪽 화면 가장자리가 붉어지고, 조준점 둘레에 그쪽을 가리키는 쐐기가 뜬다.
+/// 고개를 돌리면 따라 돌아서, 쐐기를 위로 맞추면 쏜 적이 정면이다. 세게 맞을수록 넓고 굵다.
+fn draw_threats(painter: &egui::Painter, rect: egui::Rect, w: &World) {
+    let p = &w.player;
+    let c = rect.center();
+    let radius = rect.height() * 0.2;
+    let tint = |rgb: (u8, u8, u8), a: f32| {
+        egui::Color32::from_rgba_unmultiplied(rgb.0, rgb.1, rgb.2, (a * 255.0) as u8)
+    };
+    for t in &p.threats {
+        let Some(a) = t.bearing(p.eye(), p.yaw) else {
+            continue;
+        };
+        let k = (t.age / crate::sim::THREAT_TIME).clamp(0.0, 1.0);
+        let fade = 1.0 - (k * 1.6 - 0.6).max(0.0);
+        let power = (t.weight * 5.0).clamp(0.25, 1.0);
+        let dir = |a: f32| egui::vec2(a.sin(), -a.cos());
+
+        // 가장자리 — 가운데에서 그 방향으로 쏜 선이 화면 끝에 닿는 곳을 중심으로 번진다
+        let glow = (0.5 + 0.4 * power) * (1.0 - k).powf(1.5);
+        let d = dir(a);
+        let reach = (rect.width() * 0.5 / d.x.abs().max(1e-4))
+            .min(rect.height() * 0.5 / d.y.abs().max(1e-4));
+        let at = c + d * reach;
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(at, tint((200, 16, 20), glow));
+        let size = egui::vec2(0.45, 0.55) * rect.height();
+        const STEPS: u32 = 24;
+        for i in 0..=STEPS {
+            let s = i as f32 / STEPS as f32 * std::f32::consts::TAU;
+            mesh.colored_vertex(
+                at + egui::vec2(s.cos() * size.x, s.sin() * size.y),
+                egui::Color32::TRANSPARENT,
+            );
+            if i > 0 {
+                mesh.add_triangle(0, i, i + 1);
+            }
+        }
+        painter.add(egui::Shape::mesh(mesh));
+
+        // 쐐기 — 바깥으로 튀어나왔다 제자리로, 검은 잉크 테두리
+        let r = radius * (1.0 + 0.18 * (1.0 - (t.age / 0.12).min(1.0)));
+        let half = 0.16 + 0.2 * power;
+        let thick = radius * (0.11 + 0.1 * power);
+        let wedge = |grow: f32, color: egui::Color32| {
+            let mut mesh = egui::Mesh::default();
+            let half = half + grow / r;
+            const N: u32 = 16;
+            for i in 0..=N {
+                let s = i as f32 / N as f32 * 2.0 - 1.0;
+                let d = dir(a + s * half);
+                // 가운데가 굵고 끝이 뾰족하다
+                let body = thick * (1.0 - s * s);
+                mesh.colored_vertex(c + d * (r - grow), color);
+                mesh.colored_vertex(c + d * (r + body + grow), color);
+                if i > 0 {
+                    let b = i * 2;
+                    mesh.add_triangle(b - 2, b - 1, b);
+                    mesh.add_triangle(b - 1, b + 1, b);
+                }
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        };
+        let line = (rect.height() * 0.003).max(1.5);
+        wedge(line, tint((20, 6, 10), 0.85 * fade));
+        wedge(0.0, tint((255, 62, 48), 0.95 * fade));
+    }
+}
+
 fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
     let painter = ui.painter_at(rect);
     let (Some(w), Some(p)) = (v.world, v.project) else {
@@ -1656,6 +2182,11 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         return;
     }
 
+    // 맞은 방향 — 조준경을 보는 중에도 보인다
+    if v.threats {
+        draw_threats(&painter, rect, w);
+    }
+
     // ── 플레이 — 전투 화면이 맨 위일 때만 ──
     if v.hud.is_none() {
         return;
@@ -1694,8 +2225,9 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
             egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 220, 255)),
         );
     }
-    // 이동 능력 — 체력 판(왼쪽 18, 아래 22, 높이 102) 위: 회피 준비, 공중 점프, 그래플, 호버 연료
-    {
+    // 이동 능력 — 체력 판(왼쪽 18, 아래 22, 높이 102) 위: 회피 준비, 공중 점프, 그래플, 호버 연료.
+    // 3인칭 대기실에서는 쓰지 않으니 감춘다
+    if !w.third_person() {
         let base = rect.left_bottom() + egui::vec2(20.0, -(22.0 + 102.0)) * px;
         let m = &w.player.moves;
         let mut parts = Vec::new();
@@ -1714,7 +2246,7 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
             };
             parts.push(format!("공중 점프 {left}"));
         }
-        if m.grapple_range > 0.0 {
+        if m.grapple_range > 0.0 && !w.place.peaceful {
             parts.push(String::from(if w.player.grapple.is_some() {
                 "그래플 ◆"
             } else {
@@ -1879,6 +2411,7 @@ impl App for HyperApp {
         }
         self.show_perf = std::env::var_os("HT_PERF").is_some();
         self.style_on = std::env::var("HT_STYLE").map_or(true, |v| v != "0");
+        self.texture_off = std::env::var("HT_TEXTURE").is_ok_and(|v| v == "0");
         if let Some(path) = std::env::var_os("HT_PERF_LOG") {
             match std::fs::File::create(&path) {
                 Ok(mut file) => {
@@ -1903,6 +2436,12 @@ impl App for HyperApp {
         self.ui = Some(Ui { ctx, state });
         self.renderer = Some(renderer);
         self.target = Some(target.clone());
+        let muted = self.shot.is_some()
+            || std::env::var("HT_MUTE").is_ok_and(|v| v != "0" && !v.is_empty());
+        self.sound = SoundBank::open(muted, self.settings.volumes());
+        if let Some(p) = &self.project {
+            self.sound.set_project(Some(p.dir.clone()));
+        }
         self.viewport = [0, 0, width, height];
         if let Some(p) = &self.project {
             target.set_title(&format!("HyperTrigger — {}", p.name));
@@ -2010,6 +2549,19 @@ impl App for HyperApp {
                     self.interact();
                     return;
                 }
+                if pressed(KeyCode::KeyG)
+                    && self.game_ui.as_ref().and_then(GameUi::top) == Some("hud")
+                {
+                    self.pick_up(true);
+                }
+                // I — 보관함 (게임은 멈추지 않는다)
+                if pressed(KeyCode::KeyI) && self.arsenal.is_some() {
+                    match self.game_ui.as_ref().and_then(GameUi::top) {
+                        Some("hud") => self.open_screen("inventory"),
+                        Some("inventory") => self.close_screen(),
+                        _ => {}
+                    }
+                }
                 let axis = |pos, neg| f32::from(u8::from(key(pos))) - f32::from(u8::from(key(neg)));
                 let (mx, my) = input.mouse_motion();
                 let look = if self.cursor_locked && !std::mem::take(&mut self.drop_look) {
@@ -2028,7 +2580,22 @@ impl App for HyperApp {
                     KeyCode::Digit8,
                     KeyCode::Digit9,
                 ];
+                if let Some(w) = self.world.as_mut()
+                    && std::mem::take(&mut self.auto_loot)
+                    && let Some(table) = w.loot.clone()
+                {
+                    let mut seed = 11;
+                    let mut rand = || crate::sim::next_f32(&mut seed);
+                    let item = table.roll(Rarity::Legendary, &mut rand);
+                    let ahead = w.player.forward().with_z(0.0) * 2.4;
+                    w.add_drop(item, w.player.pos + ahead);
+                }
                 let grapple_once = std::mem::take(&mut self.auto_grapple);
+                let cycled = match (self.weapon_cycle.len(), &self.world) {
+                    (0 | 1, _) | (_, None) => None,
+                    (n, Some(w)) => Some(self.weapon_cycle[(w.time / 1.5) as usize % n])
+                        .filter(|&i| i != w.player.weapon),
+                };
                 let controls = Controls {
                     walk: Vec2::new(
                         if self.auto_sprint {
@@ -2053,15 +2620,29 @@ impl App for HyperApp {
                     select: digits
                         .iter()
                         .position(|&d| pressed(d))
-                        .or(self.pick_weapon.take()),
+                        .or(self.pick_weapon.take())
+                        .or(cycled),
                     reload: pressed(KeyCode::KeyR),
                     aim: (self.cursor_locked && input.button_held(MouseButton::Right))
                         || self.auto_aim,
                 };
-                let travel = self.world.as_mut().and_then(|w| {
-                    w.step(dt, &controls);
-                    w.travel.take()
-                });
+                let (travel, events) = self
+                    .world
+                    .as_mut()
+                    .map(|w| {
+                        w.step(dt, &controls);
+                        (w.travel.take(), w.take_sounds())
+                    })
+                    .unwrap_or_default();
+                let (eye, yaw) = self
+                    .world
+                    .as_ref()
+                    .map_or((Vec3::ZERO, 0.0), |w| (w.player.eye(), w.player.yaw));
+                for ev in &events {
+                    self.sound.play_event(ev, eye, yaw);
+                }
+                self.keep_rank(false);
+                self.keep_parts();
                 if let Some((map, spawn)) = travel {
                     self.enter_map(&map, &spawn);
                 }
@@ -2101,6 +2682,7 @@ impl App for HyperApp {
         self.frame += 1;
         self.poll_generator();
         self.poll_bake();
+        self.sync_music();
         let Some((mut frame, actions)) = self.run_ui() else {
             return;
         };
@@ -2188,6 +2770,7 @@ impl App for HyperApp {
     }
 
     fn shutdown(&mut self) {
+        self.keep_rank(true);
         if self.project.is_some() && self.generator.busy_since().is_some() {
             println!("생성 중이던 요청은 버림");
         }
@@ -2212,6 +2795,93 @@ mod tests {
             mode: Some(Mode::Observe),
             ..HyperApp::default()
         }
+    }
+
+    /// 줍기 · 바로 들기 · 무기고에서 바꾸기 — 다시 시작해도 가진 무기가 이어진다.
+    #[test]
+    fn picked_up_weapons_are_kept_across_maps() {
+        let dir = project::sample().unwrap().with_file_name("frontier");
+        let (project, _) = Project::open(&dir).unwrap();
+        let mut app = HyperApp {
+            worlds: WorldSet::open(&project.dir).unwrap(),
+            project: Some(project),
+            mode: Some(Mode::Observe),
+            ..HyperApp::default()
+        };
+        assert!(app.load_level("wasteland", ""));
+        app.rebuild_world();
+        let names = |app: &HyperApp| -> Vec<String> {
+            let w = app.world.as_ref().unwrap();
+            w.weapons.iter().map(|w| w.name.clone()).collect()
+        };
+        assert_eq!(names(&app).len(), 3, "장비 칸은 셋");
+        let put = |app: &mut HyperApp, seed: u64| {
+            let w = app.world.as_mut().unwrap();
+            let mut seed = seed;
+            let table = w.loot.clone().unwrap();
+            let item = table.roll(Rarity::Epic, &mut || crate::sim::next_f32(&mut seed));
+            let at = w.player.pos + w.player.forward().with_z(0.0) * 1.5;
+            w.add_drop(item.clone(), at);
+            table.build(&item).unwrap().name
+        };
+        assert!(!app.pick_up(false), "떨어진 것이 없다");
+        let first = put(&mut app, 1);
+        assert!(app.pick_up(false));
+        let stored = |app: &HyperApp, i: usize| {
+            let table = app.world.as_ref().unwrap().loot.clone().unwrap();
+            table
+                .build(&app.arsenal.as_ref().unwrap().stash[i])
+                .unwrap()
+                .name
+        };
+        assert_eq!(stored(&app, 0), first);
+        let second = put(&mut app, 2);
+        let old = names(&app)[0].clone();
+        assert!(app.pick_up(true));
+        assert_eq!(names(&app)[0], second);
+        assert_eq!(stored(&app, 1), old, "들고 있던 것은 보관함으로");
+        // 보관함에서 먼저 주운 것을 골라 첫 칸에
+        let uid = app.arsenal.as_ref().unwrap().stash[0].uid;
+        app.armory_act(Act::Select(uid));
+        app.world.as_mut().unwrap().player.ammo[1] = 1;
+        app.armory_act(Act::EquipTo(0));
+        assert_eq!(
+            app.world.as_ref().unwrap().player.ammo[1],
+            1,
+            "다른 칸의 탄은 그대로"
+        );
+        assert_eq!(names(&app)[0], first);
+        // 경험치도 맵을 넘어 이어진다
+        let w = app.world.as_mut().unwrap();
+        w.earn_for_test(150);
+        app.enter_map("lobby", "");
+        let rank = app.world.as_ref().unwrap().rank.unwrap();
+        assert_eq!((rank.level, rank.xp), (2, 50));
+        assert_eq!(app.arsenal.as_ref().unwrap().rank, rank);
+        assert_eq!(names(&app)[0], first);
+        assert_eq!(app.arsenal.as_ref().unwrap().stash.len(), 2);
+        // 부품을 끼우면 든 무기의 수치가 바로 바뀐다
+        let long = crate::parts::Part {
+            id: String::from("long_barrel"),
+            tier: 5,
+        };
+        app.world.as_mut().unwrap().found.push(long.clone());
+        app.keep_parts();
+        let before = app.world.as_ref().unwrap().weapons[0].damage;
+        let number = app
+            .world
+            .as_ref()
+            .unwrap()
+            .loot
+            .as_ref()
+            .unwrap()
+            .parts
+            .number(&long);
+        app.armory_act(Act::Part(number.unwrap()));
+        app.armory_act(Act::Attach);
+        assert!(app.world.as_ref().unwrap().weapons[0].damage > before);
+        app.armory_act(Act::Detach);
+        assert_eq!(app.world.as_ref().unwrap().weapons[0].damage, before);
     }
 
     fn top(app: &HyperApp) -> Option<&str> {
@@ -2288,6 +2958,9 @@ mod tests {
         let mut show = |events: Vec<egui::Event>, popup: Option<Vec2>| {
             let mut actions = Actions::default();
             let v = UiView {
+                volumes: (0.75, 0.45),
+                texture: true,
+                threats: true,
                 project: a.project.as_ref(),
                 world: a.world.as_ref(),
                 mode: Mode::Play,

@@ -326,7 +326,13 @@ fn upload_rgba(
     label: &str,
     (width, height): (u32, u32),
     rgba: &[u8],
+    mips: bool,
 ) -> (wgpu::Texture, wgpu::TextureView) {
+    let chain = if mips {
+        mip_chain((width, height), rgba)
+    } else {
+        Vec::new()
+    };
     let size = wgpu::Extent3d {
         width,
         height,
@@ -335,7 +341,7 @@ fn upload_rgba(
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size,
-        mip_level_count: 1,
+        mip_level_count: 1 + chain.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -352,8 +358,38 @@ fn upload_rgba(
         },
         size,
     );
+    for (level, (w, h, data)) in (1u32..).zip(&chain) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                mip_level: level,
+                ..texture.as_image_copy()
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(*h),
+            },
+            wgpu::Extent3d {
+                width: *w,
+                height: *h,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
+}
+
+/// 텍스처를 읽는 방식.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sampling {
+    /// 도트 — 픽셀 경계 그대로.
+    Pixel,
+    /// 되풀이 + 밉맵 (지형 표면).
+    Tiled,
+    /// 가장자리에서 멈춤 + 밉맵 (3D 모델).
+    Smooth,
 }
 
 /// 텍스처 묶음을 만드는 데 필요한 것 — 렌더러가 들고 있다.
@@ -366,10 +402,55 @@ struct TextureContext<'a> {
     no_emissive: &'a wgpu::TextureView,
 }
 
+/// 밉맵 사슬 (원본 제외) — 선형 빛으로 2×2 를 섞는다. 홀수 변은 마지막 줄을 한 번 더 쓴다.
+fn mip_chain((mut w, mut h): (u32, u32), rgba: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
+    let table: Vec<f32> = (0..=255u8)
+        .map(|v| srgb_to_linear(f32::from(v) / 255.0))
+        .collect();
+    let encode = |l: f32| {
+        let s = if l <= 0.003_130_8 {
+            l * 12.92
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round() as u8
+    };
+    let mut chain: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    while w > 1 || h > 1 {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let src = chain.last().map_or(rgba, |c| c.2.as_slice());
+        let mut out = Vec::with_capacity((nw * nh * 4) as usize);
+        for y in 0..nh {
+            for x in 0..nw {
+                let at = |dx: u32, dy: u32, c: usize| {
+                    let (sx, sy) = ((x * 2 + dx).min(w - 1), (y * 2 + dy).min(h - 1));
+                    src[((sy * w + sx) * 4) as usize + c]
+                };
+                for c in 0..3 {
+                    let sum: f32 = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                        .iter()
+                        .map(|&(dx, dy)| table[usize::from(at(dx, dy, c))])
+                        .sum();
+                    out.push(encode(sum * 0.25));
+                }
+                let alpha: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                    .iter()
+                    .map(|&(dx, dy)| u32::from(at(dx, dy, 3)))
+                    .sum();
+                out.push((alpha / 4) as u8);
+            }
+        }
+        chain.push((nw, nh, out));
+        (w, h) = (nw, nh);
+    }
+    chain
+}
+
 fn create_texture_entry(
     ctx: &TextureContext<'_>,
     desc: &TextureDesc<'_>,
     emissive: Option<&[u8]>,
+    mips: bool,
 ) -> Result<TextureEntry, RenderError> {
     if desc.width == 0 || desc.height == 0 {
         return Err(RenderError::TextureFailed(format!(
@@ -400,8 +481,8 @@ fn create_texture_entry(
     }
 
     let dims = (desc.width, desc.height);
-    let (texture, view) = upload_rgba(ctx.device, ctx.queue, desc.label, dims, desc.rgba);
-    let glow = emissive.map(|e| upload_rgba(ctx.device, ctx.queue, desc.label, dims, e));
+    let (texture, view) = upload_rgba(ctx.device, ctx.queue, desc.label, dims, desc.rgba, mips);
+    let glow = emissive.map(|e| upload_rgba(ctx.device, ctx.queue, desc.label, dims, e, mips));
     let glow_view = glow.as_ref().map_or(ctx.no_emissive, |(_, v)| v);
     let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(desc.label),
@@ -601,6 +682,10 @@ pub struct WgpuRenderer {
     texture_layout: wgpu::BindGroupLayout,
     /// 픽셀아트용 Nearest 샘플러. 모든 텍스처가 공유한다.
     sampler: wgpu::Sampler,
+    /// 되풀이해 까는 표면용 — 이어지고, 멀리서는 밉맵으로 부드럽게.
+    tiled_sampler: wgpu::Sampler,
+    /// 3D 모델용 — 밉맵은 같고 되풀이하지 않는다(가장자리끼리 섞이지 않게).
+    smooth_sampler: wgpu::Sampler,
     /// [`TextureId`] 의 인덱스로 찾는다. 0 번은 항상 1×1 흰색.
     /// 푼 자리는 `None` — 번호를 다시 쓰지 않는다 (`unload_texture`).
     textures: Vec<Option<TextureEntry>>,
@@ -845,6 +930,27 @@ impl WgpuRenderer {
             ..Default::default()
         });
 
+        let mipped = |label: &str, address: wgpu::AddressMode| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some(label),
+                address_mode_u: address,
+                address_mode_v: address,
+                address_mode_w: address,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                // 비스듬히 본 바닥이 흐려지지 않게 — 내장 그래픽은 대역폭이 좁아 적게
+                anisotropy_clamp: if adapter_info.device_type == wgpu::DeviceType::IntegratedGpu {
+                    2
+                } else {
+                    8
+                },
+                ..Default::default()
+            })
+        };
+        let tiled_sampler = mipped("nexus-sampler-tiled", wgpu::AddressMode::Repeat);
+        let smooth_sampler = mipped("nexus-sampler-smooth", wgpu::AddressMode::ClampToEdge);
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nexus-quad-layout"),
             bind_group_layouts: &[Some(&camera_layout), Some(&texture_layout)],
@@ -979,7 +1085,7 @@ impl WgpuRenderer {
 
         // TextureId::WHITE — 단색 쿼드가 샘플링할 1×1 흰색.
         // 이것이 있어야 DrawRect 와 DrawSprite 가 같은 셰이더를 지난다.
-        let no_emissive = upload_rgba(&device, &queue, "nexus-no-emissive", (1, 1), &[0; 4]);
+        let no_emissive = upload_rgba(&device, &queue, "nexus-no-emissive", (1, 1), &[0; 4], false);
         let white = create_texture_entry(
             &TextureContext {
                 device: &device,
@@ -995,6 +1101,7 @@ impl WgpuRenderer {
                 rgba: &[0xFF; 4],
             },
             None,
+            false,
         )?;
 
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1034,6 +1141,8 @@ impl WgpuRenderer {
             screen_bind_group,
             texture_layout,
             sampler,
+            tiled_sampler,
+            smooth_sampler,
             textures: vec![Some(white)],
             instance_buffer,
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
@@ -1257,17 +1366,23 @@ impl WgpuRenderer {
         &mut self,
         desc: &TextureDesc<'_>,
         emissive: Option<&[u8]>,
+        kind: Sampling,
     ) -> Result<TextureId, RenderError> {
         let entry = create_texture_entry(
             &TextureContext {
                 device: &self.device,
                 queue: &self.queue,
                 layout: &self.texture_layout,
-                sampler: &self.sampler,
+                sampler: match kind {
+                    Sampling::Pixel => &self.sampler,
+                    Sampling::Tiled => &self.tiled_sampler,
+                    Sampling::Smooth => &self.smooth_sampler,
+                },
                 no_emissive: &self.no_emissive.1,
             },
             desc,
             emissive,
+            kind != Sampling::Pixel,
         )?;
 
         let index = u32::try_from(self.textures.len())
@@ -1361,7 +1476,15 @@ impl Renderer for WgpuRenderer {
     }
 
     fn load_texture(&mut self, desc: &TextureDesc<'_>) -> Result<TextureId, RenderError> {
-        self.upload_texture(desc, None)
+        self.upload_texture(desc, None, Sampling::Pixel)
+    }
+
+    fn load_tiled_texture(&mut self, desc: &TextureDesc<'_>) -> Result<TextureId, RenderError> {
+        self.upload_texture(desc, None, Sampling::Tiled)
+    }
+
+    fn load_smooth_texture(&mut self, desc: &TextureDesc<'_>) -> Result<TextureId, RenderError> {
+        self.upload_texture(desc, None, Sampling::Smooth)
     }
 
     fn load_texture_emissive(
@@ -1369,7 +1492,7 @@ impl Renderer for WgpuRenderer {
         desc: &TextureDesc<'_>,
         emissive: &[u8],
     ) -> Result<TextureId, RenderError> {
-        self.upload_texture(desc, Some(emissive))
+        self.upload_texture(desc, Some(emissive), Sampling::Pixel)
     }
 
     fn unload_texture(&mut self, texture: TextureId) -> Result<(), RenderError> {

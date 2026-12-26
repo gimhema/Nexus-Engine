@@ -179,6 +179,16 @@ fn run_hall(
 
 #[test]
 fn every_part_of_the_parkour_hall_can_be_done() {
+    // 뛰어넘기 — 턱 셋을 차례로 (가운데 y, 두께)
+    for (y, thick) in [(-21.15, 0.3), (-25.15, 0.3), (-29.8, 1.6)] {
+        let from = [-12.5, y + thick * 0.5 + 2.2, 0.0];
+        let (w, top) = run_hall(from, -90.0, 0.9, None, 60);
+        assert!(
+            w.player.pos.y < y - thick * 0.5 && (0.5..2.4).contains(&top),
+            "턱 {y}: {} {top}",
+            w.player.pos
+        );
+    }
     // 난간 셋과 벽 오르기 — 꼭대기에 선다
     for (x, y, tall) in [(6.7, -20.0, 1.5), (11.0, -20.0, 2.0), (15.0, -20.0, 2.7)] {
         let (_, top) = run_hall([x, y, 0.0], -90.0, 1.0, None, 60);
@@ -304,29 +314,40 @@ const SITES: [Site; 6] = [
         "폐공장",
         [98.0, -30.0],
         30.0,
-        &[("trooper", 5), ("heavy", 1)],
+        &[("trooper", 5), ("heavy", 1), ("shield", 1)],
     ),
     (
         "mine",
         "채굴장",
         [-100.0, -22.0],
         24.0,
-        &[("training", 3), ("trooper", 2)],
+        &[("training", 3), ("trooper", 2), ("boss_spider", 1)],
     ),
-    ("tower", "통신탑", [-84.0, 88.0], 20.0, &[("trooper", 4)]),
+    (
+        "tower",
+        "통신탑",
+        [-84.0, 88.0],
+        20.0,
+        &[("trooper", 3), ("sniper", 2)],
+    ),
     (
         "camp",
         "협곡 야영지",
         [62.0, 66.0],
         18.0,
-        &[("training", 2), ("trooper", 3)],
+        &[("training", 2), ("trooper", 2), ("assassin", 2)],
     ),
     (
         "fortress",
         "지휘 요새",
         [0.0, 132.0],
         30.0,
-        &[("trooper", 4), ("heavy", 3)],
+        &[
+            ("trooper", 4),
+            ("heavy", 1),
+            ("shield", 2),
+            ("boss_titan", 1),
+        ],
     ),
 ];
 
@@ -1101,6 +1122,95 @@ fn add_parkour_hall(map: &mut Map) {
     });
 }
 
+/// 재질에 맞는 표면 텍스처를 입힌다 — 블록은 색으로 재질을 가늠하고(이미 적힌 것은 둔다), 얇은 띠는 단색으로 남긴다.
+fn dress(map: &mut Map) {
+    const BY_COLOR: [([f32; 3], &str); 23] = [
+        // 대기실
+        ([0.24, 0.27, 0.32], "tile"),
+        ([0.34, 0.39, 0.46], "tread"),
+        ([0.46, 0.5, 0.56], "metal"),
+        ([0.28, 0.31, 0.36], "metal"),
+        ([0.36, 0.4, 0.46], "metal"),
+        ([0.2, 0.24, 0.3], "metal"),
+        ([0.4, 0.45, 0.53], "concrete"),
+        ([0.3, 0.68, 0.42], "brick"),
+        ([0.95, 0.7, 0.15], "hazard"),
+        ([0.85, 0.48, 0.18], "metal"),
+        ([0.22, 0.68, 0.8], "brick"),
+        ([0.3, 0.6, 0.85], "brick"),
+        // 황무지
+        ([0.42, 0.45, 0.5], "concrete"),
+        ([0.24, 0.26, 0.3], "metal"),
+        ([0.62, 0.6, 0.56], "concrete"),
+        ([0.62, 0.32, 0.2], "brick"),
+        ([0.2, 0.42, 0.55], "metal"),
+        ([0.3, 0.46, 0.3], "metal"),
+        ([0.36, 0.44, 0.32], "rock"),
+        ([0.5, 0.36, 0.26], "rock"),
+        ([0.55, 0.36, 0.28], "rock"),
+        ([0.605, 0.396, 0.308], "rock"),
+        ([0.66, 0.432, 0.336], "rock"),
+    ];
+    for b in &mut map.blocks {
+        let thin = b.size.iter().any(|s| *s < 0.25);
+        let same = |c: &[f32; 3]| c.iter().zip(b.color).all(|(a, b)| (a - b).abs() < 0.012);
+        if let Some((_, name)) = BY_COLOR.iter().find(|(c, _)| same(c))
+            && !thin
+        {
+            b.extra
+                .entry(String::from("texture"))
+                .or_insert_with(|| (*name).into());
+        }
+    }
+    for l in map.terrain.iter_mut().flat_map(|t| &mut t.layers) {
+        let name = match l.name.as_str() {
+            "모래" => "sand",
+            "바위" => "rock",
+            "길" => "dirt",
+            "마른 풀" => "grass",
+            _ => continue,
+        };
+        l.extra
+            .entry(String::from("texture"))
+            .or_insert_with(|| name.into());
+    }
+}
+
+/// 이미 있는 두 맵에 텍스처를 입힌다 (블록·지형 겹의 `texture` 만 더한다).
+#[test]
+#[ignore = "projects/frontier 의 맵에 텍스처를 입힐 때만"]
+fn dress_frontier_maps() {
+    for id in ["lobby", "wasteland"] {
+        let path = frontier().join(WORLDS_DIR).join(id).join(MAP_FILE);
+        let text = read(&path).unwrap();
+        let part = |name: &str| std::fs::read(path.with_file_name(name)).ok();
+        let (height, layers) = (part("height.png"), part("layers.png"));
+        let mut map = Map::from_parts(&text, height.as_deref(), layers.as_deref()).unwrap();
+        dress(&mut map);
+        std::fs::write(&path, map.to_parts().unwrap().json).unwrap();
+    }
+}
+
+/// 샘플 맵의 텍스처 이름은 모두 있는 것이고, 지형은 겹마다 다른 그림으로 나뉜다.
+#[test]
+fn the_frontier_maps_use_real_textures() {
+    let (set, base) = open();
+    for id in ["lobby", "wasteland"] {
+        let level = set.load(id, "", &base).unwrap();
+        let names: std::collections::BTreeSet<&str> = level
+            .spec
+            .blocks
+            .iter()
+            .map(|b| b.texture.as_str())
+            .filter(|n| !n.is_empty())
+            .collect();
+        assert!(names.len() >= 3, "{id} {names:?}");
+        for n in names {
+            assert!(crate::surface::load(&frontier(), n).is_ok(), "{id} {n}");
+        }
+    }
+}
+
 /// 이미 있는 대기실에 훈련장을 붙인다 (다시 돌리면 거절).
 #[test]
 #[ignore = "대기실에 훈련장을 새로 붙일 때만"]
@@ -1137,6 +1247,7 @@ fn create_frontier_project() {
             extra: Default::default(),
         });
         add_parkour_hall(&mut map);
+        dress(&mut map);
         std::fs::create_dir_all(worlds.join("lobby")).unwrap();
         std::fs::write(
             worlds.join("lobby").join(MAP_FILE),
@@ -1146,7 +1257,9 @@ fn create_frontier_project() {
         std::fs::copy(lobby.join("editor.json"), worlds.join("lobby/editor.json")).unwrap();
     }
 
-    let parts = wasteland().to_parts().unwrap();
+    let mut map = wasteland();
+    dress(&mut map);
+    let parts = map.to_parts().unwrap();
     std::fs::create_dir_all(&zone).unwrap();
     std::fs::write(zone.join(MAP_FILE), parts.json).unwrap();
     std::fs::write(zone.join("height.png"), parts.height_png.unwrap()).unwrap();
@@ -1216,4 +1329,33 @@ fn feet_stay_on_the_terrain_everywhere() {
         println!("{x},{y} → {p} 땅 {h} eye {}", w.player.eye());
         assert!((p.z - h).abs() < 0.1, "{p} 땅 {h}");
     }
+}
+
+/// 황무지를 쉬운 거점부터 한 바퀴 돌면 레벨이 거점과 비슷하게 따라간다.
+#[test]
+fn one_round_of_the_wasteland_keeps_pace_with_its_camps() {
+    let (set, base) = open();
+    let l = set.load("wasteland", "", &base).unwrap();
+    let w = World::from_spec(&l.spec, 1).with_place(l.place);
+    let mut camps = w.place.camps.clone();
+    camps.sort_by_key(|c| c.level);
+    let levels: Vec<u32> = camps.iter().map(|c| c.level).collect();
+    assert_eq!(levels, [1, 3, 4, 5, 6, 8]);
+    let mut rank = crate::sim::rank::Rank::default();
+    for c in &camps {
+        println!(
+            "{} (레벨 {}) — 들어갈 때 {} ({:.0}%)",
+            c.name,
+            c.level,
+            rank.level,
+            rank.ratio() * 100.0
+        );
+        assert!(rank.level + 3 >= c.level, "{} 이 너무 앞선다", c.name);
+        for e in &w.enemies[c.members.clone()] {
+            assert_eq!(e.level, c.level);
+            rank.gain(e.xp());
+        }
+    }
+    println!("다 돌면 {} ({:.0}%)", rank.level, rank.ratio() * 100.0);
+    assert!((7..=10).contains(&rank.level));
 }

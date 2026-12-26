@@ -1418,6 +1418,7 @@ dependencies = [
  "egui",
  "egui-winit",
  "nexus-assets",
+ "nexus-audio",
  "nexus-core",
  "nexus-platform",
  "nexus-render",

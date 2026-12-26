@@ -273,6 +273,11 @@ impl World {
             },
             normal,
         });
+        self.sound(if rise <= VAULT_HEIGHT {
+            super::SoundEvent::ParkourVault
+        } else {
+            super::SoundEvent::ParkourMantle
+        });
         true
     }
 
@@ -291,6 +296,7 @@ impl World {
         p.parkour.hold = None;
         p.parkour.left_at = f32::NEG_INFINITY;
         p.parkour.kicked_at = now;
+        self.sound(super::SoundEvent::ParkourWallKick);
         true
     }
 
@@ -370,12 +376,16 @@ impl World {
             }
         }
 
+        let mut climbed_now = false;
         let p = &mut self.player;
         let k = &mut p.parkour;
         if let Some((kind, w)) = hold {
             if was != Some(kind) {
                 k.held_at = now;
                 k.run_left = run_seconds;
+                if kind == Hold::Climb {
+                    climbed_now = true;
+                }
             }
             k.normal = w.normal;
             p.hovering = false;
@@ -401,6 +411,9 @@ impl World {
             k.left_at = now;
         }
         k.hold = hold.map(|(kind, _)| kind);
+        if climbed_now {
+            self.sound(super::SoundEvent::ParkourWallClimb);
+        }
     }
 
     /// 고개 기울기 — 벽 달리기 중 벽 반대쪽으로.
@@ -437,6 +450,7 @@ mod tests {
                 center,
                 size,
                 color: [0.5; 3],
+                texture: String::new(),
             })
             .collect();
         spec.player.spawn = [0.0, 0.0, 0.0];

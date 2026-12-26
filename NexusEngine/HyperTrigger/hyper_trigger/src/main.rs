@@ -6,20 +6,27 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod armory;
+mod audio;
 mod bake;
 mod game_ui;
 mod generate;
 mod icon_art;
 mod launcher;
 mod level;
+mod loot;
 mod models;
+mod options;
+mod parts;
 mod perf;
 mod project;
 mod render;
 mod settings;
+mod sfx_gen;
 mod sim;
 mod sky;
 mod spec;
+mod surface;
 
 use nexus_platform::WindowConfig;
 

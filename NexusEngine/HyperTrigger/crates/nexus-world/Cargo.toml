@@ -1,0 +1,15 @@
+[package]
+name = "nexus-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nexus-core.workspace   = true
+nexus-render.workspace = true
+png.workspace          = true
+serde.workspace        = true
+serde_json.workspace   = true
+
+[lints]
+workspace = true

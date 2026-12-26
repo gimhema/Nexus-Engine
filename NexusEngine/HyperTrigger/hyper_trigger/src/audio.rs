@@ -1,0 +1,421 @@
+//! 오디오 매니저 — `nexus-audio` 를 감싸고 디스크 파일과 프로시저럴 합성을 잇는다.
+//!
+//! | | |
+//! |---|---|
+//! | 찾는 순서 | ① `<프로젝트>/assets/audio/` → ② 엔진 `assets/audio/`(`HT_AUDIO` 또는 실행 파일 위쪽) → ③ 내장 합성([`crate::sfx_gen`]) |
+//! | 덮어쓰기 | 외부 도구(ElevenLabs·Suno 등)로 만든 `.wav`/`.ogg` 를 같은 이름으로 두면 코드 변경 없이 즉시 교체된다 |
+//! | 크기 | 소리마다의 크기는 [`level`], 자리에 따른 크기와 좌우는 [`hear`]. 음량은 보기 메뉴(설정 파일) |
+//! | 음소거 | 소리 장치가 없거나 `HT_MUTE=1` 또는 스크린샷 자동 실행이면 조용히 넘긴다 |
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use nexus_audio::Audio;
+use nexus_core::Vec3;
+
+use crate::sfx_gen;
+use crate::sim::element::Reaction;
+use crate::sim::sound::{EnemyFireKind, Heard, SoundEvent, hear};
+use crate::spec::{Element, Rarity, ReloadStyle};
+
+/// SFX 하위 폴더 검색 순서.
+const SFX_SUBDIRS: [&str; 6] = ["", "weapons", "combat", "movement", "enemies", "ui_loot"];
+
+/// 앱이 들고 있는 오디오 재생기.
+#[derive(Debug, Default)]
+pub struct SoundBank {
+    audio: Option<Audio>,
+    project: Option<PathBuf>,
+    /// 이미 디스크/합성 탐색을 끝낸 키 (없는 BGM 을 매 프레임 찾지 않게).
+    tried: HashSet<String>,
+    /// 같은 소리가 한 tick 에 여러 번 겹쳐 찢어지는 것을 막는다 (산탄 8펠릿 등).
+    last_played: HashMap<String, Instant>,
+    /// 낸 소리를 적는다 (`HT_SOUND_LOG=1` — 소리 없이 확인용).
+    log: bool,
+}
+
+impl SoundBank {
+    /// 기본 오디오 장치를 연다. `muted` 이거나 장치가 없으면 조용히 빈 상태로 돌려준다.
+    #[must_use]
+    pub fn open(muted: bool, volumes: (f32, f32)) -> Self {
+        let log = std::env::var_os("HT_SOUND_LOG").is_some();
+        let silent = Self {
+            log,
+            ..Self::default()
+        };
+        if muted {
+            return silent;
+        }
+        match Audio::open() {
+            Ok(mut audio) => {
+                audio.set_volumes(volumes.0, volumes.1);
+                Self {
+                    audio: Some(audio),
+                    ..silent
+                }
+            }
+            Err(e) => {
+                eprintln!("오디오 장치를 열지 못해 소리 없이 진행 — {e}");
+                silent
+            }
+        }
+    }
+
+    /// 프로젝트가 바뀌면 프로젝트 전용 오디오 덮어쓰기를 다시 읽을 수 있게 비운다.
+    pub fn set_project(&mut self, dir: Option<PathBuf>) {
+        if self.project == dir {
+            return;
+        }
+        self.project = dir;
+        self.tried.clear();
+        // 싸우다가 파일을 읽느라 끊기지 않게 미리 다 읽는다
+        if self.audio.is_some() {
+            for key in sfx_on_disk(self.project.as_deref()) {
+                self.ensure_sfx(&key);
+            }
+        }
+    }
+
+    /// 효과음·배경음악 음량 (0~1).
+    pub fn set_volumes(&mut self, effect: f32, music: f32) {
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_volumes(effect, music);
+        }
+    }
+
+    /// 효과음 하나를 재생한다.
+    pub fn play(&mut self, key: &str) {
+        self.play_at(key, (1.0, 1.0));
+    }
+
+    /// 왼쪽·오른쪽 크기를 정해 낸다.
+    fn play_at(&mut self, key: &str, (left, right): (f32, f32)) {
+        let level = level(key);
+        let gain = (left * level, right * level);
+        let now = Instant::now();
+        let min_gap = min_interval(key);
+        if min_gap > Duration::ZERO
+            && self
+                .last_played
+                .get(key)
+                .is_some_and(|at| now.saturating_duration_since(*at) < min_gap)
+        {
+            return;
+        }
+        self.last_played.insert(key.to_owned(), now);
+        if self.log {
+            println!("소리 {key} {:.2} {:.2}", gain.0, gain.1);
+        }
+        self.ensure_sfx(key);
+        if let Some(audio) = self.audio.as_mut() {
+            // 재장전은 무기를 바꾸면 끊긴다
+            if key.starts_with("wpn_reload_") {
+                audio.play_voice(key, gain);
+            } else {
+                audio.play(key, gain);
+            }
+        }
+    }
+
+    /// 배경음악을 바꾼다. `None` 이거나 파일이 없으면 조용히 멈춘다.
+    pub fn play_music(&mut self, key: Option<&str>) {
+        if self.audio.is_none() {
+            return;
+        }
+        if let Some(k) = key {
+            self.ensure_bgm(k);
+        }
+        if let Some(audio) = self.audio.as_mut() {
+            let loaded = key.filter(|k| audio.is_loaded(k));
+            audio.play_music(loaded);
+        }
+    }
+
+    /// 시뮬레이션 이벤트 하나를 효과음으로 재생한다. `eye`·`yaw` 는 듣는 사람.
+    pub fn play_event(&mut self, (event, at): &Heard, eye: Vec3, yaw: f32) {
+        let gain = match at {
+            None => (1.0, 1.0),
+            Some(at) => match hear(eye, yaw, *at) {
+                Some(gain) => gain,
+                None => return,
+            },
+        };
+        if matches!(event, SoundEvent::WeaponEquip | SoundEvent::PlayerDeath)
+            && let Some(audio) = self.audio.as_mut()
+        {
+            audio.stop_voice();
+        }
+        if let Some(key) = event_key(event) {
+            self.play_at(key, gain);
+        }
+    }
+
+    fn ensure_sfx(&mut self, key: &str) {
+        if self.tried.contains(key) {
+            return;
+        }
+        self.tried.insert(key.to_owned());
+        let Some(audio) = self.audio.as_mut() else {
+            return;
+        };
+        if let Some(bytes) = load_from_disk(self.project.as_deref(), "sfx", &SFX_SUBDIRS, key) {
+            if let Err(e) = audio.load(key, bytes) {
+                eprintln!("오디오 {key} 디코드 실패 — {e}");
+            } else {
+                return;
+            }
+        }
+        if let Some(bytes) = sfx_gen::synthesize(key)
+            && let Err(e) = audio.load(key, bytes)
+        {
+            eprintln!("합성 오디오 {key} 등록 실패 — {e}");
+        }
+    }
+
+    fn ensure_bgm(&mut self, key: &str) {
+        if self.tried.contains(key) {
+            return;
+        }
+        self.tried.insert(key.to_owned());
+        let Some(audio) = self.audio.as_mut() else {
+            return;
+        };
+        if let Some(bytes) = load_from_disk(self.project.as_deref(), "bgm", &[""], key)
+            && let Err(e) = audio.load(key, bytes)
+        {
+            eprintln!("배경음악 {key} 디코드 실패 — {e}");
+        }
+    }
+}
+
+/// 이벤트에 맞는 효과음의 이름.
+fn event_key(event: &SoundEvent) -> Option<&'static str> {
+    Some(match event {
+        SoundEvent::WeaponFire(model) => weapon_fire_key(model),
+        SoundEvent::Reload(style) => match style {
+            ReloadStyle::Mag => "wpn_reload_mag",
+            ReloadStyle::Pistol => "wpn_reload_pistol",
+            ReloadStyle::Pump => "wpn_reload_pump_rack",
+            ReloadStyle::Bolt => "wpn_reload_bolt",
+        },
+        SoundEvent::ReloadShell => "wpn_reload_pump_insert",
+        SoundEvent::BoltCycle => "wpn_bolt_cycle",
+        SoundEvent::DryFire => "wpn_dry_fire",
+        SoundEvent::AimIn => "wpn_ads_in",
+        SoundEvent::WeaponEquip => "wpn_equip",
+        SoundEvent::HitBody => "hit_body",
+        SoundEvent::HitHeadshot => "hit_headshot",
+        SoundEvent::HitShield => "hit_shield",
+        SoundEvent::ShieldBreak => "shield_break",
+        SoundEvent::HitGuardBlock => "hit_guard_block",
+        SoundEvent::KillConfirm => "kill_confirm",
+        SoundEvent::ImpactWall => "impact_wall",
+        SoundEvent::GrenadeBounce => "grenade_bounce",
+        SoundEvent::ExplosionHeavy => "explosion_heavy",
+        SoundEvent::StatusApplied(el) => match el {
+            Element::Physical => return None,
+            Element::Fire => "status_burn",
+            Element::Cold => "status_cold",
+            Element::Shock => "status_shock",
+            Element::Virus => "status_virus",
+        },
+        SoundEvent::Reaction(r) => match r {
+            Reaction::Explosion => "reaction_explosion",
+            Reaction::Emp => "reaction_emp",
+            Reaction::Radiation => "reaction_radiation",
+        },
+        SoundEvent::Jump => "move_jump",
+        SoundEvent::AirJump => "move_air_jump",
+        SoundEvent::Dodge => "move_dodge",
+        SoundEvent::Land { heavy: true } => "move_land_heavy",
+        SoundEvent::Land { heavy: false } => "move_land_soft",
+        SoundEvent::GrappleFire => "grapple_fire",
+        SoundEvent::GrappleHook => "grapple_hook",
+        SoundEvent::GrappleRelease => "grapple_release",
+        SoundEvent::ParkourVault => "parkour_vault",
+        SoundEvent::ParkourMantle => "parkour_mantle",
+        SoundEvent::ParkourWallClimb => "parkour_wall_climb",
+        SoundEvent::ParkourWallKick => "parkour_wall_kick",
+        SoundEvent::PlayerHurt => "player_hurt",
+        SoundEvent::PlayerDeath => "player_death",
+        SoundEvent::EnemyAlert => "enemy_alert",
+        SoundEvent::EnemyFire(kind) => match kind {
+            EnemyFireKind::Trooper => "enemy_fire_trooper",
+            EnemyFireKind::Heavy => "enemy_fire_heavy",
+            EnemyFireKind::Assassin => "enemy_attack_assassin",
+            EnemyFireKind::Sniper => "enemy_fire_sniper",
+            EnemyFireKind::Boss => "enemy_fire_boss",
+        },
+        SoundEvent::EnemyDie { boss: true } => "enemy_die_boss",
+        SoundEvent::EnemyDie { boss: false } => "enemy_die_bot",
+        SoundEvent::LootDrop(rarity) => match rarity {
+            Rarity::Common | Rarity::Uncommon => "loot_drop_common",
+            Rarity::Rare | Rarity::Epic => "loot_drop_rare",
+            Rarity::Legendary => "loot_drop_legendary",
+        },
+        SoundEvent::LevelUp => "level_up",
+        SoundEvent::CampClear => "camp_clear",
+        SoundEvent::Victory => "result_victory",
+        SoundEvent::Defeat => "result_defeat",
+    })
+}
+
+/// 소리마다의 크기 — 파일은 모두 같은 크기로 만들어져 있어, 여기서 앞뒤를 가른다.
+/// 자주 나는 것은 작게, 놓치면 안 되는 것은 크게. 여럿이 겹쳐도 깨지지 않을 만큼 낮춘다.
+fn level(key: &str) -> f32 {
+    match key {
+        "wpn_ads_in" | "wpn_equip" | "wpn_dry_fire" | "wpn_bolt_cycle" => 0.4,
+        "hit_headshot" | "kill_confirm" | "shield_break" => 0.55,
+        "impact_wall" | "grenade_bounce" => 0.3,
+        "explosion_heavy" | "player_hurt" | "player_death" | "level_up" | "camp_clear" => 0.75,
+        "loot_drop_legendary" | "result_victory" | "result_defeat" | "enemy_die_boss" => 0.8,
+        _ if key.starts_with("wpn_reload_") => 0.6,
+        _ if key.starts_with("wpn_") => 0.5,
+        _ if key.starts_with("reaction_") => 0.65,
+        _ if key.starts_with("hit_") || key.starts_with("status_") => 0.35,
+        _ if key.starts_with("move_") || key.starts_with("parkour_") => 0.35,
+        _ if key.starts_with("ui_") || key.starts_with("mod_") => 0.4,
+        _ => 0.55,
+    }
+}
+
+/// 디스크에 있는 효과음의 이름 모두.
+fn sfx_on_disk(project: Option<&Path>) -> Vec<String> {
+    let mut keys: Vec<String> = roots(project)
+        .iter()
+        .flat_map(|r| SFX_SUBDIRS.map(|sub| r.join("sfx").join(sub)))
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "wav" || e == "ogg"))
+        .filter_map(|p| Some(p.file_stem()?.to_str()?.to_owned()))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// 소리를 찾는 폴더 — 프로젝트가 먼저.
+fn roots(project: Option<&Path>) -> Vec<PathBuf> {
+    let own = project.map(|p| p.join("assets").join("audio"));
+    own.into_iter().chain(engine_audio_dir()).collect()
+}
+
+/// 무기 모델 이름을 발사 효과음 키로 바꾼다.
+#[must_use]
+pub fn weapon_fire_key(model: &str) -> &'static str {
+    match model {
+        "weapon_pistol" => "wpn_pistol_fire",
+        "weapon_smg" => "wpn_smg_fire",
+        "weapon_shotgun" => "wpn_shotgun_fire",
+        "weapon_sniper_rifle" => "wpn_sniper_rifle_fire",
+        "weapon_plasma_rifle" => "wpn_plasma_rifle_fire",
+        "weapon_grenade_launcher" => "wpn_grenade_launcher_fire",
+        "weapon_rocket_launcher" => "wpn_rocket_launcher_fire",
+        _ => "wpn_assault_rifle_fire",
+    }
+}
+
+/// 같은 키의 최소 재생 간격 (산탄·연사·다중 폭발 시 귀 피로 방지).
+fn min_interval(key: &str) -> Duration {
+    match key {
+        "hit_body" | "hit_headshot" | "hit_shield" | "hit_guard_block" | "impact_wall" => {
+            Duration::from_millis(35)
+        }
+        "enemy_fire_trooper" | "enemy_fire_heavy" | "enemy_alert" => Duration::from_millis(55),
+        "explosion_heavy" | "reaction_explosion" | "reaction_emp" | "reaction_radiation" => {
+            Duration::from_millis(45)
+        }
+        _ => Duration::from_millis(15),
+    }
+}
+
+/// 프로젝트 폴더 → 엔진 오디오 폴더 순으로 `.ogg`/`.wav` 파일을 읽는다.
+fn load_from_disk(
+    project: Option<&Path>,
+    group: &str,
+    subdirs: &[&str],
+    key: &str,
+) -> Option<Vec<u8>> {
+    for root in roots(project) {
+        let base = root.join(group);
+        for sub in subdirs {
+            let dir = if sub.is_empty() {
+                base.clone()
+            } else {
+                base.join(sub)
+            };
+            for ext in ["wav", "ogg"] {
+                let path = dir.join(format!("{key}.{ext}"));
+                if path.is_file()
+                    && let Ok(bytes) = std::fs::read(&path)
+                {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 엔진 오디오 폴더 — `HT_AUDIO`, 아니면 실행 파일·현재 작업 폴더에서 위로 올라가며 `assets/audio` 를 찾는다.
+fn engine_audio_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("HT_AUDIO") {
+        let path = PathBuf::from(dir);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    for start in [
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf)),
+        std::env::current_dir().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for ancestor in start.ancestors().take(6) {
+            let candidate = ancestor.join("assets").join("audio");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 저장소의 효과음이 모두 이벤트나 화면에 이어져 있고, 재생할 수 있는 형식이다.
+    #[test]
+    fn every_shipped_sound_is_used_and_in_range() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let keys = sfx_on_disk(Some(&dir));
+        assert!(keys.len() >= 72, "{}", keys.len());
+        let code = [include_str!("audio.rs"), include_str!("app.rs")].concat();
+        for key in &keys {
+            assert!(code.contains(&format!("\"{key}\"")), "{key} 를 쓰지 않는다");
+            assert!((0.1..=1.0).contains(&level(key)));
+        }
+    }
+
+    /// 실제 장치를 열어 모두 풀어 본다 — 소리는 내지 않는다.
+    #[test]
+    #[ignore = "소리 장치가 있어야 한다"]
+    fn the_device_opens_and_every_sound_decodes() {
+        let mut audio = Audio::open().unwrap();
+        audio.set_volumes(0.0, 0.0);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for key in sfx_on_disk(Some(&dir)) {
+            let bytes = load_from_disk(Some(&dir), "sfx", &SFX_SUBDIRS, &key).unwrap();
+            audio.load(&key, bytes).unwrap();
+            audio.play(&key, (1.0, 1.0));
+            audio.play(&key, (0.2, 1.0));
+        }
+    }
+}

@@ -1,7 +1,7 @@
 // HyperTrigger UI 화면 (*.ui.ron)
 (
     version: 1,
-    name: "루트슈터 전투 HUD",
+    name: "루트슈터 전투 HUD (무기 시스템)",
     widgets: [
         (
             id: "hurt_overlay",
@@ -30,10 +30,108 @@
             ),
         ),
         (
+            id: "build_panel",
+            anchor: Center,
+            pos: (0, 44),
+            size: Some((118, 26)),
+            show: Some("target_building"),
+            kind: Panel(
+                frame: false,
+            ),
+            children: [
+                (
+                    id: "build_bg",
+                    anchor: Stretch,
+                    pos: (0, 0),
+                    kind: Fill(
+                        color: (0.05, 0.07, 0.12, 0.72),
+                    ),
+                ),
+                (
+                    id: "build_icon",
+                    anchor: Left,
+                    pos: (2, 0),
+                    size: Some((24, 24)),
+                    kind: Image(
+                        path: "ui/images/el_shock.png",
+                        value: Some("target_build_icon"),
+                    ),
+                ),
+                (
+                    id: "build_bar",
+                    anchor: Right,
+                    pos: (-4, 0),
+                    size: Some((84, 10)),
+                    kind: Bar(
+                        value: "target_build_ratio",
+                        color: (1.0, 0.84, 0.22, 1.0),
+                    ),
+                ),
+            ],
+        ),
+        (
+            id: "reaction_panel",
+            anchor: Center,
+            pos: (0, -154),
+            size: Some((242, 58)),
+            show: Some("reaction_show"),
+            skin: Some("loot_panel"),
+            kind: Panel(
+                frame: true,
+            ),
+            children: [
+                (
+                    id: "reaction_accent",
+                    anchor: TopLeft,
+                    pos: (0, 0),
+                    size: Some((6, 58)),
+                    kind: Fill(
+                        color: (1.0, 0.68, 0.16, 1.0),
+                    ),
+                ),
+                (
+                    id: "reaction_icon",
+                    anchor: Left,
+                    pos: (12, 0),
+                    size: Some((48, 48)),
+                    kind: Image(
+                        path: "ui/images/re_explosion.png",
+                        value: Some("reaction_icon"),
+                    ),
+                ),
+                (
+                    id: "reaction_eyebrow",
+                    anchor: TopLeft,
+                    pos: (68, 6),
+                    size: Some((162, 16)),
+                    style: (
+                        text: Some((1.0, 0.8, 0.24, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "속성 반응",
+                        scale: 0.72,
+                    ),
+                ),
+                (
+                    id: "reaction_name",
+                    anchor: BottomLeft,
+                    pos: (68, -6),
+                    size: Some((162, 30)),
+                    style: (
+                        text: Some((0.98, 0.98, 0.96, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "{reaction_name}!",
+                        scale: 1.4,
+                    ),
+                ),
+            ],
+        ),
+        (
             id: "objective_panel",
             anchor: Top,
-            pos: (0, 12),
-            size: Some((352, 46)),
+            pos: (0, 10),
+            size: Some((352, 42)),
             skin: Some("loot_panel"),
             kind: Panel(
                 frame: true,
@@ -43,7 +141,7 @@
                     id: "objective_accent",
                     anchor: TopLeft,
                     pos: (0, 0),
-                    size: Some((6, 46)),
+                    size: Some((6, 42)),
                     kind: Fill(
                         color: (0.16, 0.86, 0.96, 1.0),
                     ),
@@ -52,24 +150,239 @@
                     id: "objective_label",
                     anchor: Left,
                     pos: (14, 0),
-                    size: Some((242, 26)),
+                    size: Some((242, 24)),
                     kind: Text(
                         format: "{objective_text}",
-                        scale: 0.92,
+                        scale: 0.9,
                     ),
                 ),
                 (
                     id: "objective_enemies",
                     anchor: Right,
                     pos: (-12, 0),
-                    size: Some((82, 26)),
+                    size: Some((82, 24)),
                     style: (
                         text: Some((1.0, 0.8, 0.14, 1.0)),
                     ),
                     kind: Text(
                         format: "적 {enemies_left}",
-                        scale: 0.94,
+                        scale: 0.9,
                         align: Right,
+                    ),
+                ),
+            ],
+        ),
+        (
+            id: "target_panel",
+            anchor: Top,
+            pos: (0, 68),
+            size: Some((372, 78)),
+            show: Some("has_target"),
+            skin: Some("loot_panel"),
+            kind: Panel(
+                frame: true,
+            ),
+            children: [
+                (
+                    id: "target_accent",
+                    anchor: TopLeft,
+                    pos: (0, 0),
+                    size: Some((5, 78)),
+                    kind: Fill(
+                        color: (0.96, 0.28, 0.3, 1.0),
+                    ),
+                ),
+                (
+                    id: "target_name",
+                    anchor: TopLeft,
+                    pos: (14, 7),
+                    size: Some((158, 22)),
+                    style: (
+                        text: Some((0.98, 0.98, 0.96, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "{target_name}",
+                        scale: 0.9,
+                    ),
+                ),
+                (
+                    id: "target_kind",
+                    anchor: TopLeft,
+                    pos: (174, 9),
+                    size: Some((80, 18)),
+                    style: (
+                        text: Some((0.68, 0.78, 0.88, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "{target_kind}",
+                        scale: 0.78,
+                        align: Right,
+                    ),
+                ),
+                (
+                    id: "target_shield_bar",
+                    anchor: TopLeft,
+                    pos: (14, 33),
+                    size: Some((240, 10)),
+                    show: Some("target_has_shield"),
+                    kind: Bar(
+                        value: "target_shield_ratio",
+                        color: (0.2, 0.88, 0.98, 1.0),
+                    ),
+                ),
+                (
+                    id: "target_health_bar",
+                    anchor: BottomLeft,
+                    pos: (14, -10),
+                    size: Some((240, 18)),
+                    kind: Bar(
+                        value: "target_health_ratio",
+                        color: (0.96, 0.26, 0.28, 1.0),
+                    ),
+                ),
+                (
+                    id: "target_status_list",
+                    anchor: TopRight,
+                    pos: (-8, 6),
+                    size: Some((102, 66)),
+                    kind: List(
+                        source: "target_status",
+                        item_part: "status_row",
+                        row_height: 31,
+                        gap: 4,
+                        max_items: Some(2),
+                    ),
+                ),
+            ],
+        ),
+        (
+            id: "boss_panel",
+            anchor: Top,
+            pos: (0, 152),
+            size: Some((560, 74)),
+            show: Some("has_boss"),
+            skin: Some("loot_panel"),
+            kind: Panel(
+                frame: true,
+            ),
+            children: [
+                (
+                    id: "boss_top_strip",
+                    anchor: Top,
+                    pos: (0, 0),
+                    size: Some((560, 4)),
+                    kind: Fill(
+                        color: (0.98, 0.26, 0.28, 1.0),
+                    ),
+                ),
+                (
+                    id: "boss_tag",
+                    anchor: TopLeft,
+                    pos: (14, 10),
+                    size: Some((54, 18)),
+                    style: (
+                        text: Some((1.0, 0.78, 0.2, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "BOSS",
+                        scale: 0.78,
+                    ),
+                ),
+                (
+                    id: "boss_name",
+                    anchor: TopLeft,
+                    pos: (70, 8),
+                    size: Some((366, 22)),
+                    style: (
+                        text: Some((0.98, 0.98, 0.96, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "{boss_name}",
+                        scale: 0.9,
+                    ),
+                ),
+                (
+                    id: "boss_shield_bar",
+                    anchor: TopLeft,
+                    pos: (14, 34),
+                    size: Some((424, 10)),
+                    show: Some("boss_has_shield"),
+                    kind: Bar(
+                        value: "boss_shield_ratio",
+                        color: (0.2, 0.88, 0.98, 1.0),
+                    ),
+                ),
+                (
+                    id: "boss_health_bar",
+                    anchor: BottomLeft,
+                    pos: (14, -8),
+                    size: Some((424, 18)),
+                    kind: Bar(
+                        value: "boss_health_ratio",
+                        color: (0.96, 0.22, 0.26, 1.0),
+                    ),
+                ),
+                (
+                    id: "boss_status_list",
+                    anchor: TopRight,
+                    pos: (-8, 7),
+                    size: Some((102, 64)),
+                    kind: List(
+                        source: "boss_status",
+                        item_part: "status_row",
+                        row_height: 30,
+                        gap: 4,
+                        max_items: Some(2),
+                    ),
+                ),
+            ],
+        ),
+        (
+            id: "level_up_panel",
+            anchor: Top,
+            pos: (0, 152),
+            size: Some((468, 68)),
+            show: Some("level_up_show"),
+            skin: Some("loot_panel"),
+            kind: Panel(
+                frame: true,
+            ),
+            children: [
+                (
+                    id: "level_up_top",
+                    anchor: Top,
+                    pos: (0, 0),
+                    size: Some((468, 5)),
+                    kind: Fill(
+                        color: (1.0, 0.8, 0.14, 1.0),
+                    ),
+                ),
+                (
+                    id: "level_up_title",
+                    anchor: Top,
+                    pos: (0, 11),
+                    size: Some((440, 26)),
+                    style: (
+                        text: Some((1.0, 0.84, 0.24, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "LEVEL UP  ·  LV.{level}",
+                        scale: 1.15,
+                        align: Center,
+                    ),
+                ),
+                (
+                    id: "level_up_desc",
+                    anchor: Bottom,
+                    pos: (0, -8),
+                    size: Some((440, 22)),
+                    style: (
+                        text: Some((0.92, 0.96, 1.0, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "{level_up_text}",
+                        scale: 0.86,
+                        align: Center,
                     ),
                 ),
             ],
@@ -77,8 +390,8 @@
         (
             id: "log_panel",
             anchor: TopLeft,
-            pos: (16, 68),
-            size: Some((292, 94)),
+            pos: (16, 232),
+            size: Some((292, 92)),
             skin: Some("loot_panel"),
             kind: Panel(
                 frame: true,
@@ -88,7 +401,7 @@
                     id: "log_accent",
                     anchor: TopLeft,
                     pos: (0, 0),
-                    size: Some((5, 94)),
+                    size: Some((5, 92)),
                     kind: Fill(
                         color: (1.0, 0.56, 0.14, 1.0),
                     ),
@@ -97,11 +410,11 @@
                     id: "log_list",
                     anchor: TopLeft,
                     pos: (8, 5),
-                    size: Some((278, 84)),
+                    size: Some((278, 82)),
                     kind: List(
                         source: "log",
                         item_part: "log_row",
-                        row_height: 26,
+                        row_height: 25,
                         gap: 3,
                         max_items: Some(3),
                     ),
@@ -111,7 +424,7 @@
         (
             id: "telemetry_panel",
             anchor: TopRight,
-            pos: (-16, 12),
+            pos: (-16, 10),
             size: Some((162, 54)),
             skin: Some("loot_panel"),
             kind: Panel(
@@ -128,7 +441,7 @@
                     ),
                     kind: Text(
                         format: "CR {credits}",
-                        scale: 0.92,
+                        scale: 0.9,
                         align: Right,
                     ),
                 ),
@@ -190,7 +503,7 @@
                     ),
                     kind: Text(
                         format: "SHD {shield} / {max_shield}",
-                        scale: 0.84,
+                        scale: 0.78,
                         align: Right,
                     ),
                 ),
@@ -214,7 +527,7 @@
                     ),
                     kind: Text(
                         format: "HP  {health} / {max_health}",
-                        scale: 0.88,
+                        scale: 0.9,
                     ),
                 ),
                 (
@@ -240,10 +553,133 @@
             ),
         ),
         (
+            id: "pickup_panel",
+            anchor: Bottom,
+            pos: (16, -18),
+            size: Some((650, 412)),
+            show: Some("pickup_show"),
+            kind: Panel(
+                frame: false,
+            ),
+            children: [
+                (
+                    id: "pickup_prompt_ok",
+                    anchor: Top,
+                    pos: (0, 0),
+                    size: Some((650, 26)),
+                    show: Some("!pickup_full"),
+                    skin: Some("loot_panel"),
+                    kind: Panel(
+                        frame: true,
+                    ),
+                    children: [
+                        (
+                            id: "pickup_ok_accent",
+                            anchor: Left,
+                            pos: (0, 0),
+                            size: Some((6, 26)),
+                            kind: Fill(
+                                color: (1.0, 0.8, 0.14, 1.0),
+                            ),
+                        ),
+                        (
+                            id: "pickup_ok_text",
+                            anchor: Left,
+                            pos: (14, 0),
+                            size: Some((300, 20)),
+                            style: (
+                                text: Some((1.0, 0.86, 0.3, 1.0)),
+                            ),
+                            kind: Text(
+                                format: "[F] 줍기 · [G] 바로 들기",
+                                scale: 0.9,
+                            ),
+                        ),
+                        (
+                            id: "pickup_mine_hint",
+                            anchor: Right,
+                            pos: (-14, 0),
+                            size: Some((260, 20)),
+                            style: (
+                                text: Some((0.72, 0.8, 0.9, 1.0)),
+                            ),
+                            kind: Text(
+                                format: "비교 · 현재 장착 무기",
+                                scale: 0.78,
+                                align: Right,
+                            ),
+                        ),
+                    ],
+                ),
+                (
+                    id: "pickup_prompt_full",
+                    anchor: Top,
+                    pos: (0, 0),
+                    size: Some((650, 26)),
+                    show: Some("pickup_full"),
+                    skin: Some("loot_panel"),
+                    kind: Panel(
+                        frame: true,
+                    ),
+                    children: [
+                        (
+                            id: "pickup_full_accent",
+                            anchor: Left,
+                            pos: (0, 0),
+                            size: Some((6, 26)),
+                            kind: Fill(
+                                color: (0.96, 0.24, 0.28, 1.0),
+                            ),
+                        ),
+                        (
+                            id: "pickup_full_text",
+                            anchor: Center,
+                            pos: (0, 0),
+                            size: Some((620, 20)),
+                            style: (
+                                text: Some((1.0, 0.46, 0.48, 1.0)),
+                            ),
+                            kind: Text(
+                                format: "보관함이 가득 찼습니다 · [G] 바닥 무기와 바꾸기",
+                                scale: 0.9,
+                                align: Center,
+                            ),
+                        ),
+                    ],
+                ),
+                (
+                    id: "pickup_card_new",
+                    anchor: TopLeft,
+                    pos: (0, 32),
+                    size: Some((322, 380)),
+                    kind: List(
+                        source: "card_new",
+                        item_part: "weapon_card",
+                        row_height: 380,
+                        gap: 0,
+                        max_items: Some(1),
+                    ),
+                ),
+                (
+                    id: "pickup_card_mine",
+                    anchor: TopRight,
+                    pos: (0, 32),
+                    size: Some((322, 380)),
+                    kind: List(
+                        source: "card_mine",
+                        item_part: "weapon_card",
+                        row_height: 380,
+                        gap: 0,
+                        max_items: Some(1),
+                    ),
+                ),
+            ],
+        ),
+        (
             id: "ammo_panel",
             anchor: BottomRight,
-            pos: (-18, -128),
-            size: Some((256, 88)),
+            pos: (-16, -176),
+            size: Some((272, 92)),
             show: Some("has_magazine"),
             skin: Some("loot_panel"),
             kind: Panel(
@@ -251,58 +687,84 @@
             ),
             children: [
                 (
-                    id: "rarity_accent",
+                    id: "ammo_rarity_strip",
                     anchor: TopLeft,
                     pos: (0, 0),
-                    size: Some((6, 88)),
-                    kind: Fill(
-                        color: (1.0, 0.58, 0.14, 1.0),
+                    size: Some((6, 92)),
+                    kind: Image(
+                        path: "ui/images/strip_legendary.png",
+                        value: Some("weapon_rarity_strip"),
+                        fit: Stretch,
+                    ),
+                ),
+                (
+                    id: "ammo_element_icon",
+                    anchor: TopLeft,
+                    pos: (12, 8),
+                    size: Some((24, 24)),
+                    kind: Image(
+                        path: "ui/images/el_shock.png",
+                        value: Some("weapon_element_icon"),
                     ),
                 ),
                 (
                     id: "ammo_weapon_name",
                     anchor: TopLeft,
-                    pos: (14, 8),
-                    size: Some((228, 22)),
+                    pos: (40, 8),
+                    size: Some((164, 22)),
                     style: (
-                        text: Some((1.0, 0.76, 0.32, 1.0)),
+                        text: Some((0.98, 0.96, 0.92, 1.0)),
                     ),
                     kind: Text(
-                        format: "[{weapon_rarity}] {weapon_name}",
-                        scale: 0.88,
+                        format: "{weapon_name}",
+                        scale: 0.9,
+                    ),
+                ),
+                (
+                    id: "ammo_weapon_element",
+                    anchor: TopRight,
+                    pos: (-10, 9),
+                    size: Some((52, 20)),
+                    style: (
+                        text: Some((0.76, 0.84, 0.94, 1.0)),
+                    ),
+                    kind: Text(
+                        format: "{weapon_element}",
+                        scale: 0.78,
+                        align: Right,
                     ),
                 ),
                 (
                     id: "ammo_count",
                     anchor: BottomLeft,
                     pos: (16, -8),
-                    size: Some((116, 48)),
+                    size: Some((124, 48)),
                     show: Some("!reloading"),
                     kind: Text(
                         format: "{ammo}",
-                        scale: 2.05,
+                        scale: 2.0,
                         align: Right,
                     ),
                 ),
                 (
                     id: "ammo_magazine",
                     anchor: BottomRight,
-                    pos: (-16, -15),
-                    size: Some((100, 26)),
+                    pos: (-14, -15),
+                    size: Some((106, 26)),
                     show: Some("!reloading"),
                     style: (
                         text: Some((0.66, 0.72, 0.8, 1.0)),
                     ),
                     kind: Text(
                         format: "/ {magazine}",
-                        scale: 1.05,
+                        scale: 0.9,
                     ),
                 ),
                 (
                     id: "reloading_text",
                     anchor: TopRight,
-                    pos: (-14, 32),
-                    size: Some((226, 24)),
+                    pos: (-12, 36),
+                    size: Some((240, 22)),
                     show: Some("reloading"),
                     style: (
                         text: Some((1.0, 0.8, 0.14, 1.0)),
@@ -317,7 +779,7 @@
                     id: "reload_bar",
                     anchor: BottomLeft,
                     pos: (14, -10),
-                    size: Some((226, 13)),
+                    size: Some((244, 13)),
                     show: Some("reloading"),
                     kind: Bar(
                         value: "reload_ratio",
@@ -329,8 +791,8 @@
         (
             id: "weapons_panel",
             anchor: BottomRight,
-            pos: (-18, -22),
-            size: Some((256, 98)),
+            pos: (-16, -22),
+            size: Some((272, 146)),
             skin: Some("loot_panel"),
             kind: Panel(
                 frame: true,
@@ -340,15 +802,15 @@
                     id: "weapon_list",
                     anchor: TopLeft,
                     pos: (4, 4),
-                    size: Some((248, 90)),
+                    size: Some((264, 138)),
                     kind: List(
                         source: "weapons",
                         item_part: "weapon_row",
-                        row_height: 28,
-                        gap: 3,
+                        row_height: 26,
+                        gap: 2,
                         event: Some("select_weapon"),
                         arg_field: Some("slot"),
-                        max_items: Some(3),
+                        max_items: Some(5),
                     ),
                 ),
             ],

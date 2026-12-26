@@ -8,7 +8,7 @@
 //! | 화면 스택 | `main_menu` → `hud` (+ `scope` · `pause` · `settings` · `result`) |
 //! | 크기 | 물리 픽셀 그대로. 4K 는 테마 배율 2, 아주 작은 뷰는 줄여 그린다 ([`fit`]) |
 //!
-//! 아직 게임에 없는 것(실드·레벨·경험치·크레딧·무기 등급)은 빈 값(0 · 1 · 「일반」)을 준다 — 지어내지 않는다.
+//! 보관함·부품·조합 화면의 값은 `armory.rs` 가 채운다. 아직 게임에 없는 것(실드·크레딧)은 빈 값(0 · 1 · 「일반」)을 준다 — 지어내지 않는다.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -23,19 +23,82 @@ use nexus_ui::{
     count_draw_calls,
 };
 
+use crate::armory::{Act, Armory};
+use crate::loot::{Arsenal, LootTable};
 use crate::perf::FrameStats;
 use crate::settings::{CROSSHAIR_COLORS, Rgba, Settings};
-use crate::sim::{State, World};
-use crate::spec::{GameSpec, GoalKind};
+use crate::sim::element::Reaction;
+use crate::sim::{Enemy, State, World};
+use crate::spec::{Element, GameSpec, GoalKind, Rarity, WeaponSpec};
 
 /// 기록 문장에 쓰이는 글자 — 플레이 중에 글자판을 다시 굽지 않게 미리 넣는다.
 const LOG_CHARS: &str =
     "처치 에게 쓰러졌다 자기 폭발에 추락했다 승리! 저장된 진행이 없어 새로 시작 초 m";
 
-/// 월드맵용 기본 화면 — `(이름, 내용, 부품인가)`.
-const WORLD_SCREENS: [(&str, &str, bool); 3] = [
+/// 게임이 더한 기본 화면 — `(이름, 내용, 부품인가)`. 전투 화면과 카드는 `ui_samples/weapon_system` 에서 왔다.
+const GAME_SCREENS: [(&str, &str, bool); 19] = [
+    ("hud", include_str!("../ui/hud.ui.ron"), false),
+    (
+        "weapon_card",
+        include_str!("../ui/parts/weapon_card.ui.ron"),
+        true,
+    ),
+    (
+        "weapon_row",
+        include_str!("../ui/parts/weapon_row.ui.ron"),
+        true,
+    ),
+    (
+        "status_row",
+        include_str!("../ui/parts/status_row.ui.ron"),
+        true,
+    ),
+    ("log_row", include_str!("../ui/parts/log_row.ui.ron"), true),
     ("mission", include_str!("../ui/mission.ui.ron"), false),
     ("loadout", include_str!("../ui/loadout.ui.ron"), false),
+    ("inventory", include_str!("../ui/inventory.ui.ron"), false),
+    ("dismantle", include_str!("../ui/dismantle.ui.ron"), false),
+    ("weapon_mod", include_str!("../ui/weapon_mod.ui.ron"), false),
+    (
+        "equip_slot_row",
+        include_str!("../ui/parts/equip_slot_row.ui.ron"),
+        true,
+    ),
+    (
+        "stash_cell",
+        include_str!("../ui/parts/stash_cell.ui.ron"),
+        true,
+    ),
+    (
+        "weapon_card_mini",
+        include_str!("../ui/parts/weapon_card_mini.ui.ron"),
+        true,
+    ),
+    (
+        "reward_row",
+        include_str!("../ui/parts/reward_row.ui.ron"),
+        true,
+    ),
+    (
+        "mod_slot_row",
+        include_str!("../ui/parts/mod_slot_row.ui.ron"),
+        true,
+    ),
+    (
+        "mod_part_row",
+        include_str!("../ui/parts/mod_part_row.ui.ron"),
+        true,
+    ),
+    (
+        "mod_stat_row",
+        include_str!("../ui/parts/mod_stat_row.ui.ron"),
+        true,
+    ),
+    (
+        "preset_row",
+        include_str!("../ui/parts/preset_row.ui.ron"),
+        true,
+    ),
     (
         "mission_row",
         include_str!("../ui/parts/mission_row.ui.ron"),
@@ -43,33 +106,86 @@ const WORLD_SCREENS: [(&str, &str, bool); 3] = [
     ),
 ];
 
+/// 무기 화면의 그림.
+macro_rules! images {
+    ($($name:literal),* $(,)?) => {
+        [$(($name, include_bytes!(concat!("../ui/images/", $name, ".png")).as_slice())),*]
+    };
+}
+const GAME_IMAGES: [(&str, &[u8]); 31] = images![
+    "blank",
+    "el_cold",
+    "el_fire",
+    "el_physical",
+    "el_shock",
+    "el_virus",
+    "mark_down",
+    "mark_none",
+    "mark_same",
+    "mark_up",
+    "mat_common",
+    "part_barrel",
+    "part_magazine",
+    "part_sight",
+    "part_stock",
+    "re_emp",
+    "re_explosion",
+    "re_radiation",
+    "strip_common",
+    "strip_epic",
+    "strip_legendary",
+    "strip_rare",
+    "strip_uncommon",
+    "wp_assault_rifle",
+    "wp_grenade_launcher",
+    "wp_pistol",
+    "wp_plasma_rifle",
+    "wp_rocket_launcher",
+    "wp_shotgun",
+    "wp_smg",
+    "wp_sniper_rifle"
+];
+
+/// 무기 화면이 쓰는 값과 목록의 이름.
+const WEAPON_CATALOG: &str = include_str!("../ui/weapon_catalog.json");
+
 /// 월드맵이 더한 목록과 이벤트 — 예전 카탈로그 파일에 없으면 채운다.
 fn extend_catalog(c: &mut Catalog) {
-    use nexus_ui::ValueType::{Bool, Int, Text};
+    let more = Catalog::from_json(WEAPON_CATALOG).expect("내장 카탈로그");
+    for v in more.values {
+        if !c.values.iter().any(|x| x.name == v.name) {
+            c.values.push(v);
+        }
+    }
+    for l in more.lists {
+        match c.lists.iter_mut().find(|x| x.name == l.name) {
+            Some(old) => {
+                for f in l.fields {
+                    if !old.fields.iter().any(|x| x.name == f.name) {
+                        old.fields.push(f);
+                    }
+                }
+            }
+            None => c.lists.push(l),
+        }
+    }
+    for e in more.events {
+        if c.event_def(&e.name).is_none() {
+            c.events.push(e);
+        }
+    }
+    use nexus_ui::ValueType::{Int, Text};
     let field = |(name, ty): (&str, nexus_ui::ValueType)| nexus_ui::FieldDef {
         name: name.to_owned(),
         ty,
         label: String::new(),
     };
     type Fields = &'static [(&'static str, nexus_ui::ValueType)];
-    let lists: [(&str, &str, Fields); 2] = [
-        (
-            "missions",
-            "출격할 수 있는 지역",
-            &[("slot", Int), ("name", Text), ("detail", Text)],
-        ),
-        (
-            "arsenal",
-            "가진 무기 전부",
-            &[
-                ("slot", Int),
-                ("name", Text),
-                ("selected", Bool),
-                ("ammo", Int),
-                ("magazine", Int),
-            ],
-        ),
-    ];
+    let lists: [(&str, &str, Fields); 1] = [(
+        "missions",
+        "출격할 수 있는 지역",
+        &[("slot", Int), ("name", Text), ("detail", Text)],
+    )];
     for (name, label, fields) in lists {
         if c.list_def(name).is_none() {
             c.lists.push(nexus_ui::ListDef {
@@ -128,8 +244,13 @@ impl Assets {
             images: builtin::default_images(),
             problems: Vec::new(),
         };
-        // 월드맵용 화면 — 프로젝트에 같은 이름이 있으면 아래에서 덮인다
-        for (id, text, part) in WORLD_SCREENS {
+        for (name, bytes) in GAME_IMAGES {
+            let img = Image::decode_png(bytes).expect("내장 그림");
+            a.images
+                .insert(format!("{UI_DIR}/{IMAGES_SUBDIR}/{name}.png"), img);
+        }
+        // 게임이 더한 화면 — 프로젝트에 같은 이름이 있으면 아래에서 덮인다
+        for (id, text, part) in GAME_SCREENS {
             let screen = Screen::from_ron(text).expect("내장 화면");
             if part { &mut a.parts } else { &mut a.screens }.insert(id.to_owned(), screen);
         }
@@ -221,6 +342,8 @@ pub enum Command {
     ToggleCrosshairDot,
     ResetSettings,
     ApplySettings,
+    /// 보관함·부품·조합 화면.
+    Armory(Act),
 }
 
 impl Command {
@@ -253,10 +376,13 @@ impl Command {
             "toggle_crosshair_dot" => Self::ToggleCrosshairDot,
             "reset_settings" => Self::ResetSettings,
             "apply_settings" => Self::ApplySettings,
-            _ => return None,
+            _ => Self::Armory(Act::parse(ev)?),
         })
     }
 }
+
+/// 싸울 때만 뜻이 있는 전투 화면의 위젯.
+const COMBAT_WIDGETS: [&str; 3] = ["crosshair", "ammo_panel", "weapons_panel"];
 
 /// 조준점 모양 — 설정에서 온다.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -310,6 +436,11 @@ fn list_rows(widgets: &[Widget], source: &str) -> Option<usize> {
     })
 }
 
+/// `need` 가 다 들어가게 줄이는 배율.
+fn shrink(w: f32, h: f32, need: (f32, f32)) -> f32 {
+    (w / need.0).min(h / need.1).clamp(0.3, 1.0)
+}
+
 /// 뷰 크기에 맞는 `(테마에 곱할 정수 배율, 그린 뒤 줄이는 배율)`.
 ///
 /// 렌더러가 텍스처를 최근접으로 읽어 소수 배율은 글자가 깨진다 — 키우는 것은 정수 배율로 글자를 다시
@@ -317,13 +448,14 @@ fn list_rows(widgets: &[Widget], source: &str) -> Option<usize> {
 #[must_use]
 pub fn fit(w: f32, h: f32) -> (u32, f32) {
     let up = (w / 1920.0).min(h / 1080.0).round().max(1.0);
-    let down = (w / 680.0).min(h / 580.0).clamp(0.3, 1.0);
-    (up as u32, down)
+    (up as u32, shrink(w, h, (680.0, 580.0)))
 }
 
 /// 게임 UI — 화면 스택과 그 재료.
 #[derive(Debug)]
 pub struct GameUi {
+    /// 비전투(3인칭 대기실) — 전투 화면에서 조준점과 무기 칸을 뺀다.
+    calm: bool,
     ui: Ui,
     catalog: Catalog,
     screens: BTreeMap<String, Screen>,
@@ -356,6 +488,7 @@ impl GameUi {
             screens: a.screens,
             pending: a.images,
             textures: BTreeMap::new(),
+            calm: false,
             reticle: Reticle::of(settings),
             glyphs_failed: false,
             cost: (0, 0.0),
@@ -391,6 +524,19 @@ impl GameUi {
         }
     }
 
+    /// 전리품에 나올 수 있는 글자를 미리 넣는다.
+    pub fn note_loot(&mut self, table: &LootTable) {
+        self.ui
+            .note_text("0123456789.%×/— 화염빙결전격맹독일반고급희귀영웅전설즉발산탄투사체폭발무한 획득 보관함으로 교체 처치 경험치 레벨 달성 진입 Lv.");
+        for r in &table.parts.parts {
+            self.ui.note_text(&r.name);
+            self.ui.note_text("단계");
+        }
+        for t in table.options.texts() {
+            self.ui.note_text(t);
+        }
+    }
+
     /// 맵에 적힌 글자를 미리 글자판에 넣는다.
     pub fn note_place(&mut self, place: &crate::sim::Place) {
         self.ui
@@ -411,6 +557,11 @@ impl GameUi {
     fn styled(&self, id: &str) -> Option<Screen> {
         let mut screen = self.screens.get(id)?.clone();
         self.reticle.paint(&mut screen.widgets);
+        if self.calm && id == "hud" {
+            screen
+                .widgets
+                .retain(|w| !COMBAT_WIDGETS.contains(&w.id.as_str()));
+        }
         Some(screen)
     }
 
@@ -420,6 +571,14 @@ impl GameUi {
             if let Some(screen) = self.styled(&id) {
                 self.ui.replace_screen(&id, screen);
             }
+        }
+    }
+
+    /// 비전투인지 알린다 (바뀌었을 때만 열린 화면을 고친다).
+    pub fn set_calm(&mut self, calm: bool) {
+        if calm != self.calm {
+            self.calm = calm;
+            self.refresh_open();
         }
     }
 
@@ -445,6 +604,21 @@ impl GameUi {
     pub fn show_only(&mut self, id: &str) {
         self.ui.clear();
         self.open(id);
+    }
+
+    /// 보관함·부품·조합 화면이 열려 있다.
+    #[must_use]
+    pub fn browsing(&self) -> bool {
+        crate::armory::SCREENS.iter().any(|s| self.is_open(s))
+    }
+
+    /// 이미 열려 있는 화면이면 그 위의 것을 닫고 돌아간다.
+    pub fn back_to(&mut self, id: &str) -> bool {
+        let open = self.is_open(id);
+        while open && self.top() != Some(id) {
+            self.close_top();
+        }
+        open
     }
 
     pub fn close_top(&mut self) {
@@ -547,7 +721,11 @@ impl GameUi {
         dt: f32,
         out: &mut Vec<RenderCommand>,
     ) -> Vec<Command> {
-        let shrink = fit(view.0, view.1).1;
+        let mut shrink = fit(view.0, view.1).1;
+        if self.browsing() {
+            // 보관함 화면은 1240 × 680 까지 쓴다
+            shrink = shrink.min(self::shrink(view.0, view.1, (1240.0, 680.0)));
+        }
         input.cursor = input.cursor.map(|c| c / shrink);
         let from = out.len();
         let started = Instant::now();
@@ -615,6 +793,133 @@ pub struct Source<'a> {
     pub scoped: bool,
     /// [`GameUi::hud_rows`].
     pub rows: (usize, usize),
+    /// 가진 무기와 보관함 화면에서 고른 것. 전리품이 없는 게임이면 `None`.
+    pub armory: Option<(&'a Arsenal, &'a Armory)>,
+    /// 보관함 화면이 열려 있다.
+    pub browsing: bool,
+}
+
+pub fn image(name: &str) -> Value {
+    Value::Text(format!("{UI_DIR}/{IMAGES_SUBDIR}/{name}.png"))
+}
+
+/// 무기 모델에 맞는 그림의 이름 — 없으면 빈 그림.
+#[must_use]
+pub fn picture(model: &str) -> &'static str {
+    let tail = model.strip_prefix("weapon_").unwrap_or("?");
+    GAME_IMAGES
+        .iter()
+        .map(|(n, _)| *n)
+        .find(|n| n.strip_prefix("wp_") == Some(tail))
+        .unwrap_or("blank")
+}
+
+/// 무기 카드 한 장. `than` 과 견줘 나아졌는지 표시한다.
+#[must_use]
+pub fn card(
+    w: &WeaponSpec,
+    than: Option<&WeaponSpec>,
+    table: Option<&LootTable>,
+    might: f32,
+) -> Row {
+    // 카드의 피해는 지금 레벨로 실제 들어가는 값
+    let damage = (w.damage as f32 * might).round() as u32;
+    let text = |v: &str| Value::Text(v.to_owned());
+    let mark = |better: &dyn Fn(&WeaponSpec) -> f32| {
+        image(match than.map(better) {
+            None => "mark_none",
+            Some(d) if d > 1e-3 => "mark_up",
+            Some(d) if d < -1e-3 => "mark_down",
+            Some(_) => "mark_same",
+        })
+    };
+    let total = |w: &WeaponSpec| (w.damage * w.pellets) as f32;
+    // 탄창이 없으면 끝없이 쏜다
+    let load = |w: &WeaponSpec| match w.magazine {
+        0 => f32::MAX,
+        n => n as f32,
+    };
+    let mut row: Row = [
+        ("name", text(&w.name)),
+        ("rarity", text(w.rarity.label())),
+        ("rarity_strip", image(w.rarity.strip())),
+        ("icon", image(picture(&w.model))),
+        (
+            "mode",
+            text(match crate::loot::mode(w) {
+                "explosive" => "폭발",
+                "projectile" => "투사체",
+                "pellet" => "산탄",
+                _ => "즉발",
+            }),
+        ),
+        (
+            "element",
+            // 「두 얼굴」은 두 속성을 함께
+            Value::Text(match table.and_then(|t| t.gear(w).second) {
+                Some(e) => format!("{}/{}", w.element.label(), e.label()),
+                None => w.element.label().to_owned(),
+            }),
+        ),
+        ("element_icon", image(w.element.icon())),
+        (
+            "damage",
+            Value::Text(match w.pellets {
+                1 => damage.to_string(),
+                n => format!("{damage} × {n}"),
+            }),
+        ),
+        ("damage_mark", mark(&|o| total(w) - total(o))),
+        ("rate", Value::Text(format!("{:.1} /초", w.fire_rate))),
+        ("rate_mark", mark(&|o| w.fire_rate - o.fire_rate)),
+        (
+            "magazine",
+            Value::Text(match w.magazine {
+                0 => String::from("무한"),
+                n => n.to_string(),
+            }),
+        ),
+        ("magazine_mark", mark(&|o| load(w) - load(o))),
+        ("reload", Value::Text(format!("{:.1}초", w.reload_seconds))),
+        (
+            "reload_mark",
+            mark(&|o| o.reload_seconds - w.reload_seconds),
+        ),
+        ("signature", text("")),
+        ("signature_on", Value::Bool(false)),
+        (
+            "parts_text",
+            match table {
+                Some(t) if !t.parts.parts.is_empty() => {
+                    Value::Text(format!("부품 {} / 4", w.tune.fitted))
+                }
+                _ => text(""),
+            },
+        ),
+        ("locked", Value::Bool(false)),
+        ("equipped", Value::Bool(than.is_none())),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+    let mut n = 0;
+    for (line, tier) in table.map_or_else(Vec::new, |t| t.options.lines(w)) {
+        if tier == "signature" {
+            row.insert(String::from("signature"), Value::Text(line));
+            row.insert(String::from("signature_on"), Value::Bool(true));
+        } else if n < 3 {
+            n += 1;
+            row.insert(format!("opt{n}"), Value::Text(line));
+            row.insert(format!("opt{n}_on"), Value::Bool(true));
+            row.insert(format!("opt{n}_twist"), Value::Bool(tier == "twist"));
+        }
+    }
+    for k in n + 1..=3 {
+        row.insert(format!("opt{k}"), text(""));
+        row.insert(format!("opt{k}_on"), Value::Bool(false));
+        row.insert(format!("opt{k}_twist"), Value::Bool(false));
+    }
+    row
 }
 
 /// 카탈로그의 값·목록을 채운다.
@@ -635,19 +940,125 @@ pub fn values(s: &Source<'_>) -> ValueMap {
         Value::ratio(health as f32 / p.max_health.max(1) as f32),
     );
     // 아직 게임에 없는 것들
-    for (name, v) in [
-        ("shield", 0),
-        ("max_shield", 0),
-        ("level", 1),
-        ("credits", 0),
-    ] {
+    for (name, v) in [("shield", 0), ("max_shield", 0), ("credits", 0)] {
         m.set(name, Value::Int(v));
     }
     m.set("shield_ratio", Value::ratio(0.0));
-    m.set("xp_ratio", Value::ratio(0.0));
-    m.set("weapon_rarity", text("일반"));
+    let rank = w.rank.unwrap_or_default();
+    m.set("level", Value::Int(i64::from(rank.level)));
+    m.set("xp_ratio", Value::ratio(rank.ratio()));
+    let rarity = w.weapon().map_or(Rarity::Common, |wp| wp.rarity);
+    m.set("weapon_rarity", text(rarity.label()));
+    m.set("weapon_rarity_strip", image(rarity.strip()));
+    m.set("level_up_show", Value::Bool(w.just_ranked()));
+    m.set(
+        "level_up_text",
+        text("모든 무기의 피해와 최대 체력이 5% 올랐습니다 · 체력 회복"),
+    );
 
     let weapon = w.weapon();
+    // 무기 화면의 값 (이름은 `WEAPON_UI_REQUIREMENTS.md`)
+    let drop = w
+        .pickup()
+        .filter(|_| !s.browsing)
+        .and_then(|i| w.drops.get(i));
+    m.set("pickup_show", Value::Bool(drop.is_some()));
+    m.set(
+        "pickup_full",
+        Value::Bool(s.armory.is_some_and(|(a, _)| a.stash_full())),
+    );
+    let table = w.loot.as_deref();
+    let cards = |c: Option<Row>| c.into_iter().collect::<Vec<Row>>();
+    m.set_list(
+        "card_new",
+        cards(drop.map(|d| card(&d.weapon, weapon, table, w.might()))),
+    );
+    m.set_list(
+        "card_mine",
+        cards(drop.and(weapon).map(|wp| card(wp, None, table, w.might()))),
+    );
+    let element = weapon.map_or(Element::Physical, |wp| wp.element);
+    m.set("weapon_element", text(element.label()));
+    m.set("weapon_element_icon", image(element.icon()));
+    let statuses = |e: Option<&Enemy>| -> Vec<Row> {
+        e.into_iter()
+            .flat_map(|e| &e.afflict.statuses)
+            .map(|s| {
+                [
+                    ("name", text(s.element.status())),
+                    ("icon", image(s.element.icon())),
+                    (
+                        "time_ratio",
+                        Value::ratio(s.left / s.element.status_seconds().max(1e-3)),
+                    ),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect()
+            })
+            .collect()
+    };
+    let shield = |e: &Enemy| e.shield / e.max_shield.max(1.0);
+    let target = w.focus();
+    // 보스는 제 판이 따로 있다 — 같은 체력을 두 번 보이지 않는다
+    let bossy = target.is_some_and(Enemy::boss) && w.boss().is_some();
+    m.set("has_target", Value::Bool(target.is_some() && !bossy));
+    // 지역 레벨이 있는 게임은 이름 앞에 붙인다
+    let named = |e: &Enemy| {
+        Value::Text(match w.rank {
+            Some(_) => format!("Lv.{} {}", e.level, e.name),
+            None => e.name.clone(),
+        })
+    };
+    m.set("target_name", target.map_or(text(""), named));
+    m.set(
+        "target_kind",
+        text(target.map_or("", |e| if e.organic { "생체류" } else { "기계류" })),
+    );
+    m.set(
+        "target_health_ratio",
+        Value::ratio(target.map_or(0.0, Enemy::health_ratio)),
+    );
+    m.set(
+        "target_has_shield",
+        Value::Bool(target.is_some_and(|e| e.max_shield > 0.0)),
+    );
+    m.set(
+        "target_shield_ratio",
+        Value::ratio(target.map_or(0.0, shield)),
+    );
+    let building = target.and_then(Enemy::building);
+    m.set("target_building", Value::Bool(building.is_some()));
+    m.set(
+        "target_build_icon",
+        image(building.map_or(element, |b| b.0).icon()),
+    );
+    m.set(
+        "target_build_ratio",
+        Value::ratio(building.map_or(0.0, |b| b.1)),
+    );
+    m.set_list("target_status", statuses(target));
+    let reaction = w.reaction();
+    m.set("reaction_show", Value::Bool(reaction.is_some()));
+    m.set("reaction_name", text(reaction.map_or("", Reaction::label)));
+    m.set(
+        "reaction_icon",
+        image(reaction.unwrap_or(Reaction::Explosion).icon()),
+    );
+    let boss = w.boss();
+    m.set("has_boss", Value::Bool(boss.is_some()));
+    m.set("boss_name", boss.map_or(text(""), named));
+    m.set(
+        "boss_health_ratio",
+        Value::ratio(boss.map_or(0.0, Enemy::health_ratio)),
+    );
+    m.set(
+        "boss_has_shield",
+        Value::Bool(boss.is_some_and(|e| e.max_shield > 0.0)),
+    );
+    m.set("boss_shield_ratio", Value::ratio(boss.map_or(0.0, shield)));
+    m.set_list("boss_status", statuses(boss));
+
     let magazine = weapon.map_or(0, |wp| wp.magazine);
     let ammo = |i: usize| p.ammo.get(i).copied().unwrap_or(0);
     let reloading = p.reload > 0.0;
@@ -685,7 +1096,11 @@ pub fn values(s: &Source<'_>) -> ValueMap {
     m.set("time_left", float(time_left));
     m.set("distance_left", float(distance));
     m.set("hit_marker", Value::Bool(p.hit_marker > 0.0));
-    m.set("hurt_ratio", Value::ratio(p.hurt / crate::sim::HURT_TIME));
+    // 화면 전체는 옅게만 — 진하면 어느 쪽에서 맞았는지(`app::draw_threats`)가 묻힌다
+    m.set(
+        "hurt_ratio",
+        Value::ratio(p.hurt / crate::sim::HURT_TIME * 0.25),
+    );
     m.set("aim_ratio", Value::ratio(p.aim));
     m.set("scoped", Value::Bool(s.scoped));
     m.set(
@@ -738,12 +1153,13 @@ pub fn values(s: &Source<'_>) -> ValueMap {
                 ("selected", Value::Bool(i == p.weapon)),
                 ("ammo", Value::Int(i64::from(ammo(i)))),
                 ("magazine", Value::Int(i64::from(wp.magazine))),
+                ("element_icon", image(wp.element.icon())),
+                ("rarity_strip", image(wp.rarity.strip())),
             ])
         })
         .collect();
     let weapons = arsenal.iter().skip(first).take(s.rows.0).cloned().collect();
     m.set_list("weapons", weapons);
-    m.set_list("arsenal", arsenal);
     let missions = w
         .place
         .missions
@@ -770,6 +1186,9 @@ pub fn values(s: &Source<'_>) -> ValueMap {
         })
         .collect();
     m.set_list("log", log);
+    if let (true, Some((a, view)), Some(table)) = (s.browsing, s.armory, table) {
+        view.fill(&mut m, a, table, p.weapon, w.might());
+    }
     m
 }
 
@@ -805,6 +1224,8 @@ mod tests {
             playing: true,
             scoped: false,
             rows,
+            armory: None,
+            browsing: false,
         }
     }
 
@@ -843,7 +1264,29 @@ mod tests {
             name: String::from("황무지"),
             detail: String::from("384 × 384m"),
         });
-        let m = values(&source(&world, &settings, ui.hud_rows()));
+        // 앞에 상태가 걸린 보스와 떨어진 무기를 둔다 — 목록마다 한 줄은 있게
+        let table = crate::loot::tests::table();
+        let item = table.roll(Rarity::Legendary, &mut || 0.5);
+        let mut arsenal = Arsenal::new(&table);
+        arsenal.add_part(table.parts.by_number(1).unwrap(), 1);
+        let mut view = Armory::default();
+        view.open(&arsenal, 0);
+        world.loot = Some(std::sync::Arc::new(table));
+        let ahead = world.player.pos + world.player.forward() * 2.0;
+        world.add_drop(item, ahead);
+        let e = &mut world.enemies[0];
+        e.grow_for_test(1500);
+        e.pos = world.player.pos + world.player.forward() * 4.0;
+        e.alert = true;
+        e.afflict.statuses.push(crate::sim::element::Status::new(
+            Element::Fire,
+            &crate::options::Gear::default(),
+        ));
+        // 전투 화면의 값에 보관함 화면의 값을 더하면 카탈로그가 다 찬다
+        let mut from = source(&world, &settings, ui.hud_rows());
+        from.armory = Some((&arsenal, &view));
+        from.browsing = true;
+        let m = values(&from);
         for def in &ui.catalog.values {
             let v = m.value(&def.name).unwrap_or_else(|| panic!("{}", def.name));
             assert!(v.matches_type(def.ty), "{}", def.name);
@@ -919,6 +1362,48 @@ mod tests {
             assert!(ui.wants_pause() && ui.wants_cursor());
             assert_eq!(click(&mut ui, &m, widget), [want], "{widget}");
         }
+    }
+
+    #[test]
+    fn the_armory_screens_answer_clicks() {
+        let (mut ui, mut world, settings) = ui();
+        let table = crate::loot::tests::table();
+        let mut arsenal = Arsenal::new(&table);
+        let part = table.parts.by_number(1).unwrap();
+        arsenal.add_part(part.clone(), 3);
+        arsenal.materials = 60;
+        let mut view = Armory::default();
+        view.open(&arsenal, 1);
+        assert_eq!(view.picked, arsenal.equipped[1].uid);
+        view.part = Some(part);
+        view.preset = Some(0);
+        world.loot = Some(std::sync::Arc::new(table));
+        for (screen, widget, want) in [
+            ("inventory", "btn_inv_mod", Act::OpenMod),
+            ("inventory", "btn_inv_lock", Act::Lock),
+            ("weapon_mod", "btn_fuse_parts", Act::Fuse),
+            ("weapon_mod", "btn_craft_part", Act::Craft),
+            ("dismantle", "btn_dismantle_confirm", Act::Dismantle),
+        ] {
+            ui.show_only("hud");
+            ui.open(screen);
+            assert!(ui.browsing() && ui.wants_cursor() && !ui.wants_pause());
+            let mut from = source(&world, &settings, ui.hud_rows());
+            from.armory = Some((&arsenal, &view));
+            from.browsing = true;
+            let m = values(&from);
+            assert_eq!(
+                click(&mut ui, &m, widget),
+                [Command::Armory(want)],
+                "{widget}"
+            );
+        }
+        // 부품 → 보관함 단추는 화면을 쌓지 않고 돌아간다
+        ui.show_only("hud");
+        ui.open("inventory");
+        ui.open("weapon_mod");
+        assert!(ui.back_to("inventory") && !ui.back_to("loadout"));
+        assert_eq!(ui.ui.stack_ids(), ["hud", "inventory"]);
     }
 
     #[test]

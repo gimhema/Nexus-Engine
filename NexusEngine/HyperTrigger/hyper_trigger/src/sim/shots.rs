@@ -8,8 +8,12 @@
 //! | 폭발 | 몸까지의 거리로 줄어들고 벽 뒤는 막힌다. 자기 폭발은 덜 아프고 밀려난다(로켓 점프) |
 //! | 상한 | 탄 [`MAX_PROJECTILES`] · 맞은 자리 [`MAX_IMPACTS`] · 자국 [`MAX_MARKS`] — 넘치면 오래된 것부터 없앤다 |
 
-use super::{Aabb, GRAVITY, PLAYER_HALF, PLAYER_HEIGHT, State, World, next_u64};
-use crate::spec::ShotSpec;
+use super::element::{Hit, Source};
+use super::gear::Gun;
+use super::{
+    Aabb, GRAVITY, PLAYER_HALF, PLAYER_HEIGHT, State, TRACER_LIFE, Tracer, World, next_u64,
+};
+use crate::spec::{ShotSpec, WeaponSpec};
 use nexus_core::Vec3;
 
 pub const MAX_PROJECTILES: usize = 128;
@@ -45,6 +49,10 @@ pub struct Projectile {
     pub(super) bounces: u32,
     /// 쏜 적 — 플레이어가 쐈으면 `None`.
     pub(super) owner: Option<usize>,
+    /// 플레이어의 탄이면 쏜 무기.
+    pub(super) gun: Option<Gun>,
+    /// 이미 뚫고 지나온 적.
+    passed: Vec<usize>,
 }
 
 /// 맞은 것의 종류 — 이펙트 모양이 다르다.
@@ -54,8 +62,13 @@ pub enum ImpactKind {
     Wall,
     /// 적 — 큰 불똥.
     Enemy,
+    /// 적의 머리 — 더 크고 흰 불똥.
+    Crit,
     /// 폭발 (반경 m).
     Blast(f32),
+    /// 전자전 자기장 · 방사능 (반경 m).
+    Emp(f32),
+    Radiation(f32),
 }
 
 impl ImpactKind {
@@ -64,8 +77,9 @@ impl ImpactKind {
     pub fn life(self) -> f32 {
         match self {
             Self::Wall => 0.35,
-            Self::Enemy => 0.3,
+            Self::Enemy | Self::Crit => 0.3,
             Self::Blast(_) => 0.6,
+            Self::Emp(_) | Self::Radiation(_) => 0.75,
         }
     }
 }
@@ -142,6 +156,7 @@ impl World {
         shot: &ShotSpec,
         (damage, range): (u32, f32),
         owner: Option<usize>,
+        gun: Option<Gun>,
     ) {
         self.projectiles.push(Projectile {
             pos: from,
@@ -154,8 +169,68 @@ impl World {
             left: range,
             bounces: shot.bounces,
             owner,
+            gun,
+            passed: Vec::new(),
         });
         keep_newest(&mut self.projectiles, MAX_PROJECTILES);
+    }
+
+    /// 즉발 한 발 — 적을 뚫고 벽에서 튕기며 끝까지 따라간다. 적을 맞혔으면 `true`.
+    pub(super) fn shoot(
+        &mut self,
+        (eye, muzzle): (Vec3, Vec3),
+        mut dir: Vec3,
+        w: &WeaponSpec,
+        mut gun: Gun,
+    ) -> bool {
+        let (mut from, mut seen, mut left) = (eye, muzzle, w.range);
+        let mut damage = w.damage as f32;
+        let mut passed = Vec::new();
+        loop {
+            let (t, target) = self.trace(from, dir, left, &passed);
+            let end = from + dir * t;
+            self.tracers.push(Tracer {
+                from: seen,
+                to: end,
+                life: TRACER_LIFE,
+                mine: from == eye,
+                color: gun.element.color(),
+                shooter: None,
+            });
+            left -= t;
+            if let Some(i) = target {
+                let head = self.enemies[i].head().ray(from, dir).is_some();
+                let kind = self.strike(i, gun.hit(damage, from, head));
+                self.add_impact(end, -dir, kind);
+                passed.push(i);
+                self.after_hit(&mut gun, i, end, damage);
+                let Some(k) = gun.pierce() else { break };
+                damage *= k;
+                from = end;
+            } else {
+                let Some((_, normal)) = self.wall_on(end - dir * 0.05, dir, 0.1) else {
+                    break;
+                };
+                self.hit_wall(end, normal);
+                self.burst(&mut gun, end, normal);
+                if let Some((exit, k)) = self.through_wall(&mut gun, end, dir) {
+                    damage *= k;
+                    from = exit;
+                } else if let Some(k) = gun.bounce() {
+                    damage *= k;
+                    from = end + normal * 0.02;
+                    dir = self.bounce_dir(&gun, from, dir, normal, &passed);
+                } else {
+                    break;
+                }
+            }
+            seen = from;
+            if left <= 0.1 {
+                break;
+            }
+        }
+        self.link(&gun, &passed);
+        !passed.is_empty()
     }
 
     /// 화면 효과의 나이를 먹인다 — 판이 끝난 뒤에도 돈다.
@@ -186,6 +261,7 @@ impl World {
     pub(super) fn hit_wall(&mut self, pos: Vec3, normal: Vec3) {
         self.add_impact(pos, normal, ImpactKind::Wall);
         self.add_mark(pos, normal, 0.16);
+        self.sound_at(super::SoundEvent::ImpactWall, pos);
     }
 
     fn add_mark(&mut self, pos: Vec3, normal: Vec3, size: f32) {
@@ -245,11 +321,24 @@ impl World {
                 .enemies
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.alive())
+                .filter(|(i, e)| e.alive() && !p.passed.contains(i))
                 .filter_map(|(i, e)| body(e.bounds()).map(|t| (t, i)))
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             if let Some((t, i)) = target {
                 self.land(p, p.pos + dir * t, -dir, Some(i));
+                // 터지지 않는 탄은 뚫고 지나간다
+                p.passed.push(i);
+                if let Some(g) = p.gun {
+                    self.link(&g, &p.passed);
+                }
+                if p.shot.blast_radius <= 0.0
+                    && let Some(k) = p.gun.as_mut().and_then(Gun::pierce)
+                {
+                    p.damage = (p.damage as f32 * k).round() as i32;
+                    p.pos += dir * t;
+                    p.left -= t;
+                    return true;
+                }
                 return false;
             }
         } else if self.player.dodge <= 0.0
@@ -261,13 +350,41 @@ impl World {
         p.left -= reach;
         if let Some((t, normal)) = wall {
             let at = p.pos + dir * t;
-            if p.bounces == 0 {
+            let explosive = p.shot.blast_radius > 0.0;
+            if !explosive
+                && let Some(mut g) = p.gun
+                && let Some((exit, k)) = self.through_wall(&mut g, at, dir)
+            {
+                p.gun = Some(g);
+                self.hit_wall(at, normal);
+                p.damage = (p.damage as f32 * k).round() as i32;
+                p.pos = exit;
+                return true;
+            }
+            // 제 힘으로 튕기는 탄(유탄)은 느려지고, 옵션으로 튕기는 곧은 탄은 속도를 잃지 않는다
+            let own = p.bounces > 0;
+            let k = if own {
+                p.bounces -= 1;
+                self.sound_at(super::SoundEvent::GrenadeBounce, p.pos);
+                p.gun.map_or(1.0, |g| g.growth())
+            } else if let Some(k) = p.gun.as_mut().and_then(Gun::bounce) {
+                k
+            } else {
                 self.land(p, at, normal, None);
                 return false;
-            }
-            p.bounces -= 1;
+            };
+            p.damage = (p.damage as f32 * k).round() as i32;
             p.pos = at + normal * 0.02;
-            p.vel = (p.vel - normal * (2.0 * p.vel.dot(normal))) * BOUNCE;
+            let speed = p.vel.length()
+                * if own || p.shot.gravity > 0.0 {
+                    BOUNCE
+                } else {
+                    1.0
+                };
+            p.vel = match &p.gun {
+                Some(g) => self.bounce_dir(g, p.pos, dir, normal, &p.passed),
+                None => dir - normal * (2.0 * dir.dot(normal)),
+            } * speed;
             return true;
         }
         p.pos += dir * step;
@@ -275,6 +392,8 @@ impl World {
             // 사거리 끝 — 터지는 탄은 그 자리에서 터진다
             if p.shot.blast_radius > 0.0 {
                 self.land(p, p.pos, Vec3::Z, None);
+            } else if let Some(g) = &p.gun {
+                self.volley_over(g);
             }
             return false;
         }
@@ -282,25 +401,46 @@ impl World {
     }
 
     /// 탄이 닿았다. `direct` = 바로 맞은 적 (적 탄이면 값과 상관없이 플레이어).
-    fn land(&mut self, p: &Projectile, at: Vec3, normal: Vec3, direct: Option<usize>) {
+    fn land(&mut self, p: &mut Projectile, at: Vec3, normal: Vec3, direct: Option<usize>) {
         if p.shot.blast_radius > 0.0 {
             self.explode(p, at + normal * 0.05, normal, direct);
+            if let (Some(g), Some(i), None) = (p.gun.as_mut(), direct, p.owner) {
+                self.after_hit(g, i, at + normal * 0.1, p.damage as f32);
+            }
             return;
         }
         match (direct, p.owner) {
             (Some(i), None) => {
-                self.hurt_enemy(i, p.damage);
+                let from = at - p.vel;
+                let dir = p.vel.normalize_or(Vec3::X);
+                let head = self.enemies[i]
+                    .head()
+                    .grown(p.shot.size)
+                    .ray(at - dir * 0.1, dir)
+                    .is_some();
+                let kind = self.strike(i, p.hit(p.damage as f32, from, head));
                 self.player.hit_marker = 0.12;
-                self.add_impact(at, normal, ImpactKind::Enemy);
+                self.add_impact(at, normal, kind);
+                if let Some(g) = p.gun.as_mut() {
+                    self.after_hit(g, i, at, p.damage as f32);
+                    self.volley_over(g);
+                }
             }
-            (Some(_), Some(i)) => self.hurt_player(p.damage, Some(i)),
-            (None, _) => self.hit_wall(at, normal),
+            (Some(_), Some(i)) => self.hurt_player(p.damage, Some(i), at),
+            (None, _) => {
+                self.hit_wall(at, normal);
+                if let Some(g) = p.gun.as_mut() {
+                    self.burst(g, at, normal);
+                    self.volley_over(g);
+                }
+            }
         }
     }
 
     fn explode(&mut self, p: &Projectile, at: Vec3, normal: Vec3, direct: Option<usize>) {
         let radius = p.shot.blast_radius;
         self.add_impact(at, normal, ImpactKind::Blast(radius));
+        self.sound_at(super::SoundEvent::ExplosionHeavy, at);
         if let Some((t, n)) = self.wall_on(at, -normal, 0.2) {
             self.add_mark(at - normal * t, n, radius * 0.9);
         }
@@ -319,7 +459,7 @@ impl World {
                     continue;
                 }
                 if let Some(k) = power(self, self.enemies[i].bounds(), direct == Some(i)) {
-                    self.hurt_enemy(i, (p.damage as f32 * k).round() as i32);
+                    self.strike(i, p.hit((p.damage as f32 * k).round(), at, false));
                     self.player.hit_marker = 0.12;
                 }
             }
@@ -339,34 +479,36 @@ impl World {
                 pl.on_ground = false; // 땅에서는 걸음이 속도를 덮어쓴다 — 떠야 밀려난다
             }
             let scale = if mine { SELF_DAMAGE } else { 1.0 };
-            self.hurt_player((p.damage as f32 * k * scale).round() as i32, p.owner);
+            self.hurt_player((p.damage as f32 * k * scale).round() as i32, p.owner, at);
         }
     }
 
-    pub(super) fn hurt_enemy(&mut self, i: usize, damage: i32) {
-        let now = self.time;
-        let e = &mut self.enemies[i];
-        e.health -= damage;
-        e.flash = 0.08;
-        e.hit_at = now;
-        if !e.alert {
-            e.alert = true;
-            e.alerted_at = now;
-        }
-        // 산탄 여러 알이 같은 tick 에 맞아도 처치는 한 번
-        if e.health <= 0 && e.died_at.is_none() {
-            e.died_at = Some(now);
-            let line = format!("{} 처치", e.name);
-            self.say(line);
-        }
-    }
-
-    /// 플레이어가 다쳤다 — `by` 는 쏜 적 (`None` = 자기 폭발).
-    pub(super) fn hurt_player(&mut self, damage: i32, by: Option<usize>) {
+    /// 플레이어가 다쳤다 — `by` 는 쏜 적 (`None` = 자기 폭발), `at` 은 쏜 적을 모를 때의 방향.
+    pub(super) fn hurt_player(&mut self, damage: i32, by: Option<usize>, at: Vec3) {
+        // 날아오는 탄은 맞은 자리가 아니라 쏜 적을 가리킨다
+        let from = by
+            .and_then(|i| self.enemies.get(i))
+            .map_or(at, |e| e.bounds().center());
         let p = &mut self.player;
+        let weight = damage.max(0) as f32 / p.max_health.max(1) as f32;
+        let old = p.threats.iter().position(|t| t.by == by);
+        let before = old.map_or(0.0, |i| {
+            let t = p.threats.remove(i);
+            t.weight * (1.0 - t.age / super::THREAT_TIME).max(0.0)
+        });
+        if p.threats.len() >= super::MAX_THREATS {
+            p.threats.remove(0);
+        }
+        p.threats.push(super::Threat {
+            by,
+            from,
+            weight: weight + before,
+            age: 0.0,
+        });
         p.health -= damage;
         p.hurt = super::HURT_TIME;
-        if p.health <= 0 && self.state == State::Playing {
+        let died = p.health <= 0 && self.state == State::Playing;
+        if died {
             p.health = 0;
             self.state = State::Lost;
             let line = match by.and_then(|i| self.enemies.get(i)) {
@@ -374,6 +516,24 @@ impl World {
                 None => String::from("자기 폭발에 쓰러졌다"),
             };
             self.say(line);
+            self.sound(super::SoundEvent::PlayerDeath);
+            self.sound(super::SoundEvent::Defeat);
+        } else {
+            self.sound(super::SoundEvent::PlayerHurt);
+        }
+    }
+}
+
+impl Projectile {
+    fn hit(&self, damage: f32, from: Vec3, head: bool) -> Hit {
+        match &self.gun {
+            Some(g) => g.hit(damage, from, head),
+            None => Hit {
+                damage,
+                from,
+                head,
+                source: Source::Reaction,
+            },
         }
     }
 }
@@ -388,6 +548,7 @@ impl super::Player {
 mod tests {
     use super::super::Controls;
     use super::*;
+    use crate::options::Gear;
     use crate::spec::{BlockSpec, EnemySpec, GameSpec};
 
     const DT: f32 = 1.0 / 60.0;
@@ -398,6 +559,7 @@ mod tests {
             center: [0.0, 0.0, -0.5],
             size: [200.0, 200.0, 1.0],
             color: [0.5; 3],
+            texture: String::new(),
         }];
         spec.enemies.clear();
         spec.player.spawn = [0.0; 3];
@@ -407,6 +569,7 @@ mod tests {
         w.fire_rate = 0.5;
         w.spread_deg = 0.0;
         w.pellets = 1;
+        w.element = crate::spec::Element::Physical;
         w.shot = shot;
         spec
     }
@@ -421,11 +584,104 @@ mod tests {
         }
     }
 
+    /// 눈높이로 쏘면 머리가 아니라 가슴에 맞는 키.
+    fn tall(x: f32) -> EnemySpec {
+        EnemySpec {
+            height: 2.4,
+            ..target([x, 0.0, 0.0])
+        }
+    }
+
+    /// 앞에 셋이 줄지어 선 곳에서 한 발.
+    fn line_up(shot: ShotSpec, gear: Gear) -> World {
+        let mut spec = arena(shot);
+        spec.enemies = vec![tall(5.0), tall(8.0), tall(11.0)];
+        let mut w = World::from_spec(&spec, 1);
+        w.gear[0] = gear;
+        w.step(DT, &fire());
+        for _ in 0..60 {
+            w.step(DT, &Controls::default());
+        }
+        w
+    }
+
+    #[test]
+    fn piercing_goes_through_with_less_damage() {
+        let gear = Gear {
+            pierce: (1, 0.2),
+            ..Gear::default()
+        };
+        for shot in [ShotSpec::hitscan(), ShotSpec::bolt(40.0)] {
+            let w = line_up(shot, gear);
+            let hp: Vec<i32> = w.enemies.iter().map(|e| e.health).collect();
+            assert_eq!(hp, [50, 60, 100]);
+        }
+        let w = line_up(ShotSpec::hitscan(), Gear::default());
+        assert_eq!(w.enemies[1].health, 100);
+    }
+
+    /// 비스듬한 벽에서 튕긴 탄이 옆의 적을 맞힌다.
+    #[test]
+    fn a_ricochet_hits_around_the_corner() {
+        for shot in [ShotSpec::hitscan(), ShotSpec::bolt(40.0)] {
+            for bounce in [0, 1] {
+                let mut spec = arena(shot.clone());
+                spec.player.yaw_deg = 45.0;
+                spec.blocks.push(wall(8.0, 1.0));
+                spec.blocks[1].size[1] = 60.0;
+                // x = 7.5 에서 튕겨 (7.5 - d, 7.5 + d) 로
+                spec.enemies.push(EnemySpec {
+                    pos: [3.5, 11.5, 0.0],
+                    ..tall(0.0)
+                });
+                let mut w = World::from_spec(&spec, 1);
+                w.gear[0].bounce = (bounce, 0.6);
+                w.step(DT, &fire());
+                for _ in 0..60 {
+                    w.step(DT, &Controls::default());
+                }
+                let want = if bounce == 1 { 70 } else { 100 };
+                assert_eq!(w.enemies[0].health, want);
+            }
+        }
+    }
+
+    #[test]
+    fn multishot_and_kill_refill_work_from_the_trigger() {
+        let gear = Gear {
+            extra: (1.0, 1),
+            refill: 0.5,
+            ..Gear::default()
+        };
+        let mut spec = arena(ShotSpec::hitscan());
+        spec.weapons[0].magazine = 10;
+        spec.weapons[0].fire_rate = 20.0;
+        spec.enemies.push(EnemySpec {
+            health: 1000,
+            ..tall(4.0)
+        });
+        let mut w = World::from_spec(&spec, 1);
+        w.gear[0] = gear;
+        w.step(DT, &fire());
+        assert_eq!(w.enemies[0].health, 900, "두 발");
+        assert_eq!(w.player.ammo[0], 9, "탄은 한 발만 쓴다");
+        for _ in 0..20 {
+            w.step(DT, &fire());
+        }
+        w.enemies[0].health = 10;
+        let left = w.player.ammo[0];
+        while w.enemies[0].alive() {
+            w.step(DT, &fire());
+        }
+        assert_eq!(w.player.ammo[0], (left - 1 + 5).min(10));
+    }
+
     fn wall(x: f32, thick: f32) -> BlockSpec {
         BlockSpec {
             center: [x, 0.0, 2.0],
             size: [thick, 10.0, 4.0],
             color: [0.5; 3],
+            texture: String::new(),
         }
     }
 
@@ -439,7 +695,7 @@ mod tests {
     #[test]
     fn a_projectile_takes_time_and_then_hits() {
         let mut spec = arena(ShotSpec::bolt(20.0));
-        spec.enemies.push(target([10.0, 0.0, 0.0]));
+        spec.enemies.push(tall(10.0));
         let mut w = World::from_spec(&spec, 1);
         w.step(DT, &fire());
         for _ in 0..20 {
@@ -565,13 +821,59 @@ mod tests {
         w.step(DT, &fire());
         assert_eq!(w.impacts[0].kind, ImpactKind::Wall);
         assert!((w.impacts[0].pos.x - 7.5).abs() < 1e-3);
-        spec.enemies.push(target([5.0, 0.0, 0.0]));
+        spec.enemies.push(tall(5.0));
         let mut w = World::from_spec(&spec, 1);
         w.step(DT, &fire());
         assert_eq!(w.impacts[0].kind, ImpactKind::Enemy);
+        assert_eq!(w.enemies[0].health, 50);
+        // 보통 키면 눈높이가 머리다
+        spec.enemies[0].height = 1.8;
+        let mut head = World::from_spec(&spec, 1);
+        head.step(DT, &fire());
+        assert_eq!(head.impacts[0].kind, ImpactKind::Crit);
+        assert_eq!(head.enemies[0].health, 25, "머리는 1.5배");
         for _ in 0..60 {
             w.step(DT, &Controls::default());
         }
         assert!(w.impacts.is_empty(), "재생이 끝나면 사라진다");
+    }
+
+    /// 맞으면 쏜 적 쪽을 가리킨다 — 고개를 돌리면 따라 돌고, 같은 적에게 이어 맞으면 하나로 쌓인다.
+    #[test]
+    fn being_hit_points_at_the_shooter() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let mut spec = arena(ShotSpec::hitscan());
+        spec.enemies = GameSpec::starter().enemies;
+        let mut w = World::from_spec(&spec, 1);
+        w.player.yaw = 0.0;
+        let eye = w.player.eye();
+        let foe = w.enemies[0].bounds().center();
+        w.hurt_player(5, Some(0), Vec3::ZERO);
+        w.hurt_player(5, Some(0), Vec3::ZERO);
+        assert_eq!(w.player.threats.len(), 1);
+        assert!((w.player.threats[0].weight - 0.1).abs() < 0.01);
+        assert_eq!(w.player.threats[0].from, foe);
+        let at = |from: Vec3, yaw: f32| {
+            super::super::Threat {
+                by: None,
+                from,
+                weight: 0.1,
+                age: 0.0,
+            }
+            .bearing(eye, yaw)
+        };
+        // +X 를 볼 때 -Y 가 오른쪽
+        assert!(at(eye + Vec3::X * 9.0, 0.0).unwrap().abs() < 1e-4);
+        assert!((at(eye - Vec3::Y * 9.0, 0.0).unwrap() - FRAC_PI_2).abs() < 1e-4);
+        assert!((at(eye + Vec3::Y * 9.0, 0.0).unwrap() + FRAC_PI_2).abs() < 1e-4);
+        assert!((at(eye - Vec3::X * 9.0, 0.0).unwrap().abs() - PI).abs() < 1e-4);
+        assert!(at(eye + Vec3::Y * 9.0, FRAC_PI_2).unwrap().abs() < 1e-4);
+        assert!(at(eye + Vec3::Z, 0.0).is_none());
+        // 시간이 지나면 사라진다
+        w.enemies.clear();
+        for _ in 0..(super::super::THREAT_TIME / DT) as usize + 2 {
+            w.step(DT, &Controls::default());
+        }
+        assert!(w.player.threats.is_empty());
     }
 }

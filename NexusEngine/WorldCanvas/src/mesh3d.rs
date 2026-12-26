@@ -396,6 +396,9 @@ struct PartSrc {
     /// 그림 좌표를 미리 정해 두려고 (얼굴판 텍스처).
     #[serde(default)]
     uv_box: Option<((f32, f32), (f32, f32))>,
+    /// 부품의 UV 0..1 을 텍스처 아틀라스의 사각형 `((u0, v0), (u1, v1))` (왼쪽 위 원점)으로 옮긴다.
+    #[serde(default)]
+    uv_rect: Option<((f32, f32), (f32, f32))>,
     /// 정점색 그라데이션 (UV 세로 v=0→1: 머리카락 뿌리→끝, 앞머리 그림자 페이드 등).
     #[serde(default)]
     gradient: Option<GradientSrc>,
@@ -2676,6 +2679,14 @@ impl Builder {
             if part.uv != UvSrc::Auto {
                 project_uv(&mut geo, part.uv, part.uv_box);
             }
+            if let Some(((u0, v0), (u1, v1))) = part.uv_rect {
+                let du = u1 - u0;
+                let dv = v1 - v0;
+                for vt in &mut geo.v {
+                    vt.uv.x = u0 + vt.uv.x * du;
+                    vt.uv.y = v0 + vt.uv.y * dv;
+                }
+            }
             let (mut at, mut rot) = (v(part.at), euler(part.rotate));
             if let Some(st) = &part.stick {
                 let (pos, nrm, tris) = surface_of(&st.part)?;
@@ -3154,6 +3165,8 @@ impl Builder {
 
         // 재질 (BTreeMap 순서 = 번호 순서) · 텍스처.
         let mut images = Vec::new();
+        let mut image_cache: std::collections::HashMap<String, (usize, bool)> =
+            std::collections::HashMap::new();
         let mut textures = Vec::new();
         let mut samplers = vec![json!({ "magFilter": 9729, "minFilter": 9987 })];
         let mut nearest_sampler: Option<usize> = None;
@@ -3188,13 +3201,26 @@ impl Builder {
                 (None, Some(mo)) => Some((crate::export::encode_png(&mo.render())?, false)),
                 (None, None) => None,
             };
-            let tex = match (&m.texture, generated) {
-                (Some(spec), _) => Some(self.texture(spec)?),
-                (None, g) => g,
-            };
-            if let Some((png, from_canvas)) = tex {
+            let tex_src = if let Some(spec) = &m.texture {
+                if let Some(&(img_idx, from_canvas)) = image_cache.get(spec) {
+                    Some((img_idx, from_canvas))
+                } else {
+                    let (png, from_canvas) = self.texture(spec)?;
+                    let view = bin.view(&png, None);
+                    let img_idx = images.len();
+                    images.push(json!({ "bufferView": view, "mimeType": "image/png" }));
+                    image_cache.insert(spec.clone(), (img_idx, from_canvas));
+                    Some((img_idx, from_canvas))
+                }
+            } else if let Some((png, from_canvas)) = generated {
                 let view = bin.view(&png, None);
+                let img_idx = images.len();
                 images.push(json!({ "bufferView": view, "mimeType": "image/png" }));
+                Some((img_idx, from_canvas))
+            } else {
+                None
+            };
+            if let Some((img_idx, from_canvas)) = tex_src {
                 let nearest = match m.filter {
                     Filter::Nearest => true,
                     Filter::Linear => false,
@@ -3208,7 +3234,7 @@ impl Builder {
                 } else {
                     0
                 };
-                textures.push(json!({ "source": images.len() - 1, "sampler": sampler }));
+                textures.push(json!({ "source": img_idx, "sampler": sampler }));
                 mat["pbrMetallicRoughness"]["baseColorTexture"] =
                     json!({ "index": textures.len() - 1 });
             }
@@ -4618,5 +4644,58 @@ Model(
             .map(|v| v.pos.y)
             .fold(f32::MAX, f32::min);
         assert!(min_pos_xz > min_neg_x + 0.02, "pos={min_pos_xz} neg={min_neg_x}");
+    }
+
+    #[test]
+    fn uv_rect_maps_part_uvs_into_atlas_subrect_and_deduplicates_texture() {
+        let dir = std::env::temp_dir().join(format!("wc-uv-rect-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let img = crate::export::Rgba8::new(4, 4);
+        let png = crate::export::encode_png(&img).unwrap();
+        std::fs::write(dir.join("atlas.png"), &png).unwrap();
+
+        let ron = r##"Model(
+            materials: {
+                "a": (color: "#ffffff", texture: "atlas.png"),
+                "b": (color: "#ffffff", texture: "atlas.png"),
+            },
+            parts: [
+                (name: "p1", shape: Box(size: (0.2, 0.2, 0.2)), material: "a", uv_rect: ((0.25, 0.5), (0.5, 0.75))),
+                (name: "p2", shape: Box(size: (0.2, 0.2, 0.2)), at: (0.4, 0, 0), material: "b", uv_rect: ((0.5, 0.0), (1.0, 0.5))),
+            ],
+        )"##;
+        let built = build_at(ron, &dir).unwrap();
+        let j = json_of(&built.glb);
+        // 같은 경로의 텍스처는 이미지 버퍼에 한 번만 들어간다.
+        assert_eq!(j["images"].as_array().unwrap().len(), 1);
+        assert_eq!(j["textures"].as_array().unwrap().len(), 2);
+        assert_eq!(j["textures"][0]["source"], 0);
+        assert_eq!(j["textures"][1]["source"], 0);
+        // p1 UV 버퍼 범위가 (0.25, 0.5)..(0.5, 0.75) 안에 있다.
+        let uv_acc_idx = j["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"]
+            .as_u64()
+            .unwrap() as usize;
+        let uv_acc = &j["accessors"][uv_acc_idx];
+        let bv_idx = uv_acc["bufferView"].as_u64().unwrap() as usize;
+        let bv = &j["bufferViews"][bv_idx];
+        let offset = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let count = uv_acc["count"].as_u64().unwrap() as usize;
+        let json_len = u32::from_le_bytes(built.glb[12..16].try_into().unwrap()) as usize;
+        let bin_start = 20 + json_len + 8;
+        let mut min_u = f32::MAX;
+        let mut max_u = f32::MIN;
+        let mut min_v = f32::MAX;
+        let mut max_v = f32::MIN;
+        for i in 0..count {
+            let p = bin_start + offset + i * 8;
+            let u = f32::from_le_bytes(built.glb[p..p + 4].try_into().unwrap());
+            let v = f32::from_le_bytes(built.glb[p + 4..p + 8].try_into().unwrap());
+            min_u = min_u.min(u);
+            max_u = max_u.max(u);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        assert!((min_u - 0.25).abs() < 1e-4 && (max_u - 0.50).abs() < 1e-4, "u: {min_u}..{max_u}");
+        assert!((min_v - 0.50).abs() < 1e-4 && (max_v - 0.75).abs() < 1e-4, "v: {min_v}..{max_v}");
     }
 }

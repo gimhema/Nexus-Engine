@@ -14,11 +14,17 @@
 //! 물리 엔진(Rapier 등)을 쓰지 않은 이유: 지금 지형이 상자뿐이라 축별 밀어내기로 충분하고, 결정적이다.
 //! 경사면·메쉬 지형이 들어오면 그때 바꾼다.
 
+pub mod body;
+pub mod element;
+mod gear;
 pub mod parkour;
 pub mod place;
+pub mod rank;
 mod shots;
+pub mod sound;
 
 pub use shots::{Impact, ImpactKind, JOIN_TIME, MARK_LIFE, Mark, Projectile};
+pub use sound::{EnemyFireKind, SoundEvent};
 
 use std::collections::HashMap;
 
@@ -27,7 +33,12 @@ use nexus_world::TerrainData;
 
 pub use place::Place;
 
-use crate::spec::{GameSpec, GoalKind, GoalSpec, MoveSpec, ShotSpec, WeaponSpec};
+use std::sync::Arc;
+
+use crate::loot::{Drop, Item, LootTable};
+use crate::options::Gear;
+use crate::parts::Part;
+use crate::spec::{GameSpec, GoalKind, GoalSpec, MoveSpec, Rarity, ShotSpec, WeaponSpec};
 
 /// 중력 가속도 (m/s²) — 실제(9.8)보다 세게: 게임에서 점프가 둥둥 뜨지 않게.
 pub const GRAVITY: f32 = 20.0;
@@ -53,6 +64,10 @@ const SIGHT_INTERVAL: f32 = 0.25;
 const TRACER_LIFE: f32 = 0.08;
 /// 맞은 뒤 화면이 붉은 시간 (초).
 pub const HURT_TIME: f32 = 0.25;
+/// 맞은 방향 표시가 남는 시간 (초).
+pub const THREAT_TIME: f32 = 1.4;
+/// 한꺼번에 보이는 방향 표시 상한.
+const MAX_THREATS: usize = 6;
 /// 기록 줄 최대 수.
 const LOG_LIMIT: usize = 8;
 /// 겹침 판정 여유 (m) — 맞닿은 면을 겹침으로 보지 않게.
@@ -206,6 +221,32 @@ pub struct Controls {
     pub grapple: bool,
 }
 
+/// 플레이어를 다치게 한 것 — 화면에 어느 쪽에서 맞았는지 알린다.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Threat {
+    /// 쏜 적 (`None` = 자기 폭발).
+    pub by: Option<usize>,
+    /// 쏜 자리 — 맞은 순간의 것이라 적이 숨어도 그 자리를 가리킨다.
+    pub from: Vec3,
+    /// 최대 체력 대비 피해 — 같은 적에게 이어 맞으면 쌓인다.
+    pub weight: f32,
+    /// 맞은 뒤 흐른 시간 (초).
+    pub age: f32,
+}
+
+impl Threat {
+    /// 화면에서의 방향 — 정면 0, 오른쪽 +π/2, 뒤 ±π. 바로 위·아래면 `None`.
+    #[must_use]
+    pub fn bearing(&self, eye: Vec3, yaw: f32) -> Option<f32> {
+        let d = (self.from - eye).truncate();
+        if d.length() < 0.05 {
+            return None;
+        }
+        let a = yaw - d.y.atan2(d.x);
+        Some(a.sin().atan2(a.cos()))
+    }
+}
+
 /// 플레이어.
 #[derive(Clone, Debug)]
 pub struct Player {
@@ -218,12 +259,16 @@ pub struct Player {
     pub pitch: f32,
     pub health: i32,
     pub max_health: i32,
+    /// 레벨을 뺀 최대 체력.
+    base_health: i32,
     pub weapon: usize,
     cooldown: f32,
     speed: f32,
     jump: f32,
     /// 맞은 직후 화면을 붉게 (초).
     pub hurt: f32,
+    /// 최근에 어디서 맞았나 (오래된 것부터).
+    pub threats: Vec<Threat>,
     /// 적을 맞힌 직후 조준점 표시 (초).
     pub hit_marker: f32,
     /// 총구 섬광 (초).
@@ -280,6 +325,8 @@ pub struct Player {
     pub prev_dip: f32,
     /// 난간·벽 타기 (`sim/parkour.rs`).
     pub parkour: parkour::Parkour,
+    /// 3인칭 몸과 카메라 (`sim/body.rs`).
+    pub body: body::Body,
     /// 바꾸기 전 무기 — 넣기 동작 동안 그 총을 그린다 (`equip_at` = 바꾼 시각).
     pub prev_weapon: usize,
 }
@@ -287,7 +334,13 @@ pub struct Player {
 /// 갈고리가 날아가는 속도 (m/s).
 pub const HOOK_SPEED: f32 = 90.0;
 /// 무기를 바꾸면 이만큼 못 쏜다 (초) — 넣기 + 꺼내기 동작 길이.
-pub const SWITCH_TIME: f32 = 0.6;
+pub const SWITCH_TIME: f32 = 0.35;
+/// 땅에 놓이는 무기 수와 줍는 거리 (m).
+const MAX_DROPS: usize = 24;
+const PICKUP_RANGE: f32 = 3.0;
+
+/// 볼트식 총을 쏘고 볼트를 당기기까지 (초).
+const BOLT_DELAY: f32 = 0.2;
 
 /// 착지 세기가 0 인 낙하 속도와 1 인 속도 (m/s).
 const LAND_SOFT: f32 = 8.0;
@@ -295,6 +348,10 @@ const LAND_HARD: f32 = 20.0;
 
 /// 적이 옆걸음으로 움직이는 빠르기 (걷는 속도의 배수).
 const STRAFE_SPEED: f32 = 0.5;
+/// 사거리가 이 이하인 적은 근접 공격을 한다 (m).
+const MELEE_RANGE: f32 = 3.5;
+/// 방패 든 적이 돌아서는 빠르기 (라디안/초) — 옆으로 돌아갈 수 있게 느리다.
+const GUARD_TURN: f32 = 1.5;
 /// 이보다 낮은 데로는 옆걸음으로 내려서지 않는다 (m).
 const STRAFE_DROP: f32 = 0.6;
 
@@ -371,6 +428,20 @@ pub struct Enemy {
     pub prev_pos: Vec3,
     vel_z: f32,
     pub health: i32,
+    max_health: i32,
+    /// 지역 레벨과 그것이 체력에 곱한 값.
+    pub level: u32,
+    tough: f32,
+    /// 정면 피해를 막는 비율 (방패).
+    pub guard: f32,
+    /// 남은 실드와 처음 실드.
+    pub shield: f32,
+    pub max_shield: f32,
+    pub organic: bool,
+    /// 상태이상 (`sim/element.rs`).
+    pub afflict: element::Afflict,
+    /// 머리가 시작되는 높이 (키의 비율).
+    head_from: f32,
     pub height: f32,
     pub color: [f32; 3],
     pub yaw: f32,
@@ -409,6 +480,11 @@ pub struct Enemy {
 }
 
 impl Enemy {
+    #[cfg(test)]
+    pub fn max_health(&self) -> i32 {
+        self.max_health
+    }
+
     #[must_use]
     pub fn alive(&self) -> bool {
         self.health > 0
@@ -422,8 +498,22 @@ impl Enemy {
     /// 판정 반폭을 모델 크기에 맞춘다 (앱이 모델을 읽은 뒤). 터무니없는 값은 키에 비례해 자른다.
     pub fn fit_width(&mut self, half: f32) {
         if half.is_finite() && half > 0.0 {
-            self.fit = Some(half.clamp(self.height * 0.1, self.height * 0.4));
+            self.fit = Some(half.clamp(self.height * 0.1, self.height * 0.55));
         }
+    }
+
+    /// 그 점이 정면(좌우 60°)에 있나 — 방패가 막고, 방패 든 적이 쏘는 쪽.
+    #[must_use]
+    pub fn faces(&self, p: Vec3) -> bool {
+        let (s, c) = self.yaw.sin_cos();
+        let d = (p - self.pos).truncate().normalize_or_zero();
+        d.dot(Vec2::new(c, s)) > 0.5
+    }
+
+    /// 총이 아니라 붙어서 때리는 적인가.
+    #[must_use]
+    pub fn melee(&self) -> bool {
+        self.attack_range <= MELEE_RANGE
     }
 
     /// 몸 기준 왼쪽.
@@ -462,6 +552,8 @@ pub struct Tracer {
     pub life: f32,
     /// 플레이어가 쏜 것인가 (색이 다르다).
     pub mine: bool,
+    /// 내 탄의 색 (속성).
+    pub color: [f32; 3],
     /// 쏜 적 번호 — 그릴 때 그 적 모델의 총구 소켓에서 낸다.
     pub shooter: Option<usize>,
 }
@@ -515,6 +607,30 @@ pub struct World {
     region: Option<usize>,
     /// 적의 처음 모습 — 거점이 다시 찰 때 쓴다.
     fresh: Vec<Enemy>,
+    /// 전리품 표 — 없으면 떨어지는 것이 없다.
+    pub loot: Option<Arc<LootTable>>,
+    /// 땅에 떨어진 무기.
+    pub drops: Vec<Drop>,
+    /// 쓰러뜨려 얻은 부품 — 앱이 꺼내 저장한다.
+    pub found: Vec<Part>,
+    /// 무기마다의 옵션.
+    pub gear: Vec<Gear>,
+    /// 플레이어 레벨 — 없는 게임이면 `None`.
+    pub rank: Option<rank::Rank>,
+    /// 마지막으로 레벨이 오른 시각.
+    ranked_at: Option<f32>,
+    /// 무기마다 이어지는 옵션 상태 (`sim/gear.rs`).
+    trigs: Vec<gear::Trig>,
+    /// 방아쇠를 당긴 횟수.
+    volley: u32,
+    /// 「바통 터치」 — 피해 비율과 끝나는 시각.
+    baton: Option<(f32, f32)>,
+    /// 마지막으로 맞힌 적과 그 시각.
+    last_hit: Option<(usize, f32)>,
+    /// 마지막 반응과 그 시각.
+    reacted: Option<(element::Reaction, f32)>,
+    /// 이번 tick 에 일어난 소리 — 앱이 꺼내 재생한다.
+    sounds: Vec<sound::Heard>,
 }
 
 impl World {
@@ -536,11 +652,13 @@ impl World {
             pitch: 0.0,
             health: p.health as i32,
             max_health: p.health as i32,
+            base_health: p.health as i32,
             weapon: 0,
             cooldown: 0.0,
             speed: p.move_speed,
             jump: p.jump_speed,
             hurt: 0.0,
+            threats: Vec::new(),
             hit_marker: 0.0,
             muzzle: 0.0,
             ammo: spec.weapons.iter().map(|w| w.magazine).collect(),
@@ -575,6 +693,7 @@ impl World {
             dip: 0.0,
             prev_dip: 0.0,
             parkour: parkour::Parkour::new(p.moves.climb_height),
+            body: body::Body::default(),
             prev_weapon: 0,
         };
         let enemies = spec
@@ -587,6 +706,15 @@ impl World {
                 prev_pos: Vec3::from(e.pos),
                 vel_z: 0.0,
                 health: e.health as i32,
+                max_health: e.health as i32,
+                level: 1,
+                tough: 1.0,
+                guard: e.guard,
+                shield: e.shield as f32,
+                max_shield: e.shield as f32,
+                organic: e.organic,
+                afflict: element::Afflict::default(),
+                head_from: 0.82,
                 height: e.height,
                 color: e.color,
                 yaw: 0.0,
@@ -651,7 +779,38 @@ impl World {
             in_exit: false,
             region: None,
             fresh: Vec::new(),
+            loot: None,
+            drops: Vec::new(),
+            found: Vec::new(),
+            gear: vec![Gear::default(); spec.weapons.len()],
+            rank: None,
+            ranked_at: None,
+            trigs: Vec::new(),
+            volley: 0,
+            baton: None,
+            last_hit: None,
+            reacted: None,
+            sounds: Vec::new(),
         }
+    }
+
+    /// 소리 이벤트를 쌓는다 (창 없는 시험에서도 메모리가 불어나지 않게 상한을 둔다).
+    pub(super) fn sound(&mut self, event: SoundEvent) {
+        if self.sounds.len() < 64 {
+            self.sounds.push((event, None));
+        }
+    }
+
+    /// `at` 에서 난 소리 — 멀면 작게, 그쪽에서 들린다.
+    pub(super) fn sound_at(&mut self, event: SoundEvent, at: Vec3) {
+        if self.sounds.len() < 64 {
+            self.sounds.push((event, Some(at)));
+        }
+    }
+
+    /// 쌓인 소리 이벤트를 모두 꺼낸다.
+    pub fn take_sounds(&mut self) -> Vec<sound::Heard> {
+        std::mem::take(&mut self.sounds)
     }
 
     /// 기록에 한 줄 남긴다.
@@ -697,12 +856,15 @@ impl World {
     /// 지금 조준한 곳에 그래플을 걸 수 있으면 그 점 — HUD 표시용.
     #[must_use]
     pub fn grapple_target(&self) -> Option<Vec3> {
+        if self.place.peaceful {
+            return None; // 대기실에서는 걸 수 없다
+        }
         let p = &self.player;
         if p.moves.grapple_range <= 0.0 || p.grapple.is_some() {
             return None;
         }
         let (eye, dir, range) = (p.eye(), p.forward(), p.moves.grapple_range);
-        let (t, _) = self.trace(eye, dir, range, None);
+        let (t, _) = self.trace(eye, dir, range, &[]);
         (t < range - 1e-3).then(|| eye + dir * t)
     }
 
@@ -715,6 +877,7 @@ impl World {
     /// 한 tick.
     pub fn step(&mut self, dt: f32, controls: &Controls) {
         self.player.prev_pos = self.player.pos;
+        self.player.body.remember();
         for e in &mut self.enemies {
             e.prev_pos = e.pos;
         }
@@ -725,6 +888,10 @@ impl World {
         self.age_effects(dt);
         let p = &mut self.player;
         p.hurt = (p.hurt - dt).max(0.0);
+        for t in &mut p.threats {
+            t.age += dt;
+        }
+        p.threats.retain(|t| t.age < THREAT_TIME);
         p.hit_marker = (p.hit_marker - dt).max(0.0);
         p.muzzle = (p.muzzle - dt).max(0.0);
         p.recoil *= (-dt * 12.0).exp();
@@ -744,8 +911,14 @@ impl World {
             controls.reload = false;
             controls.grapple = false;
         }
-        self.step_player(dt, &controls);
+        if self.third_person() {
+            self.step_calm(dt, &controls);
+        } else {
+            self.step_player(dt, &controls);
+        }
         self.step_place();
+        self.step_body(dt);
+        self.step_afflictions(dt);
         self.step_enemies(dt);
         self.step_projectiles(dt);
         if self.state == State::Playing && !self.place.open {
@@ -761,9 +934,10 @@ impl World {
             if p.grapple.is_some() {
                 self.player.grapple = None;
                 self.player.grapple_released_at = now;
+                self.sound(SoundEvent::GrappleRelease);
             } else if p.moves.grapple_range > 0.0 && p.health > 0 {
                 let (eye, dir, range) = (p.eye(), p.forward(), p.moves.grapple_range);
-                let (t, _) = self.trace(eye, dir, range, None);
+                let (t, _) = self.trace(eye, dir, range, &[]);
                 if t < range - 1e-3 {
                     let p = &mut self.player;
                     p.grapple = Some(eye + dir * (t - 0.05));
@@ -771,6 +945,7 @@ impl World {
                     p.grapple_fly = (t / HOOK_SPEED).max(0.05);
                     p.grapple_fired_at = now;
                     p.dodge = 0.0;
+                    self.sound(SoundEvent::GrappleFire);
                 }
             }
         }
@@ -785,9 +960,12 @@ impl World {
         {
             p.prev_weapon = p.weapon;
             p.weapon = slot;
-            p.cooldown = p.cooldown.max(SWITCH_TIME);
+            p.cooldown = p.cooldown.max(SWITCH_TIME + self.weapons[slot].tune.switch);
             p.reload = 0.0; // 바꾸면 재장전은 취소
             p.equip_at = now;
+            let from = p.prev_weapon;
+            self.switched(from, slot);
+            self.sound(SoundEvent::WeaponEquip);
         }
 
         if !self.step_mantle(dt, c) {
@@ -849,11 +1027,17 @@ impl World {
             } else {
                 0.0
             };
-        p.aim += (aim_target - p.aim) * (dt * 12.0).min(1.0);
+        let raised = aim_target > 0.5 && p.aim < 0.02;
+        let quick = self.weapons.get(p.weapon).map_or(1.0, |w| w.tune.aim_speed);
+        p.aim += (aim_target - p.aim) * (dt * 12.0 * quick).min(1.0);
+        if raised {
+            self.sounds.push((SoundEvent::AimIn, None));
+        }
         let speed = p.speed + (m.sprint_speed.max(p.speed) - p.speed) * p.sprint;
         let wish = (fwd * walk.x + left * walk.y) * speed * (1.0 - 0.45 * p.aim);
 
         // 회피 — 누르는 방향(없으면 뒤로)으로 짧게 미끄러진다. 그동안 적 탄을 피한다
+        let mut dodged = false;
         if c.dodge
             && p.dodge <= 0.0
             && p.dodge_cooldown <= 0.0
@@ -865,6 +1049,7 @@ impl World {
             p.dodge_dir = dir;
             p.dodge_cooldown = m.dodge_cooldown;
             p.sprint = 0.0;
+            dodged = true;
         }
         if p.dodge > 0.0 {
             p.dodge = (p.dodge - dt).max(0.0);
@@ -887,18 +1072,24 @@ impl World {
         }
 
         // 점프 — 땅에서는 누르고 있어도, 공중 점프는 새로 누를 때만. 그래플 중에 누르면 놓고 뛰어오른다
+        let mut jump_sfx: Option<SoundEvent> = None;
+        let mut grapple_sfx: Option<SoundEvent> = None;
         if p.grapple.is_some() && c.jump_pressed {
             p.grapple = None;
             p.grapple_released_at = now;
             p.vel.z = p.vel.z.max(p.jump);
+            grapple_sfx = Some(SoundEvent::GrappleRelease);
+            jump_sfx = Some(SoundEvent::Jump);
         } else if c.jump && p.on_ground && p.jump > 0.0 {
             p.vel.z = p.jump;
             p.on_ground = false;
             p.jumped_at = now;
+            jump_sfx = Some(SoundEvent::Jump);
         } else if c.jump_pressed && !p.on_ground && p.air_jumps > 0 && p.jump > 0.0 {
             p.vel.z = p.jump * 0.92;
             p.air_jumps -= 1;
             p.air_jumped_at = now;
+            jump_sfx = Some(SoundEvent::AirJump);
         }
 
         // 호버 — 공중에서 점프를 누르고 있고 내려오는 중이면 떠 있는다 (연료를 쓴다)
@@ -919,6 +1110,9 @@ impl World {
         let pulling = p.grapple.is_some() && p.grapple_fly <= 0.0;
         if p.grapple.is_some() && p.grapple_fly > 0.0 {
             p.grapple_fly = (p.grapple_fly - dt).max(0.0);
+            if p.grapple_fly <= 0.0 {
+                grapple_sfx = Some(SoundEvent::GrappleHook);
+            }
         } else if let Some(anchor) = p.grapple {
             p.grapple_time += dt;
             let to = anchor - p.eye();
@@ -926,6 +1120,7 @@ impl World {
             if d < GRAPPLE_RELEASE || p.grapple_time > GRAPPLE_MAX_TIME {
                 p.grapple = None;
                 p.grapple_released_at = now;
+                grapple_sfx = Some(SoundEvent::GrappleRelease);
             } else {
                 p.vel += to / d * (GRAPPLE_PULL * dt);
                 p.vel = p.vel.clamp_length_max(GRAPPLE_SPEED);
@@ -938,6 +1133,16 @@ impl World {
             p.vel.z -= GRAVITY * dt;
         } else {
             p.vel.z -= GRAVITY * 0.35 * dt;
+        }
+
+        if dodged {
+            self.sound(SoundEvent::Dodge);
+        }
+        if let Some(ev) = grapple_sfx {
+            self.sound(ev);
+        }
+        if let Some(ev) = jump_sfx {
+            self.sound(ev);
         }
 
         self.step_hold(dt, &c);
@@ -957,9 +1162,11 @@ impl World {
         );
         p.pos = moved.pos;
         // 착지 — 공중에 있다가 땅에 닿은 순간 (손 동작의 세기용으로 떨어지던 속도도)
+        let mut landed = None;
         if moved.ground && !was_grounded && p.vel.z < -2.0 {
             p.landed_at = now;
             p.land_speed = -p.vel.z;
+            landed = Some(p.land_speed > 13.0);
         }
         p.on_ground = moved.ground;
         if moved.ground || (moved.ceiling && p.vel.z > 0.0) {
@@ -968,10 +1175,15 @@ impl World {
         if moved.slide {
             p.vel.z = p.vel.z.max(-4.0);
         }
-        if p.pos.z < KILL_Z {
-            p.health = 0;
+        if let Some(heavy) = landed {
+            self.sound(SoundEvent::Land { heavy });
+        }
+        if self.player.pos.z < KILL_Z {
+            self.player.health = 0;
             self.state = State::Lost;
             self.say(String::from("추락했다"));
+            self.sound(SoundEvent::PlayerDeath);
+            self.sound(SoundEvent::Defeat);
         }
     }
 
@@ -988,22 +1200,63 @@ impl World {
         // 재장전 — 탄창이 있는 무기만. 끝나면 가득
         let magazine = self.weapons.get(p.weapon).map_or(0, |w| w.magazine);
         let ammo = p.ammo.get(p.weapon).copied().unwrap_or(0);
+        let style = self.weapons.get(p.weapon).map(|w| w.reload_style);
         if p.reload > 0.0 {
+            let before = 1.0 - p.reload / p.reload_total;
             p.reload -= dt;
-            if p.reload <= 0.0 {
-                p.reload = 0.0;
-                if let Some(a) = p.ammo.get_mut(p.weapon) {
-                    *a = magazine;
+            if style == Some(crate::spec::ReloadStyle::Pump) {
+                let after = 1.0 - p.reload / p.reload_total;
+                let steps =
+                    pump_steps(p.reload_shells, after) - pump_steps(p.reload_shells, before);
+                if steps > 0 {
+                    let end = pump_steps(p.reload_shells, after) > p.reload_shells;
+                    let event = if end {
+                        SoundEvent::Reload(crate::spec::ReloadStyle::Pump)
+                    } else {
+                        SoundEvent::ReloadShell
+                    };
+                    self.sounds.push((event, None));
                 }
             }
+            if p.reload <= 0.0 {
+                p.reload = 0.0;
+                let slot = p.weapon;
+                if let Some(a) = p.ammo.get_mut(slot) {
+                    *a = magazine;
+                }
+                self.reloaded(slot);
+                return;
+            }
         } else if magazine > 0 && ammo < magazine && (c.reload || (c.fire && ammo == 0)) {
-            let total = self.weapons.get(p.weapon).map_or(1.0, |w| w.reload_seconds);
+            let (total, style) = self
+                .weapons
+                .get(p.weapon)
+                .map_or((1.0, crate::spec::ReloadStyle::Mag), |w| {
+                    (w.reload_seconds, w.reload_style)
+                });
             p.reload = total.max(0.05);
             p.reload_total = p.reload;
             p.reload_shells = magazine - ammo;
+            if ammo == 0 && c.fire {
+                self.sound(SoundEvent::DryFire);
+            }
+            // 펌프식은 한 발씩 넣는 소리가 따로 난다
+            if style != crate::spec::ReloadStyle::Pump {
+                self.sound(SoundEvent::Reload(style));
+            }
+        }
+
+        // 볼트식 — 쏘고 나서 볼트를 당긴다
+        if style == Some(crate::spec::ReloadStyle::Bolt)
+            && self.player.reload <= 0.0
+            && now - self.player.fired_at >= BOLT_DELAY
+            && now - dt - self.player.fired_at < BOLT_DELAY
+        {
+            self.sound(SoundEvent::BoltCycle);
         }
 
         // 쏘기
+        let p = &mut self.player;
         p.cooldown = (p.cooldown - dt).max(0.0);
         let loaded = magazine == 0 || p.ammo.get(p.weapon).is_some_and(|&a| a > 0);
         if c.fire
@@ -1017,53 +1270,156 @@ impl World {
             p.muzzle = 0.05;
             p.recoil = 1.0;
             p.fired_at = now;
+            let last =
+                magazine == 1 || (magazine > 1 && p.ammo.get(p.weapon).is_some_and(|a| *a == 1));
+            // 「땅 밟을 일 없음」 — 공중에서는 더 아프고 가끔 탄을 쓰지 않는다
+            let mut w = w;
+            let mut free = false;
+            let airborne = self.gear.get(p.weapon).map_or((0.0, 0.0), |g| g.airborne);
+            if !p.on_ground && airborne.0 > 0.0 {
+                w.damage = (w.damage as f32 * (1.0 + airborne.0)).round() as u32;
+                free = next_f32(&mut self.rng) < airborne.1;
+            }
             if magazine > 0
+                && !free
                 && let Some(a) = p.ammo.get_mut(p.weapon)
             {
                 *a -= 1;
             }
-            self.fire_player(&w);
+            let buff = self.trigs.get(self.player.weapon).map_or(0.0, |t| t.buff);
+            w.damage = (w.damage as f32 * (1.0 + buff)).round() as u32;
+            self.sound(SoundEvent::WeaponFire(w.model.clone()));
+            self.fire_player(&w, last);
             // 반동은 쏜 다음에 — 첫 발은 조준한 곳으로 간다
             let p = &mut self.player;
-            p.kick = (p.kick + recoil_kick(&w) * (1.0 - 0.5 * p.aim)).min(0.2);
+            p.kick = (p.kick + recoil_kick(&w) * w.tune.recoil * (1.0 - 0.5 * p.aim)).min(0.2);
         }
     }
 
-    fn fire_player(&mut self, w: &WeaponSpec) {
-        let eye = self.player.eye();
-        let fwd = self.player.forward();
-        let mut hit_any = false;
-        for _ in 0..w.pellets {
-            // 정조준하면 덜 퍼진다
-            let cone = w.spread_deg.to_radians() * (1.0 - 0.75 * self.player.aim);
-            let dir = spread(fwd, cone, &mut self.rng);
-            // 궤적은 총구(눈 조금 아래 오른쪽, 1인칭 총 끝 — render.rs 와 맞춘다)에서
-            let (sy, cy) = self.player.yaw.sin_cos();
-            let muzzle = eye + Vec3::new(sy, -cy, 0.0) * 0.16 - Vec3::Z * 0.15 + fwd * 0.8;
-            if w.shot.flies() {
-                self.launch((eye, muzzle), dir, &w.shot, (w.damage, w.range), None);
-                continue;
-            }
-            let (t, target) = self.trace(eye, dir, w.range, None);
-            let end = eye + dir * t;
-            self.tracers.push(Tracer {
-                from: muzzle,
-                to: end,
-                life: TRACER_LIFE,
-                mine: true,
-                shooter: None,
-            });
-            if let Some(i) = target {
-                hit_any = true;
-                self.hurt_enemy(i, w.damage as i32);
-                self.add_impact(end, -dir, ImpactKind::Enemy);
-            } else if let Some((_, normal)) = self.wall_on(end - dir * 0.05, dir, 0.1) {
-                self.hit_wall(end, normal);
+    #[cfg(test)]
+    pub(crate) fn add_block_for_test(&mut self, b: &crate::spec::BlockSpec) {
+        self.blocks
+            .push(Aabb::from_center(Vec3::from(b.center), Vec3::from(b.size)));
+        self.grid = Grid::build(&self.blocks);
+    }
+
+    /// 든 무기를 통째로 바꾼다 (탄은 가득).
+    pub fn set_weapons(&mut self, weapons: Vec<WeaponSpec>) {
+        self.gear = match &self.loot {
+            Some(t) => weapons.iter().map(|w| t.gear(w)).collect(),
+            None => vec![Gear::default(); weapons.len()],
+        };
+        self.trigs.clear();
+        self.player.ammo = weapons.iter().map(|w| w.magazine).collect();
+        self.player.weapon = self.player.weapon.min(weapons.len().saturating_sub(1));
+        self.weapons = weapons;
+    }
+
+    /// 든 무기를 바꾼다. `from` 은 새 칸마다 그 무기가 있던 칸 — 남은 탄이 따라가고, 새로 든 것은 가득 차 있다.
+    /// 손에 든 칸의 무기가 바뀌면 꺼내는 동작부터.
+    pub fn rearm(&mut self, weapons: Vec<WeaponSpec>, from: &[Option<usize>]) {
+        let ammo = std::mem::take(&mut self.player.ammo);
+        self.set_weapons(weapons);
+        for (now, old) in self.player.ammo.iter_mut().zip(from) {
+            if let Some(n) = old.and_then(|i| ammo.get(i)) {
+                *now = (*now).min(*n);
             }
         }
-        if hit_any {
-            self.player.hit_marker = 0.12;
+        let p = &mut self.player;
+        if from.get(p.weapon).copied().flatten() != Some(p.weapon)
+            && let Some(w) = self.weapons.get(p.weapon)
+        {
+            p.prev_weapon = p.weapon;
+            p.reload = 0.0;
+            p.cooldown = p.cooldown.max(SWITCH_TIME + w.tune.switch);
+            p.equip_at = self.time;
         }
+    }
+
+    /// 쓰러진 적에게서 부품을 얻는다 — 줍지 않아도 바로 들어온다.
+    fn drop_parts(&mut self, i: usize) {
+        let Some(table) = self.loot.clone() else {
+            return;
+        };
+        let e = &self.enemies[i];
+        let (boss, tough, level) = (e.boss(), e.base_health() >= 80, e.level);
+        let rng = &mut self.rng;
+        let got = table.parts.roll(boss, tough, level, &mut || next_f32(rng));
+        for part in got {
+            self.say(format!("{} 획득", table.parts.name(&part)));
+            self.found.push(part);
+        }
+    }
+
+    /// 쓰러진 적이 무기를 떨어뜨린다 — 센 적일수록 자주, 보스는 반드시 희귀 이상 둘.
+    fn drop_loot(&mut self, i: usize) {
+        let Some(table) = self.loot.clone() else {
+            return;
+        };
+        let e = &self.enemies[i];
+        let (at, boss, tough) = (e.pos, e.boss(), e.base_health() >= 80);
+        let chance = if boss {
+            1.0
+        } else if tough {
+            0.35
+        } else {
+            0.15
+        };
+        if next_f32(&mut self.rng) >= chance {
+            return;
+        }
+        let floor = if boss { Rarity::Rare } else { Rarity::Common };
+        for n in 0..if boss { 2 } else { 1 } {
+            let rng = &mut self.rng;
+            let item = table.roll(floor, &mut || next_f32(rng));
+            let rarity = item.rarity;
+            let side = Vec3::new(0.0, if boss { n as f32 * 2.0 - 1.0 } else { 0.0 }, 0.0);
+            self.add_drop(item, at + side);
+            self.sound_at(SoundEvent::LootDrop(rarity), at + side);
+        }
+    }
+
+    /// 무기를 땅에 놓는다. 너무 많으면 가장 낮은 등급의 오래된 것부터 치운다.
+    pub fn add_drop(&mut self, item: Item, at: Vec3) {
+        let Some(weapon) = self.loot.as_ref().and_then(|t| t.build(&item)) else {
+            return;
+        };
+        let z = self.ground_below(at + Vec3::Z, 20.0).unwrap_or(at.z);
+        if self.drops.len() >= MAX_DROPS
+            && let Some((i, _)) = self
+                .drops
+                .iter()
+                .enumerate()
+                .min_by_key(|(i, d)| (d.item.rarity, *i))
+        {
+            self.drops.remove(i);
+        }
+        self.drops.push(Drop {
+            item,
+            weapon,
+            pos: at.with_z(z),
+            born: self.time,
+        });
+    }
+
+    /// 줍을 수 있는 무기의 번호 — 가깝고 바라보는 것.
+    #[must_use]
+    pub fn pickup(&self) -> Option<usize> {
+        if self.state != State::Playing || self.third_person() {
+            return None;
+        }
+        let (eye, fwd) = (self.player.eye(), self.player.forward());
+        self.drops
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.pos.distance(self.player.pos) <= PICKUP_RANGE)
+            .map(|(i, d)| {
+                let to = (d.pos + Vec3::Z * 0.5 - eye).normalize_or(fwd);
+                (i, to.dot(fwd))
+            })
+            .filter(|(_, look)| *look > 0.55)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
     }
 
     /// `p` 바로 아래 지형 윗면 높이 — `max_drop` m 안에 없으면 `None` (블롭 그림자를 놓을 자리).
@@ -1092,13 +1448,7 @@ impl World {
     }
 
     /// 광선이 처음 닿는 거리와 (적이면) 그 적 번호. `skip` 적은 빼고 본다.
-    fn trace(
-        &self,
-        origin: Vec3,
-        dir: Vec3,
-        range: f32,
-        skip: Option<usize>,
-    ) -> (f32, Option<usize>) {
+    fn trace(&self, origin: Vec3, dir: Vec3, range: f32, skip: &[usize]) -> (f32, Option<usize>) {
         let mut best = self
             .terrain_ray(origin, dir, range)
             .map_or(range, |(t, _)| t);
@@ -1111,7 +1461,7 @@ impl World {
             }
         }
         for (i, e) in self.enemies.iter().enumerate() {
-            if !e.alive() || Some(i) == skip {
+            if !e.alive() || skip.contains(&i) {
                 continue;
             }
             if let Some(t) = e.bounds().ray(origin, dir)
@@ -1208,32 +1558,50 @@ impl World {
                 let now = self.time;
                 let e = &mut self.enemies[i];
                 e.sees_player = sees;
-                if sees && !e.alert {
+                let alerted = sees && !e.alert;
+                if alerted {
                     e.alerted_at = now;
                 }
                 if sees {
                     e.alert = true;
                 }
+                if alerted {
+                    self.sound_at(SoundEvent::EnemyAlert, eye);
+                }
                 self.choose_strafe(i, dist);
             }
 
+            let now = self.time;
             let e = &mut self.enemies[i];
+            // 기절·한기 — 0 이면 움직이지도 쏘지도 않는다
+            let pace = e.pace(now);
+            if pace <= 0.0 {
+                e.strafe = 0.0;
+            }
+            let speed = e.speed * pace;
             let to_player = self.player.pos - e.pos;
             let flat = Vec2::new(to_player.x, to_player.y);
-            if e.alert && flat.length() > 1e-3 {
-                e.yaw = flat.y.atan2(flat.x);
+            if e.alert && pace > 0.0 && flat.length() > 1e-3 {
+                let want = flat.y.atan2(flat.x);
+                if e.guard > 0.0 {
+                    let d = want - e.yaw;
+                    let d = d.sin().atan2(d.cos());
+                    e.yaw += d.clamp(-GUARD_TURN * dt, GUARD_TURN * dt);
+                } else {
+                    e.yaw = want;
+                }
             }
             // 다가가기 — 사거리의 70% 까지
             let mut delta = Vec3::new(0.0, 0.0, e.vel_z * dt);
-            if e.alert && e.speed > 0.0 && dist > e.attack_range * 0.7 {
+            if e.alert && speed > 0.0 && dist > e.attack_range * 0.7 {
                 let dir = flat.normalize_or_zero();
-                delta.x = dir.x * e.speed * dt;
-                delta.y = dir.y * e.speed * dt;
+                delta.x = dir.x * speed * dt;
+                delta.y = dir.y * speed * dt;
                 e.strafe = 0.0;
             } else if self.time < e.reload_until {
                 e.strafe = 0.0; // 탄창을 가는 동안은 멈춘다 — 치고 들어갈 틈
             } else if e.strafe != 0.0 {
-                let side = e.left() * (e.strafe * e.speed * STRAFE_SPEED * dt);
+                let side = e.left() * (e.strafe * speed * STRAFE_SPEED * dt);
                 delta.x = side.x;
                 delta.y = side.y;
             }
@@ -1269,17 +1637,42 @@ impl World {
             }
 
             // 쏘기
-            e.cooldown -= dt;
+            e.cooldown -= dt * pace;
             if e.alert
+                && pace > 0.0
                 && e.sees_player
                 && dist <= e.attack_range
                 && e.cooldown <= 0.0
                 && self.time >= e.reload_until
+                && (e.guard <= 0.0 || e.faces(self.player.pos))
             {
                 e.cooldown = 1.0 / e.fire_rate;
                 e.shot_at = self.time;
                 // 몇 발마다 탄창 교체 — 플레이어가 치고 들어갈 틈
                 e.shots += 1;
+                let fire_kind = if e.melee() {
+                    EnemyFireKind::Assassin
+                } else if e.boss() {
+                    EnemyFireKind::Boss
+                } else if e.model == "bot_sniper" {
+                    EnemyFireKind::Sniper
+                } else if e.model == "bot_heavy" || e.shot.flies() {
+                    EnemyFireKind::Heavy
+                } else {
+                    EnemyFireKind::Trooper
+                };
+                if e.melee() {
+                    // 휘두르기 — 회피 중이면 헛친다
+                    let damage = e.might() as i32;
+                    self.sound_at(SoundEvent::EnemyFire(fire_kind), eye);
+                    if self.player.dodge <= 0.0 {
+                        self.hurt_player(damage, Some(i), eye);
+                        if self.state != State::Playing {
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 if e.shots >= ENEMY_MAGAZINE {
                     e.shots = 0;
                     e.reload_until = self.time + ENEMY_RELOAD;
@@ -1287,18 +1680,20 @@ impl World {
                 }
                 if e.shot.flies() {
                     // 투사체 — 지금 자리를 겨눈다(움직이면 피할 수 있다). 명중률이 낮을수록 흩어진다
-                    let (shot, damage, range) = (e.shot.clone(), e.damage, e.attack_range * 2.0);
+                    let (shot, damage, range) = (e.shot.clone(), e.might(), e.attack_range * 2.0);
                     let cone = ((1.0 - e.accuracy) * 5.0).to_radians();
                     let muzzle = e.muzzle();
                     let dir = shots::aim_at(eye, target, &shot);
                     let dir = spread(dir, cone, &mut self.rng);
-                    self.launch((eye, muzzle), dir, &shot, (damage, range), Some(i));
+                    self.sound_at(SoundEvent::EnemyFire(fire_kind), eye);
+                    self.launch((eye, muzzle), dir, &shot, (damage, range), Some(i), None);
                     continue;
                 }
                 let chance = e.accuracy * (1.0 - 0.5 * (dist / e.attack_range).min(1.0));
-                let damage = e.damage as i32;
+                let damage = e.might() as i32;
                 let from = e.muzzle();
                 let roll = next_f32(&mut self.rng);
+                self.sound_at(SoundEvent::EnemyFire(fire_kind), eye);
                 // 회피 중에는 맞지 않는다
                 let hit = roll < chance && self.player.dodge <= 0.0;
                 let to = if hit {
@@ -1326,10 +1721,11 @@ impl World {
                     to,
                     life: TRACER_LIFE,
                     mine: false,
+                    color: [1.0, 0.35, 0.25],
                     shooter: Some(i),
                 });
                 if hit {
-                    self.hurt_player(damage, Some(i));
+                    self.hurt_player(damage, Some(i), eye);
                     if self.state != State::Playing {
                         return;
                     }
@@ -1351,6 +1747,7 @@ impl World {
         if won {
             self.state = State::Won;
             self.say(String::from("승리!"));
+            self.sound(SoundEvent::Victory);
         }
     }
 }
@@ -1471,6 +1868,20 @@ fn move_body(
 }
 
 /// 방향을 원뿔 `angle`(라디안) 안에서 흔든다.
+/// 펌프식 재장전이 `t`(0~1) 만큼 됐을 때 지난 단계 — 넣은 탄 수, 다 넣고 당겼으면 하나 더.
+/// 길이의 비는 손 동작(시작 0.35 · 한 발 0.45 · 끝 0.45초)과 같다.
+fn pump_steps(shells: u32, t: f32) -> u32 {
+    let n = shells.max(1);
+    let total = 0.35 + 0.45 * n as f32 + 0.45;
+    let at = t * total - 0.35;
+    if at >= 0.45 * n as f32 {
+        n + 1
+    } else {
+        // 동작의 가운데에서 탄이 들어간다
+        ((at / 0.45 + 0.5).max(0.0) as u32).min(n)
+    }
+}
+
 /// 한 발에 시점이 들리는 양 (라디안) — 산탄총·저격은 크게, 기관단총은 작게.
 #[must_use]
 pub fn recoil_kick(w: &WeaponSpec) -> f32 {
@@ -1518,7 +1929,7 @@ fn next_u64(state: &mut u64) -> u64 {
 }
 
 /// `[0, 1)`.
-fn next_f32(state: &mut u64) -> f32 {
+pub(crate) fn next_f32(state: &mut u64) -> f32 {
     (next_u64(state) >> 40) as f32 / (1u64 << 24) as f32
 }
 
@@ -1541,6 +1952,7 @@ mod tests {
             center: [0.0, 0.0, -0.5],
             size: [100.0, 100.0, 1.0],
             color: [0.5; 3],
+            texture: String::new(),
         }];
         spec.enemies.clear();
         spec.player.spawn = [0.0, 0.0, 0.0];
@@ -1552,7 +1964,66 @@ mod tests {
             center,
             size,
             color: [0.5; 3],
+            texture: String::new(),
         }
+    }
+
+    /// 펌프는 한 발씩 넣는 소리 뒤에 당기는 소리, 볼트는 한 발에 한 번, 빈 총은 딸깍.
+    #[test]
+    fn reloads_bolts_and_aiming_make_their_own_sounds() {
+        use crate::spec::ReloadStyle;
+        let heard = |world: &mut World, ticks: usize, c: &Controls| {
+            let mut all = Vec::new();
+            for _ in 0..ticks {
+                world.step(DT, c);
+                all.extend(world.take_sounds().into_iter().map(|(e, _)| e));
+            }
+            all
+        };
+        let gun = |style: ReloadStyle, left: u32| {
+            let mut spec = empty_spec();
+            spec.weapons.truncate(1);
+            spec.weapons[0].reload_style = style;
+            spec.weapons[0].magazine = 6;
+            spec.weapons[0].reload_seconds = 2.0;
+            spec.weapons[0].fire_rate = 1.0;
+            let mut world = World::from_spec(&spec, 1);
+            run(&mut world, 30, Controls::default());
+            world.player.ammo[0] = left;
+            world.take_sounds();
+            world
+        };
+        let idle = Controls::default();
+        let count = |all: &[SoundEvent], e: SoundEvent| all.iter().filter(|x| **x == e).count();
+
+        let mut world = gun(ReloadStyle::Pump, 2);
+        let mut all = heard(
+            &mut world,
+            1,
+            &Controls {
+                reload: true,
+                ..idle
+            },
+        );
+        all.extend(heard(&mut world, 150, &idle));
+        assert_eq!(count(&all, SoundEvent::ReloadShell), 4, "{all:?}");
+        assert_eq!(count(&all, SoundEvent::Reload(ReloadStyle::Pump)), 1);
+        assert_eq!(all.last(), Some(&SoundEvent::Reload(ReloadStyle::Pump)));
+
+        let fire = Controls { fire: true, ..idle };
+        let mut world = gun(ReloadStyle::Bolt, 6);
+        let mut all = heard(&mut world, 1, &fire);
+        all.extend(heard(&mut world, 60, &idle));
+        assert_eq!(count(&all, SoundEvent::BoltCycle), 1, "{all:?}");
+
+        let mut world = gun(ReloadStyle::Mag, 0);
+        let all = heard(&mut world, 30, &fire);
+        assert_eq!(count(&all, SoundEvent::DryFire), 1);
+        assert_eq!(count(&all, SoundEvent::Reload(ReloadStyle::Mag)), 1);
+
+        let mut world = gun(ReloadStyle::Mag, 6);
+        let all = heard(&mut world, 60, &Controls { aim: true, ..idle });
+        assert_eq!(count(&all, SoundEvent::AimIn), 1);
     }
 
     #[test]
@@ -1625,6 +2096,9 @@ mod tests {
             height: 1.8,
             color: [1.0, 0.0, 0.0],
             model: String::new(),
+            guard: 0.0,
+            shield: 0,
+            organic: false,
             shot: ShotSpec::hitscan(),
         }
     }
@@ -2033,7 +2507,7 @@ mod tests {
         e.fit_width(0.5);
         assert!((e.half() - 0.5).abs() < 1e-6);
         e.fit_width(99.0);
-        assert!((e.half() - h * 0.4).abs() < 1e-6);
+        assert!((e.half() - h * 0.55).abs() < 1e-6);
         let m = e.muzzle();
         assert!(m.z > 0.5 && m.x > e.pos.x, "총구는 가슴 높이 앞");
     }
@@ -2160,5 +2634,59 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, [0, 1]);
+    }
+
+    /// 방패는 정면만 막고, 천천히 돌아서 옆이 열린다.
+    #[test]
+    fn a_shield_blocks_the_front_and_turns_slowly() {
+        let mut spec = empty_spec();
+        let mut foe = one_enemy([10.0, 0.0, 0.0]);
+        (foe.guard, foe.health, foe.speed) = (0.8, 100, 0.0);
+        spec.enemies.push(foe);
+        let mut w = World::from_spec(&spec, 1);
+        w.enemies[0].yaw = std::f32::consts::PI; // 플레이어(원점) 쪽
+        w.hurt_enemy(0, 50, Vec3::ZERO);
+        assert_eq!(w.enemies[0].health, 90, "정면");
+        w.hurt_enemy(0, 50, Vec3::new(20.0, 0.0, 0.0));
+        assert_eq!(w.enemies[0].health, 40, "뒤");
+        // 뒤로 돌아가면 1초로는 다 돌지 못한다
+        w.player.pos = Vec3::new(20.0, 0.0, 0.0);
+        run(&mut w, 60, Controls::default());
+        assert!(!w.enemies[0].faces(w.player.pos));
+        run(&mut w, 120, Controls::default());
+        assert!(w.enemies[0].faces(w.player.pos));
+    }
+
+    /// 근접 적은 붙어서 때리고 궤적을 남기지 않는다. 회피하면 헛친다.
+    #[test]
+    fn a_melee_enemy_closes_in_and_swings() {
+        let mut spec = empty_spec();
+        let mut foe = one_enemy([9.0, 0.0, 0.0]);
+        (foe.attack_range, foe.speed, foe.fire_rate) = (2.4, 6.0, 1.0);
+        foe.accuracy = 1.0;
+        spec.enemies.push(foe);
+        let mut w = World::from_spec(&spec, 1);
+        let full = w.player.health;
+        run(&mut w, 20, Controls::default());
+        assert_eq!(w.player.health, full, "멀면 못 때린다");
+        run(&mut w, 100, Controls::default());
+        assert!(w.player.health < full && w.tracers.is_empty());
+        let gap = w.enemies[0].pos.distance(w.player.pos);
+        assert!((1.0..2.4).contains(&gap), "{gap}");
+        assert!(w.enemies[0].reload_until < w.time, "탄창이 없다");
+    }
+
+    /// 보스는 소총 한 발에 움찔하지 않지만 큰 피해에는 움찔한다.
+    #[test]
+    fn big_enemies_shrug_off_small_hits() {
+        let mut spec = empty_spec();
+        let mut foe = one_enemy([9.0, 0.0, 0.0]);
+        foe.health = 1200;
+        spec.enemies.push(foe);
+        let mut w = World::from_spec(&spec, 1);
+        w.hurt_enemy(0, 20, Vec3::ZERO);
+        assert!(w.enemies[0].hit_at.is_infinite());
+        w.hurt_enemy(0, 100, Vec3::ZERO);
+        assert!(w.enemies[0].hit_at.is_finite());
     }
 }

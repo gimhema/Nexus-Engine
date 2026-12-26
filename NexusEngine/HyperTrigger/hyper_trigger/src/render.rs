@@ -100,12 +100,13 @@ fn cube_part(face: usize, k: f32, glow: bool) -> MeshPart {
 
 /// 구운 지형의 재질 — 색과 빛은 정점에 있다(알베도 × 구운 빛). 외곽선 없음.
 #[must_use]
-pub fn baked_part(count: u32) -> MeshPart {
+pub fn baked_part(first: u32, count: u32, (texture, gain): (TextureId, f32)) -> MeshPart {
+    let [r, g, b] = encode(Vec3::splat(gain));
     MeshPart {
-        first: 0,
+        first,
         count,
-        texture: TextureId::WHITE,
-        color: [1.0; 4],
+        texture,
+        color: [r, g, b, 1.0],
         shade: [1.0; 3],
         alpha: MeshAlpha::Opaque,
         unlit: false,
@@ -349,6 +350,71 @@ fn draw_projectile(
     }
 }
 
+/// 3인칭 몸 — 대기와 걷기를 걷는 정도만큼 섞는다. 모델이 없으면 상자 둘.
+fn draw_body(
+    f: &Frame<'_>,
+    meshes: Meshes,
+    character: Vec3,
+    out: &mut Vec<RenderCommand>,
+    joints: &mut Vec<Mat4>,
+) {
+    let w = f.world;
+    let Some(b) = w.body_pose(f.alpha) else {
+        return;
+    };
+    // 벽에 밀려 카메라가 머리에 붙으면 몸속이 보인다 — 그리지 않는다
+    let head = b.feet + Vec3::Z * crate::sim::EYE_HEIGHT;
+    if f.camera.pos.distance(head) < 0.8 {
+        return;
+    }
+    let factor = probe_factor(f.probes, b.feet + Vec3::Z, character);
+    let tint = lit_color([1.0; 3], factor);
+    out.push(RenderCommand::DrawMesh {
+        mesh: meshes.shadow,
+        transform: on_ground(w, b.feet, 1.5),
+        tint: [1.0; 4],
+        joints: None,
+        dye: [1.0; 4],
+    });
+    let Some(model) = f.models.get(PLAYER_BODY) else {
+        let rot = Quat::from_rotation_z(b.yaw);
+        for (z, size) in [
+            (0.72, Vec3::new(0.35, 0.5, 1.44)),
+            (1.62, Vec3::splat(0.32)),
+        ] {
+            out.push(draw(
+                meshes.lit,
+                Mat4::from_scale_rotation_translation(size, rot, b.feet + Vec3::Z * z),
+                lit_color([0.6, 0.25, 0.2], factor),
+            ));
+        }
+        return;
+    };
+    let joints_at = model.skinned().then(|| {
+        let looped = |name: &str, turns: f32| {
+            let d = model.clip_duration(name).unwrap_or(1.0);
+            model.pose(Some(name), turns.rem_euclid(1.0) * d)
+        };
+        let rest = model.clip_duration("idle").unwrap_or(1.0).max(1e-3);
+        let idle = looped("idle", w.time / rest);
+        let walk = looped("walk", b.stride / BODY_STRIDE);
+        let at = joints.len() as u32;
+        joints.extend(
+            idle.iter()
+                .zip(&walk)
+                .map(|(i, k)| *i * (1.0 - b.walk) + *k * b.walk),
+        );
+        at
+    });
+    out.push(RenderCommand::DrawMesh {
+        mesh: model.mesh,
+        transform: model.transform(b.feet, b.yaw, model.height()),
+        tint: [tint[0], tint[1], tint[2], 1.0],
+        joints: joints_at,
+        dye: [1.0; 4],
+    });
+}
+
 /// 자국·투사체·맞은 자리 이펙트.
 ///
 /// 이펙트는 상태를 들지 않는다 — 조각의 자리와 크기는 씨앗과 나이로만 정해진다. 낮음 품질은 조각을 절반만 낸다.
@@ -414,6 +480,14 @@ fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<Ren
             (v.normalize_or(i.normal) + i.normal).normalize_or(i.normal)
         };
         let half = |n: u32| if f.high { n } else { n.div_ceil(2) };
+        // 눈앞에서 터져도 화면을 덮지 않게 — 조각 지름을 눈까지 거리의 `k` 배까지만
+        let fit = |at: Vec3, size: f32, k: f32| {
+            if f.playing {
+                size.min(at.distance(f.camera.pos) * k)
+            } else {
+                size
+            }
+        };
         let lit = |color: [f32; 3]| lit_color(color, probe_factor(f.probes, i.pos, character));
         let sparks = |count: u32, speed: f32, size: f32, color, out: &mut Vec<_>| {
             for n in 0..half(count) {
@@ -440,8 +514,9 @@ fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<Ren
                     ));
                 }
             }
-            ImpactKind::Enemy => {
-                let flash = 0.22 * (1.0 - k * 3.0).max(0.0);
+            ImpactKind::Enemy | ImpactKind::Crit => {
+                let crit = i.kind == ImpactKind::Crit;
+                let flash = if crit { 0.4 } else { 0.22 } * (1.0 - k * 3.0).max(0.0);
                 if flash > 0.0 {
                     out.push(draw(
                         meshes.ball_glow,
@@ -449,7 +524,48 @@ fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<Ren
                         [1.0, 0.95, 0.8],
                     ));
                 }
-                sparks(8, 6.0, 0.05, [1.0, 0.6, 0.2], out);
+                if crit {
+                    sparks(14, 9.0, 0.06, [1.0, 0.95, 0.7], out);
+                } else {
+                    sparks(8, 6.0, 0.05, [1.0, 0.6, 0.2], out);
+                }
+            }
+            ImpactKind::Emp(r) | ImpactKind::Radiation(r) => {
+                // 바닥을 따라 퍼지는 고리와 튀는 불똥 — 둘은 색으로 가른다
+                let emp = matches!(i.kind, ImpactKind::Emp(_));
+                let color = if emp {
+                    [0.35, 0.75, 1.0]
+                } else {
+                    [0.7, 1.0, 0.2]
+                };
+                let grow = r * (1.0 - (1.0 - k).powi(3));
+                let count = half(28);
+                for n in 0..count {
+                    let a = n as f32 / count as f32 * std::f32::consts::TAU;
+                    let dir = Vec3::new(a.cos(), a.sin(), 0.0);
+                    let wave = if emp { (rand(n) - 0.5) * 0.5 } else { 0.0 };
+                    let at = i.pos + dir * grow + Vec3::Z * wave;
+                    let s = r * 0.05 * (1.0 - k);
+                    out.push(draw(
+                        meshes.ball_glow,
+                        streak(
+                            at,
+                            Vec3::new(-a.sin(), a.cos(), wave),
+                            r * 0.2,
+                            fit(at, s, 0.1),
+                        ),
+                        color,
+                    ));
+                }
+                let core = r * 0.35 * (1.0 - k * 2.5).max(0.0);
+                if core > 0.0 {
+                    out.push(draw(
+                        meshes.ball_glow,
+                        boxed(i.pos, Vec3::splat(fit(i.pos, core, 0.3))),
+                        color.map(|c| c * 0.5 + 0.5),
+                    ));
+                }
+                sparks(10, r * 2.5, 0.06, color, out);
             }
             ImpactKind::Blast(r) => {
                 // 흰 불덩이가 부풀었다 꺼지고, 주황 불꽃이 퍼지고, 회색 연기가 남는다
@@ -458,7 +574,7 @@ fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<Ren
                 if core > 0.0 {
                     out.push(draw(
                         meshes.ball_glow,
-                        boxed(i.pos, Vec3::splat(core)),
+                        boxed(i.pos, Vec3::splat(fit(i.pos, core, 0.5))),
                         [1.0, 0.95, 0.75],
                     ));
                 }
@@ -468,19 +584,18 @@ fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<Ren
                     if fire > 0.0 {
                         out.push(draw(
                             meshes.ball_glow,
-                            boxed(at, Vec3::splat(fire)),
+                            boxed(at, Vec3::splat(fit(at, fire, 0.22))),
                             [1.0, 0.45 + 0.25 * rand(n + 250), 0.12],
                         ));
                     }
                     let up = Vec3::Z * (r * 0.25 * k);
                     let smoke = r * (0.28 + 0.15 * rand(n + 300)) * (k * 4.0).min(1.0) * (1.0 - k);
+                    let at = at + up + scatter(n + 350) * (r * 0.15);
                     out.push(draw(
                         meshes.ball,
-                        boxed(
-                            at + up + scatter(n + 350) * (r * 0.15),
-                            Vec3::splat(smoke.max(1e-3)),
-                        ),
-                        lit([0.34, 0.32, 0.34]),
+                        boxed(at, Vec3::splat(fit(at, smoke, 0.18).max(1e-3))),
+                        // 벽 속 프로브는 어두워 연기가 새까매진다 — 바닥 밝기를 둔다
+                        lit(SMOKE).map(|c| c.max(0.42)),
                     ));
                 }
                 sparks(8, r * 4.0, 0.06, [1.0, 0.8, 0.4], out);
@@ -488,6 +603,9 @@ fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<Ren
         }
     }
 }
+
+/// 폭발 연기 색.
+const SMOKE: [f32; 3] = [0.66, 0.62, 0.6];
 
 /// GPU 에 올린 지형 조각.
 #[derive(Clone, Debug)]
@@ -571,6 +689,9 @@ pub struct Frame<'a> {
 
 /// 1인칭 손 모델 — 엔진 모델 폴더의 이 이름이 있으면 총을 쥔 손을 그린다.
 pub const VIEWMODEL_HANDS: &str = "fps_dragonkin_hands";
+/// 대기실에서 3인칭으로 보이는 전신 모델과, 걷기 클립 한 바퀴에 나아가는 거리 (m).
+pub const PLAYER_BODY: &str = "hero_dragonkin";
+pub const BODY_STRIDE: f32 = 1.34;
 /// 왼 손목 그래플 장치와 갈고리 모델 (그래플 능력이 있을 때).
 pub const GRAPPLE_LAUNCHER: &str = "fps_grapple_launcher";
 pub const GRAPPLE_HOOK: &str = "grapple_hook";
@@ -1148,6 +1269,68 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         });
     }
 
+    // 「한 꼬치」로 이어진 적들 사이의 끈
+    let mut last: Option<(u32, Vec3)> = None;
+    for e in w.enemies.iter().filter(|e| e.alive()) {
+        let Some((group, _)) = e.linked(w.time) else {
+            continue;
+        };
+        let at = e.bounds().center();
+        if let Some(m) = last
+            .filter(|l| l.0 == group)
+            .and_then(|l| beam(l.1, at, 0.02))
+        {
+            out.push(draw(meshes.glow, m, [1.0, 0.45, 0.6]));
+        }
+        last = Some((group, at));
+    }
+
+    // 떨어진 무기 — 도는 모델과 등급 색 빛기둥 (등급이 높을수록 높다)
+    for d in &w.drops {
+        if !in_view(f.camera, d.pos + Vec3::Z, 2.5, limit.min(120.0)) {
+            continue;
+        }
+        let color = d.item.rarity.color();
+        let pop = ((w.time - d.born) * 4.0).clamp(0.0, 1.0);
+        // 줍는 거리에서는 기둥을 낮춘다 — 조준점을 가리지 않게
+        let near = f.playing && d.pos.distance(w.player.pos) < 3.5;
+        let tall = if near {
+            0.4
+        } else {
+            1.0 + 0.7 * f32::from(d.item.rarity as u8)
+        } * pop;
+        out.push(draw(
+            meshes.glow,
+            boxed(
+                d.pos + Vec3::Z * (tall * 0.5),
+                Vec3::new(0.035, 0.035, tall),
+            ),
+            color,
+        ));
+        out.push(draw(
+            meshes.glow,
+            boxed(d.pos + Vec3::Z * 0.02, Vec3::new(0.5, 0.5, 0.02) * pop),
+            color,
+        ));
+        if let Some(model) = f.models.get(&d.weapon.model) {
+            let at = d.pos + Vec3::Z * (0.55 + 0.06 * (w.time * 2.0 + d.born).sin());
+            let light = probe_factor(f.probes, at, character);
+            let [r, g, b] = lit_color([1.0; 3], light);
+            let joints_at = model.skinned().then(|| {
+                let at = joints.len() as u32;
+                joints.extend(model.pose(None, 0.0));
+                at
+            });
+            out.push(RenderCommand::DrawMesh {
+                mesh: model.mesh,
+                transform: model.transform(at, w.time * 1.2 + d.born, model.height()),
+                tint: [r, g, b, 1.0],
+                joints: joints_at,
+                dye: [1.0; 4],
+            });
+        }
+    }
+
     // 소품 — 모델만 (없으면 그리지 않는다). 밝기는 그 자리의 프로브, 발밑에 둥근 그림자
     for p in &w.props {
         let Some(model) = f.models.get(&p.model) else {
@@ -1188,6 +1371,34 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         }
         let half = e.half();
         let factor = probe_factor(f.probes, pos + Vec3::Z * (e.height * 0.6), character);
+        // 상태이상 — 몸이 그 색으로 물들고 둘레에 빛 조각이 돈다
+        let mut wash = [1.0f32; 3];
+        for (k, s) in e.afflict.statuses.iter().enumerate() {
+            let c = s.element.color();
+            wash = std::array::from_fn(|n| wash[n] * (0.45 + 0.65 * c[n]));
+            for n in 0..if f.high { 5u32 } else { 3 } {
+                let turn = w.time * 2.6 + n as f32 * 2.4 + k as f32;
+                let rise = (w.time * 0.7 + n as f32 * 0.37).fract();
+                let at = pos
+                    + Vec3::new(turn.cos(), turn.sin(), 0.0) * (half * 1.25)
+                    + Vec3::Z * (e.height * (0.15 + 0.85 * rise));
+                let size = e.height * 0.045 * (1.0 - rise * 0.6);
+                out.push(draw(meshes.ball_glow, boxed(at, Vec3::splat(size)), c));
+            }
+        }
+        if e.stunned(w.time) {
+            for n in 0..3 {
+                let a = w.time * 7.0 + n as f32 * 2.1;
+                let at = pos
+                    + Vec3::new(a.cos(), a.sin(), 0.0) * (e.height * 0.16)
+                    + Vec3::Z * (e.height * 1.08);
+                out.push(draw(
+                    meshes.ball_glow,
+                    boxed(at, Vec3::splat(e.height * 0.05)),
+                    [0.55, 0.85, 1.0],
+                ));
+            }
+        }
         if let Some(model) = f.models.get(&e.model) {
             // 맞은 순간은 하얗게 번쩍
             let light = if e.flash > 0.0 { factor * 2.5 } else { factor };
@@ -1222,7 +1433,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
             out.push(RenderCommand::DrawMesh {
                 mesh: model.mesh,
                 transform: model.transform(pos, e.yaw, e.height),
-                tint: [r, g, b, 1.0],
+                tint: [r * wash[0], g * wash[1], b * wash[2], 1.0],
                 joints: joints_at,
                 dye: [1.0; 4],
             });
@@ -1338,7 +1549,11 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     }
 
     // 1인칭 총 모델과 그 총구 (월드) — 내 궤적도 총구에서 나간다
-    let holding = f.playing && w.state != State::Lost && w.hands_visible();
+    if f.playing {
+        draw_body(f, meshes, character, out, joints);
+    }
+    let holding =
+        f.playing && w.state != State::Lost && w.hands_visible() && w.player.body.settled();
     let kick = if w.player.muzzle > 0.0 { 0.04 } else { 0.0 };
     let gun_model = w
         .weapon()
@@ -1545,18 +1760,13 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
 
     // 탄 궤적
     for t in &w.tracers {
-        let color = if t.mine {
-            [1.0, 0.92, 0.55]
-        } else {
-            [1.0, 0.35, 0.25]
-        };
         let from = match (gun_view, t.shooter) {
             (Some((_, _, tip)), _) if t.mine => tip,
             (_, Some(i)) => enemy_muzzles.get(i).copied().flatten().unwrap_or(t.from),
             _ => t.from,
         };
         if let Some(m) = beam(from, t.to, 0.012) {
-            out.push(draw(meshes.glow, m, color));
+            out.push(draw(meshes.glow, m, t.color));
         }
     }
 

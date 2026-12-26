@@ -75,6 +75,9 @@ pub struct Settings {
     pub crosshair_color: usize,
     pub crosshair_gap: u32,
     pub crosshair_dot: bool,
+    /// 효과음과 배경음악 음량 (0~1).
+    pub sfx_volume: f32,
+    pub music_volume: f32,
 }
 
 impl Default for Settings {
@@ -87,6 +90,8 @@ impl Default for Settings {
             crosshair_color: 0,
             crosshair_gap: 6,
             crosshair_dot: true,
+            sfx_volume: 0.75,
+            music_volume: 0.45,
         }
     }
 }
@@ -146,6 +151,8 @@ impl Settings {
         };
         self.mouse_sens = fix(self.mouse_sens, MOUSE_SENS, base.mouse_sens);
         self.ads_sens = fix(self.ads_sens, ADS_SENS, base.ads_sens);
+        self.sfx_volume = fix(self.sfx_volume, (0.0, 1.0), base.sfx_volume);
+        self.music_volume = fix(self.music_volume, (0.0, 1.0), base.music_volume);
         self.crosshair_gap = self.crosshair_gap.clamp(CROSSHAIR_GAP.0, CROSSHAIR_GAP.1);
         if self.crosshair_color >= CROSSHAIR_COLORS.len() {
             self.crosshair_color = base.crosshair_color;
@@ -154,6 +161,12 @@ impl Settings {
             self.resolution = base.resolution;
         }
         self
+    }
+
+    /// 효과음·배경음악 음량.
+    #[must_use]
+    pub fn volumes(&self) -> (f32, f32) {
+        (self.sfx_volume, self.music_volume)
     }
 
     pub fn cycle_display_mode(&mut self, step: i64) {
