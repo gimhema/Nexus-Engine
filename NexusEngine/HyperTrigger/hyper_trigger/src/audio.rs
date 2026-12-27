@@ -350,6 +350,7 @@ fn level(key: &str) -> f32 {
         "harvest_gain" | "ship_hum_loop" => 0.22,
         _ if key.ends_with("_loop") => 0.32,
         "turret_fire" | "module_hit" => 0.4,
+        "companion_fire" => 0.25,
         _ if key.starts_with("wpn_reload_") => 0.6,
         _ if key.starts_with("wpn_") => 0.5,
         _ if key.starts_with("reaction_") => 0.65,

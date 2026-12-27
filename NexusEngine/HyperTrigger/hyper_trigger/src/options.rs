@@ -246,6 +246,12 @@ impl OptionTable {
         serde_json::from_str(&text).map_err(|e| format!("{TABLE}: {e}"))
     }
 
+    /// 옵션의 이름.
+    #[must_use]
+    pub fn name(&self, id: &str) -> Option<&str> {
+        self.options.iter().find(|o| o.id == id).map(|o| &*o.name)
+    }
+
     /// 뽑기에 쓸 만한 표인가.
     #[must_use]
     pub fn can_roll(&self) -> bool {

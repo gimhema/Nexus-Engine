@@ -16,7 +16,9 @@
 
 pub mod body;
 pub mod element;
-mod gear;
+pub mod gear;
+pub mod helper;
+pub mod items;
 pub mod parkour;
 mod paths;
 pub mod perks;
@@ -706,6 +708,10 @@ pub struct World {
     /// 찍은 특성 (`sim/perks.rs`) 과 싸우는 동안 변하는 것, 특성을 더하기 전의 이동 능력.
     pub perks: perks::Perks,
     edge: perks::Edge,
+    /// 소모품 — `items.rs`.
+    aid: items::Aid,
+    /// 전투 비서 — `helper.rs`.
+    helper: Option<helper::Helper>,
     base_moves: MoveSpec,
     /// 무기마다 이어지는 옵션 상태 (`sim/gear.rs`).
     trigs: Vec<gear::Trig>,
@@ -858,6 +864,8 @@ impl World {
             paths: paths::Paths::default(),
             perks: perks::Perks::default(),
             edge: perks::Edge::default(),
+            aid: items::Aid::default(),
+            helper: None,
             base_moves: spec.player.moves.clone(),
         }
     }
@@ -992,8 +1000,10 @@ impl World {
         self.step_place();
         self.step_body(dt);
         self.step_afflictions(dt);
+        self.step_items(dt);
         if !self.place.peaceful {
             self.step_posts(dt);
+            self.step_helper(dt);
         }
         self.step_enemies(dt);
         self.step_paths();
@@ -1272,10 +1282,11 @@ impl World {
         let now = self.time;
         self.step_perks(dt);
         let reload_pace = self.reload_pace();
+        let busy = self.hands_in_use();
         let p = &mut self.player;
         // 벽·난간을 잡은 동안은 새로 쏘거나 재장전하지 못한다
         let mut c = *c;
-        if p.parkour.hands_busy() {
+        if busy || p.parkour.hands_busy() {
             c.fire = false;
             c.reload = false;
         }
@@ -1338,7 +1349,7 @@ impl World {
         }
 
         // 쏘기
-        let frenzied = self.frenzied();
+        let frenzied = self.frenzied() || self.supplied();
         let p = &mut self.player;
         p.cooldown = (p.cooldown - dt).max(0.0);
         let loaded = magazine == 0 || p.ammo.get(p.weapon).is_some_and(|&a| a > 0);

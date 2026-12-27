@@ -9,6 +9,7 @@ mod app;
 mod armory;
 mod audio;
 mod bake;
+mod field;
 mod game_ui;
 mod generate;
 mod icon_art;
@@ -24,11 +25,13 @@ mod project;
 mod render;
 mod settings;
 mod sfx_gen;
+mod shipyard;
 mod sim;
 mod sky;
 mod spec;
 mod surface;
 mod traits;
+mod workshop;
 
 use nexus_platform::WindowConfig;
 

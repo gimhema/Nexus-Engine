@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::sim::Aabb;
-use crate::sim::place::{Camp, Exit, Interact, Mission, Place, Region};
+use crate::sim::place::{Camp, Exit, Interact, Mission, MissionCamp, Place, Region};
 use crate::sim::rank::MAX_LEVEL;
 use crate::spec::{EnemySpec, GameSpec, PropSpec, ShotSpec};
 
@@ -115,24 +115,42 @@ impl WorldSet {
             .maps
             .iter()
             .filter(|m| m.kind != MapKind::Lobby)
-            .map(|m| Mission {
-                map: m.id.clone(),
-                name: m.name.clone(),
-                detail: match self.read_map(&m.id) {
-                    Ok(to) => {
-                        let levels = to.encounters.iter().map(|e| camp_level(&e.extra));
-                        let (lo, hi) = (levels.clone().min(), levels.max());
-                        format!(
-                            "{:.0} × {:.0}m · 거점 {} · 레벨 {}~{}",
+            .map(|m| {
+                let to = self.read_map(&m.id);
+                let mut camps: Vec<MissionCamp> = (to.iter())
+                    .flat_map(|to| {
+                        to.encounters
+                            .iter()
+                            .enumerate()
+                            .map(move |(n, e)| (to, n, e))
+                    })
+                    .map(|(to, n, e)| MissionCamp {
+                        name: camp_name(to, Vec3::from(e.pos), n),
+                        level: camp_level(&e.extra),
+                        boss: e.enemies.iter().any(|g| g.kind.starts_with("boss_")),
+                    })
+                    .collect();
+                camps.sort_by_key(|c| c.level);
+                let level = |c: Option<&MissionCamp>| c.map_or(1, |c| c.level);
+                let (lo, hi) = (level(camps.first()), level(camps.last()));
+                let about = m.extra.get("about").and_then(serde_json::Value::as_str);
+                Mission {
+                    map: m.id.clone(),
+                    name: m.name.clone(),
+                    detail: match &to {
+                        Ok(to) => format!(
+                            "{:.0} × {:.0}m · 거점 {} · 레벨 {lo}~{hi}",
                             to.size[0],
                             to.size[1],
-                            to.encounters.len(),
-                            lo.unwrap_or(1),
-                            hi.unwrap_or(1),
-                        )
-                    }
-                    Err(_) => String::from("열 수 없음"),
-                },
+                            camps.len(),
+                        ),
+                        Err(_) => String::from("열 수 없음"),
+                    },
+                    about: about.unwrap_or("").to_owned(),
+                    levels: (lo, hi),
+                    camps,
+                    open: to.is_ok(),
+                }
             })
             .collect();
         Ok(level)
@@ -303,6 +321,16 @@ fn archetype(kind: &str) -> EnemySpec {
 }
 
 /// 거점의 지역 레벨 — `map.json` 의 덧붙인 필드 `level`. 없으면 1.
+/// 거점 이름 — 그 자리를 품은 지역 이름, 없으면 차례.
+fn camp_name(map: &Map, at: Vec3, n: usize) -> String {
+    let inside = |c: [f32; 3], size: [f32; 3]| {
+        let off = (Vec3::from(c) - at).abs();
+        off.cmple(Vec3::from(size) * 0.5).all()
+    };
+    let region = map.regions.iter().find(|r| inside(r.center, r.size));
+    region.map_or_else(|| format!("거점 {}", n + 1), |r| r.name.clone())
+}
+
 fn camp_level(extra: &nexus_world::ExtraFields) -> u32 {
     let level = extra.get("level").and_then(serde_json::Value::as_u64);
     level.map_or(1, |l| l.clamp(1, u64::from(MAX_LEVEL)) as u32)
@@ -410,17 +438,7 @@ fn build(id: &str, map: &Map, spawn: &str, base: &GameSpec) -> Result<Level, Str
             }
         }
         let at = Vec3::from(e.pos);
-        // 거점 이름 — 그 자리를 품은 지역 이름, 없으면 차례
-        let name = map
-            .regions
-            .iter()
-            .find(|r| {
-                (Vec3::from(r.center) - at)
-                    .abs()
-                    .cmple(Vec3::from(r.size) * 0.5)
-                    .all()
-            })
-            .map_or_else(|| format!("거점 {}", camps.len() + 1), |r| r.name.clone());
+        let name = camp_name(map, at, camps.len());
         camps.push(Camp {
             name,
             pos: at,

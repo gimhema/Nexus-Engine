@@ -73,6 +73,21 @@ pub struct Mission {
     pub map: String,
     pub name: String,
     pub detail: String,
+    /// 맵 목록에 적은 설명 (`about`).
+    pub about: String,
+    /// 거점 레벨의 가장 낮은 것과 높은 것.
+    pub levels: (u32, u32),
+    /// 레벨 순.
+    pub camps: Vec<MissionCamp>,
+    /// 맵을 읽을 수 있다.
+    pub open: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MissionCamp {
+    pub name: String,
+    pub level: u32,
+    pub boss: bool,
 }
 
 /// 배치 자리 표시 — 규칙은 `nest.rs`, 여기는 그릴 것만 안다.

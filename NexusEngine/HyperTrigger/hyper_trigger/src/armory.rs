@@ -11,7 +11,7 @@ use crate::traits::SLOTS_MAX;
 use nexus_ui::{Row, UiEvent, Value, ValueMap};
 
 /// 이 화면들이 열려 있을 때만 값을 채운다.
-pub const SCREENS: [&str; 8] = [
+pub const SCREENS: [&str; 10] = [
     "inventory",
     "dismantle",
     "weapon_mod",
@@ -19,7 +19,9 @@ pub const SCREENS: [&str; 8] = [
     "traits",
     "mission",
     "nest",
+    "craft",
     "rest",
+    "ship",
 ];
 /// 보관함 한 쪽의 칸 수 (8 × 5).
 const PAGE: usize = 40;
@@ -64,6 +66,17 @@ pub enum Act {
     BuildModule,
     Rest,
     Warp(usize),
+    /// 제작 — 물건·주문은 0 부터.
+    Recipe(usize),
+    MakeItem,
+    Queue,
+    QueueRepeat,
+    Order(usize),
+    OrderUp,
+    OrderCancel,
+    /// 함선 확장 — 0 부터.
+    Upgrade(usize),
+    BuyUpgrade,
 }
 
 impl Act {
@@ -99,6 +112,15 @@ impl Act {
             "remove_module" => Self::RemoveModule,
             "repair_module" => Self::RepairModule,
             "build_module" => Self::BuildModule,
+            "select_recipe" => Self::Recipe(index()?),
+            "craft_now" => Self::MakeItem,
+            "queue_add" => Self::Queue,
+            "queue_repeat" => Self::QueueRepeat,
+            "select_order" => Self::Order(index()?),
+            "order_up" => Self::OrderUp,
+            "order_cancel" => Self::OrderCancel,
+            "select_upgrade" => Self::Upgrade(index()?),
+            "buy_upgrade" => Self::BuyUpgrade,
             "rest" => Self::Rest,
             "warp_to" => Self::Warp(index()?),
             _ => return None,
@@ -119,6 +141,8 @@ pub struct Armory {
     parts_page: usize,
     pub preset: Option<usize>,
     pub nest: crate::nest::View,
+    /// 출격 화면에서 고른 지역.
+    pub mission: Option<usize>,
 }
 
 fn step(at: usize, by: i64, len: usize) -> usize {

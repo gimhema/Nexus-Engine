@@ -36,7 +36,7 @@ const LOG_CHARS: &str =
     "처치 에게 쓰러졌다 자기 폭발에 추락했다 승리! 저장된 진행이 없어 새로 시작 초 m";
 
 /// 게임이 더한 기본 화면 — `(이름, 내용, 부품인가)`. 전투 화면과 카드는 `ui_samples/weapon_system` 에서 왔다.
-const GAME_SCREENS: [(&str, &str, bool); 29] = [
+const GAME_SCREENS: [(&str, &str, bool); 39] = [
     (
         "cost_row",
         include_str!("../ui/parts/cost_row.ui.ron"),
@@ -63,6 +63,48 @@ const GAME_SCREENS: [(&str, &str, bool); 29] = [
     (
         "warp_row",
         include_str!("../ui/parts/warp_row.ui.ron"),
+        true,
+    ),
+    ("craft", include_str!("../ui/craft.ui.ron"), false),
+    ("ship", include_str!("../ui/ship.ui.ron"), false),
+    (
+        "upgrade_row",
+        include_str!("../ui/parts/upgrade_row.ui.ron"),
+        true,
+    ),
+    (
+        "recipe_row",
+        include_str!("../ui/parts/recipe_row.ui.ron"),
+        true,
+    ),
+    (
+        "queue_row",
+        include_str!("../ui/parts/queue_row.ui.ron"),
+        true,
+    ),
+    (
+        "quick_item_slot",
+        include_str!("../ui/parts/quick_item_slot.ui.ron"),
+        true,
+    ),
+    (
+        "proc_row",
+        include_str!("../ui/parts/proc_row.ui.ron"),
+        true,
+    ),
+    (
+        "mission_desc",
+        include_str!("../ui/parts/mission_desc.ui.ron"),
+        true,
+    ),
+    (
+        "mission_camp_row",
+        include_str!("../ui/parts/mission_camp_row.ui.ron"),
+        true,
+    ),
+    (
+        "mission_res_row",
+        include_str!("../ui/parts/mission_res_row.ui.ron"),
         true,
     ),
     ("hud", include_str!("../ui/hud.ui.ron"), false),
@@ -146,7 +188,23 @@ macro_rules! images {
         [$(($name, include_bytes!(concat!("../ui/images/", $name, ".png")).as_slice())),*]
     };
 }
-const GAME_IMAGES: [(&str, &[u8]); 45] = images![
+const GAME_IMAGES: [(&str, &[u8]); 64] = images![
+    "cmp_boss",
+    "cmp_broken",
+    "cmp_camp",
+    "cmp_module",
+    "cmp_node",
+    "cmp_ship",
+    "cmp_warp",
+    "comp_combat",
+    "comp_maker",
+    "item_ammo_box",
+    "item_injector",
+    "proc_baton",
+    "proc_first",
+    "proc_last",
+    "proc_streak",
+    "region_wasteland",
     "loot_btn_primary",
     "mod_harvester",
     "mod_turret",
@@ -191,11 +249,23 @@ const GAME_IMAGES: [(&str, &[u8]); 45] = images![
     "wp_rocket_launcher",
     "wp_shotgun",
     "wp_smg",
+    "up_foundry",
+    "up_hangar",
+    "up_storage",
     "wp_sniper_rifle"
 ];
 
 /// 버튼·판의 겉모습 — 디자이너가 고친 것. 프로젝트의 `theme.ron` 이 있으면 그쪽을 쓴다.
 const GAME_THEME: &str = include_str!("../ui/theme.ron");
+
+/// 내장 그림의 PNG.
+#[must_use]
+pub fn picture_bytes(name: &str) -> Option<&'static [u8]> {
+    GAME_IMAGES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, b)| *b)
+}
 
 /// 내장 그림에 있는 이름인가.
 #[must_use]
@@ -393,6 +463,9 @@ pub enum Command {
     SelectWeapon(usize),
     /// 출격 화면의 몇째 지역 (0 부터).
     Travel(usize),
+    /// 출격 화면에서 지역을 고른다 (0 부터) · 고른 곳으로 떠난다.
+    PickMission(usize),
+    Depart,
     /// 다음(1)·이전(-1) 무기.
     StepWeapon(i64),
     OpenScreen(String),
@@ -427,6 +500,8 @@ impl Command {
             "quit_to_observe" => Self::Observe,
             "select_weapon" => Self::SelectWeapon(usize::try_from(int()? - 1).ok()?),
             "travel" => Self::Travel(usize::try_from(int()? - 1).ok()?),
+            "select_mission" => Self::PickMission(usize::try_from(int()? - 1).ok()?),
+            "depart" => Self::Depart,
             "next_weapon" => Self::StepWeapon(1),
             "prev_weapon" => Self::StepWeapon(-1),
             "open_screen" => Self::OpenScreen(ev.args.first()?.as_str()?.to_owned()),
@@ -515,6 +590,9 @@ pub fn fit(w: f32, h: f32) -> (u32, f32) {
     (up as u32, shrink(w, h, (680.0, 580.0)))
 }
 
+/// 뷰 크기와, 거기서 위젯이 놓인 자리.
+type Placed = ((f32, f32), Option<[f32; 4]>);
+
 /// 게임 UI — 화면 스택과 그 재료.
 #[derive(Debug)]
 pub struct GameUi {
@@ -525,6 +603,8 @@ pub struct GameUi {
     screens: BTreeMap<String, Screen>,
     /// 아직 GPU 에 올리지 않은 그림.
     pending: BTreeMap<String, Image>,
+    /// `compass_rect` 가 찾아 둔 것 — 뷰 크기와 자리.
+    placed: Option<Placed>,
     textures: BTreeMap<String, TextureId>,
     base_scale: u32,
     reticle: Reticle,
@@ -551,6 +631,7 @@ impl GameUi {
             catalog: a.catalog,
             screens: a.screens,
             pending: a.images,
+            placed: None,
             textures: BTreeMap::new(),
             calm: false,
             reticle: Reticle::of(settings),
@@ -570,6 +651,7 @@ impl GameUi {
         self.base_scale = next.base_scale;
         self.catalog = next.catalog;
         self.screens = next.screens;
+        self.placed = None;
         self.pending = next.pending;
         self.reticle = next.reticle;
         self.glyphs_failed = false;
@@ -615,7 +697,7 @@ impl GameUi {
 
     /// 함선 화면에 나올 수 있는 글자를 미리 넣는다.
     pub fn note_nest(&mut self, table: &crate::nest::NestTable) {
-        self.ui.note_text("기지자원전초리비어있음분당가득참지금는곳함선곁의거점으로가길목착륙중고치면바로반영됩니다하이대펼쳐집쉬체력과탄차정한적돌아옵모듈을르세요놓에수없습미남은더른발견했창고찼·+/m고장수리먼저치공격받막아냈다습쪽으로적노기계코어[F]앞뒤왼오른경작동멈춤창가득");
+        self.ui.note_text("기지자원전초리비어있음분당가득참지금는곳함선곁의거점으로가길목착륙중고치면바로반영됩니다하이대펼쳐집쉬체력과탄차정한적돌아옵모듈을르세요놓에수없습미남은더른발견했창고찼·+/m고장수리먼저치공격받막아냈다습쪽으로적노기계코어[F]앞뒤왼오른경작동멈춤창가득소모품제조비서만드는중맡긴일이없습니다자원을기다리채워두었가진수더지닐모자랍계속개초[HJ]");
         for t in table.texts() {
             self.ui.note_text(t);
         }
@@ -625,6 +707,8 @@ impl GameUi {
     pub fn note_place(&mut self, place: &crate::sim::Place) {
         self.ui
             .note_text("0123456789/ × m · 거점 진입 제압 출격 콘솔에서 지역을 고른다 준비 중");
+        self.ui.note_text(crate::field::LETTERS);
+        self.ui.note_text(crate::shipyard::LETTERS);
         self.ui.note_text(&place.objective);
         for text in place
             .camps
@@ -632,7 +716,8 @@ impl GameUi {
             .map(|c| &c.name)
             .chain(place.regions.iter().map(|r| &r.name))
             .chain(place.interacts.iter().map(|i| &i.label))
-            .chain(place.missions.iter().flat_map(|m| [&m.name, &m.detail]))
+            .chain((place.missions.iter()).flat_map(|m| [&m.name, &m.detail, &m.about]))
+            .chain((place.missions.iter()).flat_map(|m| m.camps.iter().map(|c| &c.name)))
         {
             self.ui.note_text(text);
         }
@@ -722,6 +807,25 @@ impl GameUi {
     #[must_use]
     pub fn is_open(&self, id: &str) -> bool {
         self.ui.stack_ids().contains(&id)
+    }
+
+    /// 나침반 띠가 놓인 자리 (물리 픽셀, 왼쪽·위·너비·높이).
+    pub fn compass_rect(&mut self, view: (f32, f32)) -> Option<[f32; 4]> {
+        if self.placed.as_ref().is_none_or(|(at, ..)| *at != view) {
+            let k = fit(view.0, view.1).1;
+            // 감춘 위젯은 자리가 없다
+            let mut shown = ValueMap::default();
+            shown.set("compass_show", Value::Bool(true));
+            let laid = self.screens.get("hud").map(|s| {
+                let size = (view.0 / k, view.1 / k);
+                self.ui.layout_screen(s, &shown, size, None)
+            });
+            let found = (laid.iter().flatten())
+                .find(|l| l.widget_id == "compass_strip")
+                .map(|l| [l.rect.x * k, l.rect.y * k, l.rect.w * k, l.rect.h * k]);
+            self.placed = Some((view, found));
+        }
+        self.placed.as_ref()?.1
     }
 
     /// 전투 위에 얹는 화면(조준경·결과)을 월드 상태에 맞춘다.
@@ -1270,13 +1374,16 @@ pub fn values(s: &Source<'_>) -> ValueMap {
         })
         .collect();
     m.set_list("log", log);
-    if let Some((_, view)) = s.armory {
-        view.nest.fill_hud(&mut m, w);
+    crate::field::fill_hud(&mut m, w, s.armory);
+    if let Some((a, view)) = s.armory {
+        view.nest.fill_hud(&mut m, &a.nest, w);
     }
     if let (true, Some((a, view)), Some(table)) = (s.browsing, s.armory, table) {
         view.fill(&mut m, a, table, p.weapon, w.might());
         crate::traits::fill(&mut m, a, &table.traits, w.place.peaceful);
         view.nest.fill(&mut m, &a.nest, &w.posts);
+        crate::field::fill_missions(&mut m, w, a, view);
+        crate::shipyard::fill(&mut m, &view.nest, &a.nest);
     }
     m
 }
@@ -1352,7 +1459,16 @@ mod tests {
             map: String::from("wasteland"),
             name: String::from("황무지"),
             detail: String::from("384 × 384m"),
+            about: String::from("붉은 사막"),
+            levels: (1, 8),
+            camps: vec![crate::sim::place::MissionCamp {
+                name: String::from("폐공장"),
+                level: 3,
+                boss: false,
+            }],
+            open: true,
         });
+        world.streak_for_test();
         // 앞에 상태가 걸린 보스와 떨어진 무기를 둔다 — 목록마다 한 줄은 있게
         let table = crate::loot::tests::table();
         let item = table.roll(Rarity::Legendary, &mut || 0.5);
@@ -1368,6 +1484,10 @@ mod tests {
         view.nest.table = Some(nest);
         view.nest.map = String::from("wasteland");
         view.nest.pick_pad(0);
+        view.nest.recipe = Some(0);
+        view.nest.upgrade = Some(0);
+        view.mission = Some(0);
+        arsenal.nest.shop.order("injector", true);
         view.open(&arsenal, 0);
         world.loot = Some(std::sync::Arc::new(table));
         let ahead = world.player.pos + world.player.forward() * 2.0;
@@ -1410,6 +1530,18 @@ mod tests {
         let rows = m.list("weapons").unwrap();
         assert_eq!(rows.len(), ui.hud_rows().0);
         assert_eq!(rows.last().unwrap()["selected"], Value::Bool(true));
+    }
+
+    #[test]
+    fn the_compass_strip_keeps_its_place_on_any_view() {
+        // 월드맵 프로젝트는 내장 전투 화면을 쓴다
+        let dir = sample().with_file_name("frontier");
+        let (mut ui, _) = GameUi::load(&dir, &GameSpec::starter(), &Settings::default());
+        for view in [(1280.0, 720.0), (1920.0, 1080.0), (640.0, 480.0)] {
+            let [x, y, w, h] = ui.compass_rect(view).unwrap();
+            assert!((x + w * 0.5 - view.0 * 0.5).abs() <= 1.0, "{view:?}");
+            assert!(y >= 0.0 && y + h < view.1 * 0.1 && w > 200.0);
+        }
     }
 
     /// `id` 위젯을 누르고 뗀다.

@@ -509,7 +509,7 @@ impl World {
         if self.untouchable() {
             return;
         }
-        let damage = (damage as f32 * self.frailty()).round() as i32;
+        let damage = (damage as f32 * self.frailty() * self.sheltered()).round() as i32;
         let p = &mut self.player;
         let weight = damage.max(0) as f32 / p.max_health.max(1) as f32;
         let old = p.threats.iter().position(|t| t.by == by);

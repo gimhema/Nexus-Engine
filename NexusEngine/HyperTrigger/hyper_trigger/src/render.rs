@@ -20,6 +20,7 @@ use nexus_render::{
 use crate::bake::ProbeGrid;
 use crate::models::LoadedModel;
 use crate::models::ModelLibrary;
+use crate::sim::helper::Duty;
 use crate::sim::parkour::Hold;
 use crate::sim::posts::{Post, PostKind};
 use crate::sim::{ImpactKind, JOIN_TIME, MARK_LIFE, Projectile, State, World};
@@ -468,6 +469,98 @@ fn module_pose(model: &LoadedModel, q: &Post, yaw: f32, now: f32) -> Vec<Mat4> {
     pose
 }
 
+/// 주사를 드는 자리와 찌르는 자리 — 총 손잡이에서 (앞, 왼쪽, 위) m.
+/// 손 모델의 `use_injector` 클립은 왼손이 화면 밖으로 나가서, 자세 대신 길이만 쓴다.
+const INJECT_HOLD: Vec3 = Vec3::new(0.12, 0.2, 0.05);
+const INJECT_AT: Vec3 = Vec3::new(0.03, 0.1, 0.0);
+
+/// 주사를 쥔 왼손의 자리 — 총을 놓고(`from`) 들었다가, 가운데(0.5)에 찌르고 잠깐 멈춘 뒤 돌아간다.
+fn jab_path(t: f32, from: Vec3) -> Vec3 {
+    let ease = |a: f32, b: f32| {
+        let x = ((t - a) / (b - a)).clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    };
+    let held = from.lerp(INJECT_HOLD, ease(0.0, 0.3));
+    let stung = held.lerp(INJECT_AT, ease(0.36, 0.5));
+    stung.lerp(from, ease(0.72, 1.0))
+}
+
+/// 전투 비서 — 모습이 정해지지 않아 얼굴 없는 빛나는 구슬과 도는 조각으로 그린다.
+fn draw_helper(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>) {
+    let w = f.world;
+    let (Some(h), Some(duty)) = (w.helper(), w.helper_duty()) else {
+        return;
+    };
+    let bob = (w.time * 2.1).sin() * 0.05;
+    let at = h.prev_pos.lerp(h.pos, f.alpha) + Vec3::Z * bob;
+    let color = match duty {
+        Duty::Healing => [0.35, 1.0, 0.5],
+        Duty::Guarding(..) => [1.0, 0.78, 0.25],
+        Duty::Ready | Duty::Resting(..) => [0.45, 0.92, 1.0],
+    };
+    let shot = (1.0 - (w.time - h.fired_at) / 0.12).clamp(0.0, 1.0);
+    out.push(draw(
+        meshes.ball_glow,
+        boxed(at, Vec3::splat(0.13 + shot * 0.05)),
+        color.map(|c| c + (1.0 - c) * (0.35 + shot * 0.5)),
+    ));
+    // 돕는 동안 조각이 벌어져 빨리 돈다
+    let busy = matches!(duty, Duty::Healing | Duty::Guarding(..));
+    let (wide, fast) = if busy { (0.24, 5.0) } else { (0.17, 1.4) };
+    for i in 0..3 {
+        let turn = w.time * fast + i as f32 * std::f32::consts::TAU / 3.0;
+        let off = Vec3::new(turn.cos(), turn.sin(), 0.0) * wide;
+        out.push(draw(
+            meshes.lit,
+            Mat4::from_scale_rotation_translation(
+                Vec3::new(0.035, 0.12, 0.15),
+                Quat::from_rotation_z(turn),
+                at + off,
+            ),
+            [0.2, 0.24, 0.34],
+        ));
+        out.push(draw(
+            meshes.glow,
+            boxed(at + off * 1.18, Vec3::splat(0.028)),
+            color,
+        ));
+    }
+}
+
+/// 땅에 놓인 탄약 상자와 닿는 범위. 끝나기 전에 가라앉듯 작아진다.
+fn draw_supply(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>) {
+    let w = f.world;
+    let Some(b) = w.supply() else { return };
+    let left = b.until - w.time;
+    let size = (left / 0.3).clamp(0.05, 1.0);
+    match f.models.get(AMMO_BOX) {
+        Some(m) => out.push(RenderCommand::DrawMesh {
+            mesh: m.mesh,
+            transform: m.transform(b.pos, b.yaw, m.height() * size),
+            tint: [1.0; 4],
+            joints: None,
+            dye: [1.0; 4],
+        }),
+        None => out.push(draw(
+            meshes.lit,
+            boxed(b.pos + Vec3::Z * 0.15, Vec3::new(0.35, 0.5, 0.3) * size),
+            [0.32, 0.4, 0.22],
+        )),
+    }
+    // 남은 시간만큼 켜진 둘레의 점들
+    const DOTS: usize = 20;
+    for i in 0..DOTS {
+        let turn = i as f32 / DOTS as f32 * std::f32::consts::TAU + w.time * 0.3;
+        let at = b.pos + Vec3::new(turn.cos(), turn.sin(), 0.0) * b.radius;
+        let z = w.place.floor(at.x, at.y).unwrap_or(at.z).max(b.pos.z - 1.0);
+        out.push(draw(
+            meshes.glow,
+            boxed(at.with_z(z + 0.04), Vec3::new(0.16, 0.16, 0.05) * size),
+            [1.0, 0.72, 0.2],
+        ));
+    }
+}
+
 fn draw_decoy(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints: &mut Vec<Mat4>) {
     let w = f.world;
     let Some(d) = w.decoy() else { return };
@@ -778,6 +871,9 @@ pub const PLAYER_BODY: &str = "hero_dragonkin";
 pub const BODY_STRIDE: f32 = 1.34;
 /// 왼 손목 그래플 장치와 갈고리 모델 (그래플 능력이 있을 때).
 pub const GRAPPLE_LAUNCHER: &str = "fps_grapple_launcher";
+/// 소모품 — 왼손에 쥐는 주사와 땅에 놓는 상자.
+pub const INJECTOR: &str = "item_injector";
+pub const AMMO_BOX: &str = "item_ammo_box";
 pub const GRAPPLE_HOOK: &str = "grapple_hook";
 
 /// 1인칭 한 장면 — 손이 재생할 `(클립, 시각)`과, 넣는 중이라 바꾸기 전 총을 그려야 하는지.
@@ -1796,6 +1892,8 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     if f.playing {
         draw_body(f, meshes, character, out, joints);
         draw_decoy(f, meshes, out, joints);
+        draw_supply(f, meshes, out);
+        draw_helper(f, meshes, out);
     }
     let holding =
         f.playing && w.state != State::Lost && w.hands_visible() && w.player.body.settled();
@@ -1901,17 +1999,29 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         (model, transform, transform.transform_point3(muzzle))
     });
     // 손 관절 — 총 소켓(grip_r·grip_l)에 손바닥이 닿게 IK (손 모델 공간 = view_base, 총 = view_base × 뿌리)
+    let jab = (w.injecting().filter(|_| hands.is_some())).map(|t| {
+        let from = socket("grip_l").map_or(INJECT_HOLD, |s| hands_root.transform_point3(s));
+        jab_path(t / crate::sim::items::INJECT_TIME, from)
+    });
     let hands_pose = match (hands, vm) {
         (Some(m), Some(v)) => {
             let target = |name: &str| socket(name).map(|s| hands_root.transform_point3(s));
             let mut chains = Vec::new();
+            // 주사를 놓는 동안은 대기 자세에서 왼손만 이끈다
+            let (clip, at) = if jab.is_some() {
+                (Some("idle"), 0.0)
+            } else {
+                v.hands
+            };
             for (upper, fore, hand, palm, grip) in ARMS {
                 // 클립이 이 팔을 움직이면(재장전·그래플…) 클립대로, 아니면 총 손잡이에 붙인다
-                let animated = v
-                    .hands
-                    .0
-                    .is_some_and(|c| [upper, fore, hand].iter().any(|b| m.clip_moves(c, b)));
-                if !animated && let Some(t) = target(grip) {
+                let animated = jab.is_none()
+                    && clip.is_some_and(|c| [upper, fore, hand].iter().any(|b| m.clip_moves(c, b)));
+                let to = match jab {
+                    Some(at) if grip == "grip_l" => Some(at),
+                    _ => target(grip),
+                };
+                if !animated && let Some(t) = to {
                     chains.push(nexus_assets::IkChain {
                         root: upper,
                         mid: fore,
@@ -1920,10 +2030,22 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
                     });
                 }
             }
-            Some(m.pose_ik(v.hands.0, v.hands.1, &chains))
+            Some(m.pose_ik(clip, at, &chains))
         }
         _ => None,
     };
+
+    // 회복 주사 — 왼손바닥에. 바늘(모델의 아래쪽)이 오른팔을 향한다
+    if let (Some(at), Some(item)) = (jab, f.models.get(INJECTOR)) {
+        let aim = Quat::from_rotation_arc(Vec3::NEG_Z, (INJECT_AT - INJECT_HOLD).normalize());
+        out.push(RenderCommand::DrawMesh {
+            mesh: item.mesh,
+            transform: view_base * Mat4::from_rotation_translation(aim, at),
+            tint: [1.0; 4],
+            joints: None,
+            dye: [1.0; 4],
+        });
+    }
 
     // 손목 그래플 장치 — 손의 forearm_l 을 따라간다 (장치 원점 = forearm_l 머리, 손 모델 공간 = view_base)
     let launcher = f

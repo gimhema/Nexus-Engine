@@ -57,6 +57,7 @@ use nexus_ui::UiInput;
 use crate::armory::{Act, Armory};
 use crate::audio::SoundBank;
 use crate::bake::{self, BakeInput, ProbeGrid};
+use crate::field::{Mark, REACH};
 use crate::game_ui::{self, Command, GameUi};
 use crate::generate::{GenEvent, Generator};
 use crate::launcher::Launcher;
@@ -75,6 +76,7 @@ use crate::sim::{Controls, EYE_HEIGHT, State, World};
 use crate::spec::{Rarity, WeaponSpec};
 use crate::surface;
 use crate::traits::TraitTable;
+use crate::workshop::Use;
 
 /// 오른쪽 프롬프트 창 폭 (논리 포인트).
 const PROMPT_WIDTH: f32 = 360.0;
@@ -229,6 +231,7 @@ pub struct HyperApp {
     /// `HT_SPRINT` — 플레이 중 늘 앞으로 달린다 · `HT_GRAPPLE` — 플레이를 시작하면 그래플을 한 번 건다 (창 없이 확인용).
     auto_sprint: bool,
     auto_grapple: bool,
+    auto_item: Option<usize>,
     auto_dodge: bool,
     /// `HT_JUMP` — 플레이 중 점프를 누르고 있는다 (창 없이 벽 타기 확인용).
     auto_jump: bool,
@@ -741,6 +744,8 @@ impl HyperApp {
         }
         w.set_fixtures(nest::PAD_EVENT, props, interacts, marks);
         w.set_posts(posts);
+        let grown = a.nest.gain(t, crate::shipyard::Gain::Companion);
+        w.set_helper(t.companion.map(|c| c.grown(grown)));
         if w.place.raids.is_none()
             && let Some(plan) = t.sites.get(&level.id).and_then(|s| s.raids.as_ref())
         {
@@ -777,6 +782,21 @@ impl HyperApp {
             && let Some(name) = a.nest.loot(t, cores)
         {
             w.say(format!("{name} +{cores}"));
+            self.saved_at.get_or_insert_with(Instant::now);
+        }
+        let made = a.nest.work(t, dt);
+        // 싸우는 동안에는 시작 소리를 내지 않는다
+        if made.started && w.place.peaceful {
+            self.sound.play("craft_start");
+        }
+        if let Some(name) = &made.finished {
+            w.say(format!("비서가 만들었다 · {name}"));
+            self.sound.play("craft_done");
+        }
+        if made.finished.is_some() {
+            self.armory.nest.order = None;
+        }
+        if made.started || made.finished.is_some() {
             self.saved_at.get_or_insert_with(Instant::now);
         }
         let view = &mut self.armory.nest;
@@ -853,6 +873,93 @@ impl HyperApp {
             self.open_screen("rest");
         } else {
             self.open_screen("nest");
+        }
+    }
+
+    /// 제작 화면에서 누른 것을 한다. 제작 것이 아니면 `false`.
+    fn craft_act(&mut self, act: &Act) -> bool {
+        let view = &mut self.armory.nest;
+        let picked = view.recipe;
+        let (Some(a), Some(t)) = (self.arsenal.as_mut(), view.table.clone()) else {
+            return false;
+        };
+        let item = picked.and_then(|n| t.items.get(n));
+        let shop = &mut a.nest.shop;
+        let sfx = match *act {
+            Act::Recipe(n) => {
+                view.recipe = Some(n);
+                Some("ui_click")
+            }
+            Act::Order(n) => {
+                view.order = Some(n);
+                Some("ui_click")
+            }
+            Act::MakeItem => item.is_some_and(|i| a.nest.make(i)).then_some("craft_done"),
+            Act::Queue | Act::QueueRepeat => item
+                .is_some_and(|i| shop.order(&i.id, *act == Act::QueueRepeat))
+                .then_some("ui_click"),
+            Act::OrderUp => view
+                .order
+                .filter(|&n| n > 0 && n < shop.orders.len())
+                .map(|n| {
+                    shop.orders.swap(n, n - 1);
+                    view.order = Some(n - 1);
+                    "ui_click"
+                }),
+            Act::OrderCancel => view.order.filter(|&n| a.nest.cancel(&t, n)).map(|_| {
+                view.order = None;
+                "ui_click"
+            }),
+            Act::Upgrade(n) => {
+                view.upgrade = Some(n);
+                Some("ui_click")
+            }
+            Act::BuyUpgrade => view
+                .upgrade
+                .and_then(|n| t.upgrades.get(n))
+                .is_some_and(|u| a.nest.upgrade(u))
+                .then_some("ship_upgrade"),
+            _ => return false,
+        };
+        self.sound.play(sfx.unwrap_or("ui_error"));
+        if sfx.is_some() && !matches!(act, Act::Recipe(_) | Act::Order(_) | Act::Upgrade(_)) {
+            self.save_arsenal();
+        }
+        true
+    }
+
+    /// 소모품을 쓴다 — 표의 차례. 쓰지 못하면 까닭을 알리고 줄지 않는다.
+    fn use_item(&mut self, n: usize) {
+        let (Some(w), Some(a), Some(t)) = (
+            self.world.as_mut(),
+            self.arsenal.as_mut(),
+            &self.armory.nest.table,
+        ) else {
+            return;
+        };
+        let Some(i) = t.items.get(n).filter(|_| !w.place.peaceful) else {
+            return;
+        };
+        let used = if a.nest.shop.count(&i.id) == 0 {
+            Err("없다")
+        } else {
+            match i.effect {
+                Use::Heal { amount, seconds } => w.inject(amount, seconds).map(|()| "use_injector"),
+                Use::Ammo { radius, seconds } => {
+                    w.resupply(radius, seconds).map(|()| "use_ammo_box")
+                }
+            }
+        };
+        match used {
+            Ok(sfx) => {
+                a.nest.shop.take(&i.id);
+                self.sound.play(sfx);
+                self.saved_at.get_or_insert_with(Instant::now);
+            }
+            Err(why) => {
+                w.say(format!("{} — {why}", i.name));
+                self.sound.play("ui_error");
+            }
         }
     }
 
@@ -1007,7 +1114,7 @@ impl HyperApp {
 
     /// 보관함·부품·조합 화면에서 누른 것을 한다.
     fn armory_act(&mut self, act: Act) {
-        if self.nest_act(act) {
+        if self.craft_act(&act) || self.nest_act(act) {
             return;
         }
         let (Some(w), Some(a)) = (self.world.as_mut(), self.arsenal.as_mut()) else {
@@ -1191,6 +1298,14 @@ impl HyperApp {
         match event.as_str() {
             "open_mission_select" => self.open_screen("mission"),
             "open_loadout" => self.open_screen("inventory"),
+            "open_craft" if self.armory.nest.table.is_some() => {
+                self.armory.nest.recipe.get_or_insert(0);
+                self.open_screen("craft");
+            }
+            "open_ship" if self.armory.nest.table.is_some() => {
+                self.armory.nest.upgrade.get_or_insert(0);
+                self.open_screen("ship");
+            }
             _ => {
                 if let Some(w) = self.world.as_mut() {
                     w.say(String::from("준비 중"));
@@ -1410,6 +1525,12 @@ impl HyperApp {
                 render::GRAPPLE_LAUNCHER,
                 render::GRAPPLE_HOOK,
             ])
+            // 소모품이 있는 게임만
+            .chain(
+                (self.armory.nest.table.iter())
+                    .filter(|t| !t.items.is_empty())
+                    .flat_map(|_| [render::INJECTOR, render::AMMO_BOX]),
+            )
             // 전신은 3인칭으로 보는 곳과 미끼를 세울 때만 읽는다
             .chain(
                 (world.place.peaceful || world.perks.decoy > 0.0).then_some(render::PLAYER_BODY),
@@ -1643,7 +1764,8 @@ impl HyperApp {
     }
 
     /// `HT_PICK` — 보관함 화면에서 차례로 누른 셈 친다: `w50`(무기) · `s1`(부품 칸) · `p2`(부품) · `c1`(조합) ·
-    /// `x30`(0 번 모듈로 3 번 습격대) · `t6`(특성, 0 부터) · `r0`(특성 되돌리기) · `d1`(배치 자리) · `m2`(모듈) · `g0`(놓기).
+    /// `x30`(0 번 모듈로 3 번 습격대) · `t6`(특성, 0 부터) · `r0`(특성 되돌리기) · `d1`(배치 자리) · `m2`(모듈) · `g0`(놓기) ·
+    /// `n1`(만들 것) · `h0`(직접) · `a0`(맡기기) · `l0`(계속) · `o1`(주문) · `i1`(소모품 쓰기) · `q30`(체력) · `z50`(자원).
     fn pick_for_check(&mut self, picks: &str) {
         for pick in picks.split(',') {
             let Some((kind, n)) = pick.split_at_checked(1) else {
@@ -1663,6 +1785,24 @@ impl HyperApp {
                 "g" => self.armory_act(Act::PlaceModule),
                 "y" => self.armory_act(Act::RepairModule),
                 "k" => self.armory_act(Act::RemoveModule),
+                "n" => self.armory_act(Act::Recipe(index)),
+                "h" => self.armory_act(Act::MakeItem),
+                "a" => self.armory_act(Act::Queue),
+                "l" => self.armory_act(Act::QueueRepeat),
+                "o" => self.armory_act(Act::Order(index)),
+                "u" => self.armory_act(Act::Upgrade(index)),
+                "b" => self.armory_act(Act::BuyUpgrade),
+                "i" => self.auto_item = Some(index),
+                "q" => {
+                    if let Some(w) = self.world.as_mut() {
+                        w.player.health = n as i32;
+                    }
+                }
+                "z" => {
+                    if let (Some(a), Some(t)) = (self.arsenal.as_mut(), &self.armory.nest.table) {
+                        a.nest.grant(t, n);
+                    }
+                }
                 "x" => {
                     if let Some(w) = self.world.as_mut() {
                         w.raid_for_check((n % 10) as usize, (n / 10) as usize);
@@ -1703,6 +1843,9 @@ impl HyperApp {
             && let (Some(a), Some(w)) = (&self.arsenal, &self.world)
         {
             self.armory.open(a, w.player.weapon);
+        }
+        if name == "mission" {
+            self.armory.mission.get_or_insert(0);
         }
         if !self
             .game_ui
@@ -1787,6 +1930,21 @@ impl HyperApp {
             Command::OpenScreen(name) => self.open_screen(&name),
             Command::SelectWeapon(i) => {
                 self.pick_weapon = Some(i);
+            }
+            Command::PickMission(i) => {
+                self.armory.mission = Some(i);
+                self.sound.play("ui_click");
+            }
+            Command::Depart => {
+                let to = self.armory.mission;
+                let open = |i: &usize| {
+                    let w = self.world.as_ref()?;
+                    Some(w.place.missions.get(*i)?.open)
+                };
+                match to.filter(|i| open(i) == Some(true)) {
+                    Some(i) => self.handle(Command::Travel(i)),
+                    None => self.sound.play("ui_error"),
+                }
             }
             Command::Travel(i) => {
                 let to = self
@@ -2128,6 +2286,14 @@ impl HyperApp {
     fn run_ui(&mut self) -> Option<(UiFrame, Actions)> {
         let perf_lines = self.show_perf.then(|| self.perf_lines());
         let loading = self.loading();
+        let size = (self.viewport[2] as f32, self.viewport[3] as f32);
+        let compass = (self.world.as_ref().zip(self.game_ui.as_mut()))
+            .filter(|(w, _)| self.mode == Some(Mode::Play) && crate::field::has_compass(w))
+            .and_then(|(w, ui)| {
+                let strip = ui.compass_rect(size)?;
+                let own = self.arsenal.as_ref().map(|a| (a, &self.armory));
+                Some((strip, crate::field::marks(w, own)))
+            });
         let (ui, target) = (self.ui.as_mut()?, self.target.as_ref()?);
         let raw = ui.state.take_egui_input(target.window());
         let mut actions = Actions::default();
@@ -2147,6 +2313,7 @@ impl HyperApp {
                 let (up, down) = game_ui::fit(self.viewport[2] as f32, self.viewport[3] as f32);
                 up as f32 * down
             }),
+            compass,
             threats: self.mode == Some(Mode::Play)
                 && matches!(
                     self.game_ui.as_ref().and_then(GameUi::top),
@@ -2316,6 +2483,8 @@ struct UiView<'a> {
     volumes: (f32, f32),
     /// 맞은 방향을 그린다 (전투 화면·조준경).
     threats: bool,
+    /// 나침반 띠의 자리(물리 픽셀, 뷰 안)와 표시들.
+    compass: Option<([f32; 4], Vec<crate::field::Mark>)>,
     /// 성능 표시 — 켜져 있으면 줄들.
     perf: Option<Vec<String>>,
 }
@@ -2636,6 +2805,81 @@ fn draw_threats(painter: &egui::Painter, rect: egui::Rect, w: &World) {
     }
 }
 
+/// 나침반 띠 — 15도마다 눈금, 네 방위, 거점·함선·모듈의 표시. 틀은 전투 화면이 그린다.
+fn draw_compass(ui: &egui::Ui, view: egui::Rect, strip: [f32; 4], marks: &[Mark], w: &World) {
+    let ppp = ui.ctx().pixels_per_point();
+    let [x, y, wide, tall] = strip.map(|v| v / ppp);
+    let rect = egui::Rect::from_min_size(view.min + egui::vec2(x, y), egui::vec2(wide, tall));
+    let painter = ui.painter_at(rect.intersect(view));
+    let at = |turn: f32| rect.center().x + turn / REACH * rect.width() * 0.5;
+    // 끝으로 갈수록 옅게
+    let fade = |turn: f32| ((1.0 - turn.abs() / REACH) * 5.0).clamp(0.0, 1.0);
+    let k = rect.height() / 30.0;
+    for step in 0..24 {
+        let around = (step as f32 * 15.0).to_radians();
+        let off = w.player.yaw - around;
+        let turn =
+            (off + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        if turn.abs() >= REACH {
+            continue;
+        }
+        let tint = |a: f32| egui::Color32::from_white_alpha((a * fade(turn) * 255.0) as u8);
+        // +X 가 동쪽, 반시계로
+        if step % 6 == 0 {
+            painter.text(
+                egui::pos2(at(turn), rect.center().y),
+                egui::Align2::CENTER_CENTER,
+                ["동", "북", "서", "남"][step / 6],
+                egui::FontId::proportional(13.0 * k),
+                tint(0.9),
+            );
+        } else {
+            let long = if step % 3 == 0 { 7.0 } else { 4.0 } * k;
+            painter.vline(
+                at(turn),
+                rect.bottom() - long..=rect.bottom(),
+                egui::Stroke::new(1.5, tint(0.7)),
+            );
+        }
+    }
+    for m in marks.iter().filter(|m| m.turn.abs() < REACH) {
+        let Some(art) = small_picture(ui.ctx(), m.picture) else {
+            continue;
+        };
+        let mut alpha = fade(m.turn) * if m.faded { 0.35 } else { 1.0 };
+        if m.urgent {
+            alpha *= 0.55 + 0.45 * (w.time * 9.0).sin();
+        }
+        // 점으로 그린 그림이라 물리 픽셀에 맞춘다
+        let snap = |v: f32| (v * ppp).round() / ppp;
+        let size = 20.0 * k;
+        let corner = egui::pos2(
+            snap(at(m.turn) - size * 0.5),
+            snap(rect.center().y - size * 0.5),
+        );
+        painter.image(
+            art.id(),
+            egui::Rect::from_min_size(corner, egui::Vec2::splat(size)),
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::from_white_alpha((alpha * 255.0) as u8),
+        );
+    }
+}
+
+/// 게임 UI 의 내장 그림을 egui 에 한 번만 올린다.
+fn small_picture(ctx: &egui::Context, name: &str) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new(("game_picture", name));
+    if let Some(art) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(art);
+    }
+    let img = nexus_assets::Image::decode_png(game_ui::picture_bytes(name)?).ok()?;
+    let size = [img.width() as usize, img.height() as usize];
+    let pixels = egui::ColorImage::from_rgba_unmultiplied(size, img.pixels());
+    let art = ctx.load_texture(name, pixels, egui::TextureOptions::NEAREST);
+    ctx.data_mut(|d| d.insert_temp(id, art.clone()));
+    Some(art)
+}
+
 fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
     let painter = ui.painter_at(rect);
     let (Some(w), Some(p)) = (v.world, v.project) else {
@@ -2715,6 +2959,9 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
     // ── 플레이 — 전투 화면이 맨 위일 때만 ──
     if v.hud.is_none() {
         return;
+    }
+    if let Some((strip, marks)) = &v.compass {
+        draw_compass(ui, rect, *strip, marks, w);
     }
     let c = rect.center();
     // 누를 수 있는 것 — 모듈 자리는 전투 화면이 안내한다
@@ -3079,6 +3326,14 @@ impl App for HyperApp {
                 {
                     self.pick_up(true);
                 }
+                // H · J — 소모품
+                if self.game_ui.as_ref().and_then(GameUi::top) == Some("hud") {
+                    for (n, k) in [KeyCode::KeyH, KeyCode::KeyJ].into_iter().enumerate() {
+                        if pressed(k) {
+                            self.use_item(n);
+                        }
+                    }
+                }
                 // I — 보관함 (게임은 멈추지 않는다)
                 if pressed(KeyCode::KeyI) && self.arsenal.is_some() {
                     match self.game_ui.as_ref().and_then(GameUi::top) {
@@ -3128,6 +3383,12 @@ impl App for HyperApp {
                     let item = table.roll(Rarity::Legendary, &mut rand);
                     let ahead = w.player.forward().with_z(0.0) * 2.4;
                     w.add_drop(item, w.player.pos + ahead);
+                }
+                // 확인용 소모품은 땅에 내려선 다음에
+                if self.world.as_ref().is_some_and(|w| w.time > 0.5)
+                    && let Some(n) = self.auto_item.take()
+                {
+                    self.use_item(n);
                 }
                 let grapple_once = std::mem::take(&mut self.auto_grapple);
                 let cycled = match (self.weapon_cycle.len(), &self.world) {
@@ -3357,6 +3618,127 @@ mod tests {
         assert!(app.load_level(map, ""));
         app.rebuild_world();
         app
+    }
+
+    /// 전투 비서는 밖에서만 함께 있고, 모듈을 놓아 월드를 다시 세워도 그대로다.
+    #[test]
+    fn the_companion_comes_along_only_outside() {
+        let mut app = frontier("lobby");
+        assert!(app.world.as_ref().unwrap().helper().is_none());
+        app.handle(Command::Travel(0));
+        let at = |a: &HyperApp| a.world.as_ref().unwrap().helper().map(|h| h.pos);
+        let first = at(&app).expect("비서");
+        let t = app.armory.nest.table.clone().unwrap();
+        let nest = &mut app.arsenal.as_mut().unwrap().nest;
+        nest.place(&t, "wasteland", "base_west", "turret").unwrap();
+        app.deploy_nest();
+        assert_eq!(at(&app), Some(first));
+    }
+
+    /// 출격 화면은 고르고 떠난다. 나침반은 밖에서만, 배치한 것까지 가리킨다.
+    #[test]
+    fn the_sortie_screen_knows_the_region_and_the_compass_points_around_it() {
+        let mut app = frontier("lobby");
+        let to = app.world.as_ref().unwrap().place.missions[0].clone();
+        assert!(to.open && !to.about.is_empty() && to.levels == (1, 8));
+        assert_eq!((to.camps.len(), to.camps[0].level), (6, 1));
+        assert_eq!(to.camps.iter().filter(|c| c.boss).count(), 2);
+        let marks = |a: &HyperApp| {
+            let own = a.arsenal.as_ref().map(|s| (s, &a.armory));
+            crate::field::marks(a.world.as_ref().unwrap(), own)
+        };
+        assert!(marks(&app).is_empty());
+        app.handle(Command::Depart);
+        assert_eq!(app.level.as_ref().unwrap().id, "lobby", "고르지 않았다");
+        app.handle(Command::PickMission(0));
+        app.handle(Command::Depart);
+        assert_eq!(app.level.as_ref().unwrap().id, "wasteland");
+        let count = |a: &HyperApp, p: &str| marks(a).iter().filter(|m| m.picture == p).count();
+        let seen = ["cmp_camp", "cmp_boss", "cmp_ship", "cmp_node", "cmp_warp"];
+        assert_eq!(seen.map(|p| count(&app, p)), [4, 2, 1, 0, 0]);
+        let t = app.armory.nest.table.clone().unwrap();
+        let nest = &mut app.arsenal.as_mut().unwrap().nest;
+        nest.place(&t, "wasteland", "base_west", "warp").unwrap();
+        let iron = t.sites["wasteland"].pad("iron_gate").unwrap();
+        nest.discover(&t, "wasteland", Vec2::from(iron.pos));
+        assert_eq!(seen.map(|p| count(&app, p)), [4, 2, 1, 1, 1]);
+        app.arsenal
+            .as_mut()
+            .unwrap()
+            .nest
+            .break_down("wasteland", "base_west");
+        assert_eq!((count(&app, "cmp_warp"), count(&app, "cmp_broken")), (0, 1));
+    }
+
+    /// 확장 단말기 앞에 설 수 있고, 올리면 밖의 비서까지 나아진다.
+    #[test]
+    fn the_ship_terminal_opens_upgrades_that_reach_the_field() {
+        let mut app = frontier("lobby");
+        let at = {
+            let w = app.world.as_mut().unwrap();
+            let find = |i: &&crate::sim::place::Interact| i.event == "open_ship";
+            let at = w.place.interacts.iter().find(find).unwrap().pos;
+            w.stand_at(at.truncate() - Vec2::X * 2.0, at.truncate());
+            for _ in 0..30 {
+                w.step(1.0 / 60.0, &Controls::default());
+            }
+            w.nearby().map(|i| i.event.clone())
+        };
+        assert_eq!(at.as_deref(), Some("open_ship"));
+        let t = app.armory.nest.table.clone().unwrap();
+        let n = (t.upgrades.iter())
+            .position(|u| u.gain == crate::shipyard::Gain::Companion)
+            .unwrap();
+        app.armory_act(Act::Upgrade(n));
+        app.armory_act(Act::BuyUpgrade);
+        let level = |a: &HyperApp| a.arsenal.as_ref().unwrap().nest.level(&t.upgrades[n]);
+        assert_eq!(level(&app), 0, "자원이 없다");
+        app.arsenal.as_mut().unwrap().nest.grant(&t, 9999);
+        app.armory_act(Act::BuyUpgrade);
+        assert_eq!(level(&app), 1);
+        app.enter_map("wasteland", "");
+        let heal = app.world.as_ref().unwrap().helper().unwrap().spec.heal;
+        assert!(heal.amount > t.companion.unwrap().heal.amount);
+    }
+
+    /// 제작대 앞에 설 수 있고, 맡긴 것은 밖에서 싸우는 동안 만들어져 바로 쓸 수 있다.
+    #[test]
+    fn orders_from_the_workbench_are_made_while_out_fighting() {
+        let mut app = frontier("lobby");
+        let bench = {
+            let w = app.world.as_mut().unwrap();
+            let find = |i: &&crate::sim::place::Interact| i.event == "open_craft";
+            let at = w.place.interacts.iter().find(find).unwrap().pos;
+            w.stand_at(at.truncate() - Vec2::X * 2.2, at.truncate());
+            for _ in 0..30 {
+                w.step(1.0 / 60.0, &Controls::default());
+            }
+            w.nearby().map(|i| i.event.clone())
+        };
+        assert_eq!(bench.as_deref(), Some("open_craft"));
+        let table = app.armory.nest.table.clone().unwrap();
+        let injector = table.items[0].id.clone();
+        app.use_item(0);
+        let count = |a: &HyperApp| a.arsenal.as_ref().unwrap().nest.shop.count(&injector);
+        let start = count(&app);
+        assert_eq!(start, table.items[0].start, "대기실에서는 쓰지 않는다");
+        app.arsenal.as_mut().unwrap().nest.grant(&table, 60);
+        app.armory_act(Act::Recipe(0));
+        app.armory_act(Act::MakeItem);
+        app.armory_act(Act::Queue);
+        assert_eq!(count(&app), start + 1);
+        app.enter_map("wasteland", "");
+        for _ in 0..(table.items[0].time * 60.0) as u32 + 5 {
+            app.step_nest(1.0 / 60.0);
+        }
+        assert_eq!(count(&app), start + 2);
+        assert!(app.arsenal.as_ref().unwrap().nest.shop.orders.is_empty());
+        app.use_item(0);
+        assert_eq!(count(&app), start + 2, "체력이 가득하면 줄지 않는다");
+        app.world.as_mut().unwrap().player.health = 10;
+        app.use_item(0);
+        assert_eq!(count(&app), start + 1);
+        assert!(app.world.as_ref().unwrap().injecting().is_some());
     }
 
     /// 배치 자리는 평평하고 트인 땅에 있고, 전초 자리는 거점에서 떨어져 있다.
@@ -3730,6 +4112,7 @@ mod tests {
                 volumes: (0.75, 0.45),
                 texture: true,
                 threats: true,
+                compass: None,
                 project: a.project.as_ref(),
                 world: a.world.as_ref(),
                 mode: Mode::Play,

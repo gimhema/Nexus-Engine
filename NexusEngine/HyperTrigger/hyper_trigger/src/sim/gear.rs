@@ -124,7 +124,73 @@ pub(super) struct Trig {
     kill_volley: u32,
 }
 
+/// 옵션이 지금 어떤 상태인가 — 다음에 쏘거나 바꾸면 달라지는 것만.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ProcState {
+    /// 세는 중 (지금, 필요한 수).
+    Count(u32, u32),
+    Ready,
+    /// 이 안에 해야 한다 — 남은 비율.
+    Window(f32),
+    /// 이 탄창 동안 걸려 있다.
+    Active,
+}
+
+impl ProcState {
+    #[must_use]
+    pub fn ready(self) -> bool {
+        !matches!(self, Self::Count(..))
+    }
+}
+
 impl World {
+    /// 든 무기에 걸려 있는 옵션 효과 — (옵션 표의 id, 상태).
+    #[must_use]
+    pub fn procs(&self) -> Vec<(&'static str, ProcState)> {
+        let slot = self.player.weapon;
+        if self.place.peaceful || self.weapons.get(slot).is_none() {
+            return Vec::new();
+        }
+        let gear = self.gear_of(slot);
+        let trig = self.trigs.get(slot).copied().unwrap_or_default();
+        let ammo = self.player.ammo.get(slot).copied().unwrap_or(0);
+        let mut out = Vec::new();
+        if gear.streak.0 > 0 && trig.armed {
+            out.push(("headshot_chain", ProcState::Ready));
+        } else if gear.streak.0 > 0 && trig.streak > 0 {
+            let state = ProcState::Count(trig.streak, gear.streak.0);
+            out.push(("headshot_chain", state));
+        }
+        if let Some((_, until)) = self.baton
+            && self.time < until
+        {
+            let whole = self.gear.iter().map(|g| g.baton.1).fold(0.1, f32::max);
+            let left = ((until - self.time) / whole).min(1.0);
+            out.push(("kill_swap", ProcState::Window(left)));
+        } else if trig.buff > 0.0 {
+            out.push(("kill_swap", ProcState::Active));
+        }
+        // 재장전하는 동안에는 아직 없는 탄이다
+        if self.player.reload <= 0.0 {
+            if gear.extra_last > 0 && ammo == 1 {
+                out.push(("multishot_last", ProcState::Ready));
+            }
+            if gear.extra_first > 0 && trig.fresh {
+                out.push(("multishot_first", ProcState::Ready));
+            }
+        }
+        out
+    }
+
+    /// 시험용 — 잇단 머리를 하나 센 상태.
+    #[cfg(test)]
+    pub fn streak_for_test(&mut self) {
+        let slot = self.player.weapon;
+        self.gear.resize(self.weapons.len(), Gear::default());
+        self.gear[slot].streak = (3, 60.0, 3.0);
+        self.trig(slot).streak = 1;
+    }
+
     pub(super) fn trig(&mut self, weapon: usize) -> &mut Trig {
         if self.trigs.len() <= weapon {
             self.trigs.resize(weapon + 1, Trig::default());
@@ -917,5 +983,43 @@ mod tests {
         w.strike(0, gun.hit(5000.0, Vec3::ZERO, true));
         assert!(!w.enemies[0].alive());
         assert!(w.player.ammo[0] == 5 && w.baton.is_none());
+    }
+
+    #[test]
+    fn procs_tell_what_the_next_shot_or_swap_will_do() {
+        let mut w = World::from_spec(&crate::spec::GameSpec::starter(), 1);
+        w.gear = vec![Gear::default(); w.weapons.len()];
+        assert!(w.procs().is_empty(), "옵션이 없으면 조용하다");
+        w.gear[0] = Gear {
+            streak: (3, 60.0, 3.0),
+            extra_first: 1,
+            extra_last: 1,
+            baton: (0.5, 4.0),
+            ..Gear::default()
+        };
+        assert!(w.procs().is_empty(), "준비된 것이 없으면 조용하다");
+        w.trig(0).streak = 2;
+        w.trig(0).fresh = true;
+        let count = ("headshot_chain", ProcState::Count(2, 3));
+        let first = ("multishot_first", ProcState::Ready);
+        assert_eq!(w.procs(), [count, first]);
+        w.trig(0).armed = true;
+        w.trig(0).fresh = false;
+        w.player.ammo[0] = 1;
+        w.baton = Some((0.5, w.time + 2.0));
+        let armed = ("headshot_chain", ProcState::Ready);
+        let swap = ("kill_swap", ProcState::Window(0.5));
+        let last = ("multishot_last", ProcState::Ready);
+        assert_eq!(w.procs(), [armed, swap, last]);
+        // 재장전하는 동안 마지막 발은 알리지 않는다
+        w.player.reload = 1.0;
+        assert_eq!(w.procs(), [armed, swap]);
+        // 바꿔 들면 그 무기의 탄창 동안
+        w.switched(0, 1);
+        w.player.weapon = 1;
+        w.player.reload = 0.0;
+        assert_eq!(w.procs(), [("kill_swap", ProcState::Active)]);
+        w.place.peaceful = true;
+        assert!(w.procs().is_empty());
     }
 }

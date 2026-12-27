@@ -16,6 +16,7 @@ use std::sync::Arc;
 use crate::game_ui::{has_image, image};
 use crate::sim::posts::Post;
 use crate::sim::{Aabb, World};
+use crate::workshop::{self, Item, Workshop};
 use nexus_core::Vec3;
 
 use nexus_core::Vec2;
@@ -33,7 +34,7 @@ pub const PAD_EVENT: &str = "pad:";
 pub const WARP: &str = "warp";
 
 /// 이 기능의 소리 — `(새 이름, 파일이 올 때까지 대신 내는 것)`. 목록은 `NEST_SOUND_REQUESTS.md`.
-pub const SOUNDS: [(&str, &str); 12] = [
+pub const SOUNDS: [(&str, &str); 15] = [
     ("ship_land", "travel_warp"),
     ("module_deploy", "mod_attach"),
     ("module_pack", "mod_detach"),
@@ -46,6 +47,9 @@ pub const SOUNDS: [(&str, &str); 12] = [
     ("module_repair", "mod_attach"),
     ("turret_fire", "enemy_fire_trooper"),
     ("turret_spot", "ui_click"),
+    ("companion_heal", "camp_clear"),
+    ("companion_buff", "mod_attach"),
+    ("companion_fire", "enemy_fire_trooper"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -60,7 +64,7 @@ pub enum PadKind {
 }
 
 /// 표의 이름에 맞는 그림 — 없으면 빈 그림.
-fn icon(kind: &str, id: &str) -> Value {
+pub(crate) fn icon(kind: &str, id: &str) -> Value {
     let name = format!("{kind}_{id}");
     image(if has_image(&name) { &name } else { "blank" })
 }
@@ -202,6 +206,15 @@ pub struct NestTable {
     /// 보스가 하나씩 떨어뜨리는 자원.
     pub boss_drop: String,
     pub modules: Vec<Module>,
+    /// 만들 수 있는 소모품 — `workshop.rs`.
+    #[serde(default)]
+    pub items: Vec<Item>,
+    /// 전투 비서 — 없으면 혼자 나간다.
+    #[serde(default)]
+    pub companion: Option<crate::sim::helper::HelperSpec>,
+    /// 함선 확장 — `shipyard.rs`.
+    #[serde(default)]
+    pub upgrades: Vec<crate::shipyard::Upgrade>,
     /// 맵 이름 → 자리들.
     pub sites: BTreeMap<String, Site>,
 }
@@ -235,6 +248,18 @@ impl NestTable {
                 return Err(format!("{} — 없는 자원 {id}", m.name));
             }
         }
+        for i in &self.items {
+            i.check()?;
+            if let Some(id) = i.cost.keys().find(|id| !known(id)) {
+                return Err(format!("{} — 없는 자원 {id}", i.name));
+            }
+        }
+        if let Some(c) = &self.companion {
+            c.check()?;
+        }
+        for u in &self.upgrades {
+            u.check(self)?;
+        }
         if !known(&self.boss_drop) {
             return Err(format!("없는 자원 {}", self.boss_drop));
         }
@@ -261,6 +286,11 @@ impl NestTable {
         self.modules.iter().find(|m| m.id == id)
     }
 
+    #[must_use]
+    pub fn item(&self, id: &str) -> Option<&Item> {
+        self.items.iter().find(|i| i.id == id)
+    }
+
     /// 값을 글로 — `붉은 철광 10 · 공명 결정 5`.
     #[must_use]
     pub fn price(&self, cost: &BTreeMap<String, u32>) -> String {
@@ -276,7 +306,9 @@ impl NestTable {
         let modules = self.modules.iter().flat_map(|m| [&m.name, &m.text]);
         let pads = self.sites.values().flat_map(|s| &s.pads).map(|p| &p.name);
         let resources = self.resources.iter().map(|r| &r.name);
-        modules.chain(pads).chain(resources).map(String::as_str)
+        let items = self.items.iter().flat_map(|i| [&i.name, &i.text]);
+        let ups = self.upgrades.iter().map(|u| &u.name);
+        (modules.chain(pads).chain(resources).chain(items).chain(ups)).map(String::as_str)
     }
 }
 
@@ -322,6 +354,10 @@ pub struct Nest {
     found: BTreeMap<String, BTreeSet<String>>,
     /// 고장 난 자리 — 맵 → 자리들.
     broken: BTreeMap<String, BTreeSet<String>>,
+    /// 함선 시설 → 올린 단계.
+    pub(crate) ship: BTreeMap<String, u32>,
+    /// 소모품과 제조 비서.
+    pub shop: Workshop,
     /// 함선이 내려 있는 맵.
     pub landed: Option<String>,
     /// 마지막으로 쉰 곳 — `(맵, 자리)`.
@@ -345,6 +381,7 @@ impl Nest {
         for m in &table.modules {
             self.owned.entry(m.id.clone()).or_insert(m.start);
         }
+        self.shop.settle(table);
         // 고장 난 자리에는 놓을 수 없으므로 고장 표시를 먼저 걷어 두었다가 되돌린다
         let mut broken = std::mem::take(&mut self.broken);
         let layouts = std::mem::take(&mut self.layouts);
@@ -430,7 +467,7 @@ impl Nest {
             Err(Refusal::Same)
         } else if self.free(map, module) == 0 {
             Err(Refusal::NoneLeft)
-        } else if now.is_none() && self.count(map) >= table.limit {
+        } else if now.is_none() && self.count(map) >= self.limit(table) {
             Err(Refusal::Limit)
         } else {
             Ok(())
@@ -490,11 +527,31 @@ impl Nest {
         self.broken.get_mut(map).is_some_and(|b| b.remove(pad))
     }
 
-    fn affords(&self, cost: &BTreeMap<String, u32>) -> bool {
+    pub(crate) fn affords(&self, cost: &BTreeMap<String, u32>) -> bool {
         cost.iter().all(|(id, n)| self.amount(id) >= *n)
     }
 
-    fn pay(&mut self, cost: &BTreeMap<String, u32>) {
+    /// 치렀던 값을 돌려받는다.
+    pub(crate) fn refund(&mut self, cost: &BTreeMap<String, u32>) {
+        for (id, n) in cost {
+            *self.store.entry(id.clone()).or_default() += *n as f32;
+        }
+    }
+
+    /// 시험용 — 모든 자원을 `n` 만큼 가진다.
+    pub(crate) fn grant(&mut self, table: &NestTable, n: u32) {
+        for r in &table.resources {
+            let n = n.min(self.cap(table, r));
+            self.store.insert(r.id.clone(), n as f32);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fund(&mut self, resource: &str, n: u32) {
+        self.store.insert(resource.to_owned(), n as f32);
+    }
+
+    pub(crate) fn pay(&mut self, cost: &BTreeMap<String, u32>) {
         for (id, n) in cost {
             if let Some(v) = self.store.get_mut(id) {
                 *v = (*v - *n as f32).max(0.0);
@@ -505,8 +562,9 @@ impl Nest {
     /// 보스가 떨어뜨린 자원을 넣는다. 넣은 것의 이름.
     pub fn loot<'a>(&mut self, table: &'a NestTable, n: u32) -> Option<&'a str> {
         let r = table.resource(&table.boss_drop)?;
+        let cap = self.cap(table, r) as f32;
         let v = self.store.entry(r.id.clone()).or_default();
-        *v = (*v + n as f32).min(r.cap as f32);
+        *v = (*v + n as f32).min(cap);
         Some(&r.name)
     }
 
@@ -579,7 +637,8 @@ impl Nest {
             let Some(r) = table.resource(&pad.resource) else {
                 continue;
             };
-            let (have, cap) = (self.store.entry(r.id.clone()).or_default(), r.cap as f32);
+            let cap = self.cap(table, r) as f32;
+            let have = self.store.entry(r.id.clone()).or_default();
             if *have >= cap {
                 continue;
             }
@@ -602,7 +661,7 @@ impl Nest {
     pub fn digging(&self, table: &NestTable, map: &str, pad: &str) -> bool {
         let r = (table.sites.get(map).and_then(|s| s.pad(pad)))
             .and_then(|p| table.resource(&p.resource));
-        !self.is_broken(map, pad) && r.is_some_and(|r| self.amount(&r.id) < r.cap)
+        !self.is_broken(map, pad) && r.is_some_and(|r| self.amount(&r.id) < self.cap(table, r))
     }
 
     /// 자원이 분당 얼마나 들어오는가 (지금 내린 맵에서).
@@ -642,6 +701,11 @@ pub struct View {
     /// 고른 자리·모듈 (표의 차례).
     pub pad: Option<usize>,
     pub module: Option<usize>,
+    /// 고른 물건과 주문 (차례).
+    pub recipe: Option<usize>,
+    pub order: Option<usize>,
+    /// 고른 함선 시설.
+    pub upgrade: Option<usize>,
     /// 쉬고 있는 워프 지원기.
     pub at: Option<String>,
     /// 방금 들어온 자원 — (id, 이름, 양) 과 화면에 남을 시간 (초).
@@ -718,7 +782,9 @@ impl View {
     }
 
     /// 전투 화면에 늘 넣는 값 — 들어온 자원, 자리 안내, 모듈 경보.
-    pub fn fill_hud(&self, m: &mut ValueMap, w: &World) {
+    pub fn fill_hud(&self, m: &mut ValueMap, nest: &Nest, w: &World) {
+        let hide = w.place.peaceful;
+        workshop::fill_quick(m, self.table.as_deref(), nest, hide);
         let show = self.gain_left > 0.0 && !self.gains.is_empty();
         let line: Vec<String> = self
             .gains
@@ -775,13 +841,14 @@ impl View {
         };
         m.set("nest_note", text(note));
         m.set("nest_placed", int(nest.count(&self.map)));
-        m.set("nest_limit", int(table.map_or(0, |t| t.limit)));
+        m.set("nest_limit", int(table.map_or(0, |t| nest.limit(t))));
 
         let resources = table.map_or(&[][..], |t| &t.resources);
         let rows = resources.iter().map(|r| {
             let have = nest.amount(&r.id);
             let rate = table.map_or(0.0, |t| nest.income(t, &r.id));
-            let full = have >= r.cap;
+            let cap = table.map_or(r.cap, |t| nest.cap(t, r));
+            let full = have >= cap;
             let rate = if full {
                 String::from("가득 참")
             } else if rate > 0.0 {
@@ -793,8 +860,8 @@ impl View {
                 ("name", text(&r.name)),
                 ("icon", icon("res", &r.id)),
                 ("count", int(have)),
-                ("cap", int(r.cap)),
-                ("ratio", Value::ratio(have as f32 / r.cap.max(1) as f32)),
+                ("cap", int(cap)),
+                ("ratio", Value::ratio(have as f32 / cap.max(1) as f32)),
                 ("rate", Value::Text(rate)),
                 ("full", Value::Bool(full)),
             ])
@@ -922,6 +989,8 @@ impl View {
             ])
         });
         m.set_list("module_costs", costs.collect());
+
+        workshop::fill(m, self, nest);
 
         // 쉼터
         let here = self

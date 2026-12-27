@@ -224,6 +224,8 @@ pub(super) enum Source {
     Link,
     /// 수비 포탑.
     Turret,
+    /// 전투 비서.
+    Helper,
 }
 
 /// 적에게 들어가는 피해 하나.
@@ -402,7 +404,7 @@ impl World {
             e.alert = true;
             e.alerted_at = now;
         }
-        if !matches!(hit.source, Source::Turret | Source::Burn) {
+        if !matches!(hit.source, Source::Turret | Source::Helper | Source::Burn) {
             e.angry = now + super::posts::ANGRY;
         }
         let mut reaction = None;
@@ -458,7 +460,7 @@ impl World {
             if boss {
                 self.cores += 1;
             }
-            if hit.source != Source::Turret {
+            if !matches!(hit.source, Source::Turret | Source::Helper) {
                 self.breathe();
             }
             self.drop_loot(i);
