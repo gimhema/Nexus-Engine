@@ -222,6 +222,8 @@ pub(super) enum Source {
     Burn,
     /// 이어진 적에게서 넘어온 것 — 다시 넘어가지 않는다.
     Link,
+    /// 수비 포탑.
+    Turret,
 }
 
 /// 적에게 들어가는 피해 하나.
@@ -273,6 +275,18 @@ impl Enemy {
             .iter()
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|g| (g.0, (g.1 / self.gauge_full()).min(1.0)))
+    }
+
+    /// `until` 까지 기절한다 — 보스는 느려진다.
+    pub(super) fn daze(&mut self, until: f32) {
+        let boss = self.boss();
+        let a = &mut self.afflict;
+        let end = if boss {
+            &mut a.slow_until
+        } else {
+            &mut a.stun_until
+        };
+        *end = end.max(until);
     }
 
     #[must_use]
@@ -388,6 +402,9 @@ impl World {
             e.alert = true;
             e.alerted_at = now;
         }
+        if !matches!(hit.source, Source::Turret | Source::Burn) {
+            e.angry = now + super::posts::ANGRY;
+        }
         let mut reaction = None;
         let mut applied_status = None;
         if let Some(gun) = gun {
@@ -435,9 +452,14 @@ impl World {
             self.sound_at(super::SoundEvent::EnemyDie { boss }, body);
             self.sound(super::SoundEvent::KillConfirm);
             self.earn(xp);
-            self.breathe();
             if let Some(g) = &trigger {
                 self.on_kill(g, i);
+            }
+            if boss {
+                self.cores += 1;
+            }
+            if hit.source != Source::Turret {
+                self.breathe();
             }
             self.drop_loot(i);
             self.drop_parts(i);
@@ -449,6 +471,7 @@ impl World {
             self.share_damage(i, damage);
         }
         if let Some((r, s)) = reaction {
+            self.reacted();
             self.react(r, i, (1.0 + s.power.0, 1.0 + s.power.1));
             self.warmed();
             if trigger.is_some() {
@@ -522,7 +545,7 @@ impl World {
         let (radius, power) = r.power();
         let might = self.might();
         let stun = self.perks.stun;
-        let radius = radius * wide;
+        let radius = radius * wide * self.reaction_width();
         self.reacted = Some((r, now));
         self.sound_at(super::SoundEvent::Reaction(r), at);
         self.add_impact(

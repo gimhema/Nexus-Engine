@@ -11,9 +11,14 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use rodio::source::ChannelVolume;
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+
+/// 도는 소리의 왼쪽·오른쪽 크기 — 재생 스레드가 조금마다 읽는다.
+type LiveGain = Arc<[AtomicU32; 2]>;
 
 /// 디코더가 읽는 바이트 — 효과음을 낼 때마다 복사하지 않게 공유한다.
 #[derive(Clone)]
@@ -33,6 +38,8 @@ pub struct Audio {
     music: Option<(String, Player)>,
     /// 중간에 끊을 수 있는 소리 하나 (재장전). 버리면 멈춘다.
     voice: Option<Player>,
+    /// 되풀이되는 소리들 (채취기, 워프 지원기). 버리면 멈춘다.
+    loops: HashMap<String, (Player, LiveGain)>,
     effect_volume: f32,
     music_volume: f32,
 }
@@ -57,6 +64,7 @@ impl Audio {
             clips: HashMap::new(),
             music: None,
             voice: None,
+            loops: HashMap::new(),
             effect_volume: 1.0,
             music_volume: 1.0,
         })
@@ -99,6 +107,41 @@ impl Audio {
 
     pub fn stop_voice(&mut self) {
         self.voice = None;
+    }
+
+    /// 되풀이되는 소리의 왼쪽·오른쪽 크기를 정한다 — 안 돌고 있으면 켜고, `None` 이면 멈춘다.
+    /// 다가가고 돌아서는 데 따라 매 프레임 불러도 된다.
+    pub fn set_loop(&mut self, key: &str, gain: Option<(f32, f32)>) {
+        let Some((left, right)) = gain else {
+            self.loops.remove(key);
+            return;
+        };
+        if let Some((player, live)) = self.loops.get(key) {
+            player.set_volume(self.effect_volume);
+            live[0].store(left.to_bits(), Ordering::Relaxed);
+            live[1].store(right.to_bits(), Ordering::Relaxed);
+            return;
+        }
+        let Some(clip) = self.clips.get(key) else {
+            return;
+        };
+        let Ok(source) = Decoder::new_looped(Cursor::new(clip.clone())) else {
+            return;
+        };
+        let live: LiveGain = Arc::new([left, right].map(|v| AtomicU32::new(v.to_bits())));
+        let read = Arc::clone(&live);
+        let source = ChannelVolume::new(source, vec![left, right]).periodic_access(
+            Duration::from_millis(20),
+            move |s| {
+                for (i, v) in read.iter().enumerate() {
+                    s.set_volume(i, f32::from_bits(v.load(Ordering::Relaxed)));
+                }
+            },
+        );
+        let player = Player::connect_new(self.sink.mixer());
+        player.set_volume(self.effect_volume);
+        player.append(source);
+        self.loops.insert(key.to_owned(), (player, live));
     }
 
     fn start(&self, key: &str, (left, right): (f32, f32)) -> Option<Player> {

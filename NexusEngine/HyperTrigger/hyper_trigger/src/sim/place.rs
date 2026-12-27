@@ -19,6 +19,8 @@ pub const SLEEP_RANGE: f32 = 130.0;
 pub const OPEN_SIGHT: f32 = 45.0;
 /// 플레이어가 이만큼 떨어져 있어야 거점이 다시 찬다 (m) — 눈앞에서 솟아나지 않게.
 const RESPAWN_CLEARANCE: f32 = 70.0;
+/// 이 안에 쫓아오는 적이 있으면 쉬지 못한다 (m).
+const REST_CLEARANCE: f32 = 40.0;
 /// 미끄러지는 속도 (m/s).
 const SLIDE_SPEED: f32 = 4.0;
 /// 맵 가장자리에서 떨어져야 하는 거리 (m).
@@ -73,6 +75,17 @@ pub struct Mission {
     pub detail: String,
 }
 
+/// 배치 자리 표시 — 규칙은 `nest.rs`, 여기는 그릴 것만 안다.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PadMark {
+    pub pos: Vec3,
+    pub color: [f32; 3],
+    /// 모듈이 놓여 있다 — 모서리 표시등을 끈다.
+    pub filled: bool,
+    /// 멀리서 보이는 빛기둥 (워프 지원기).
+    pub beacon: bool,
+}
+
 /// 맵이 월드에 더하는 것.
 #[derive(Clone, Debug, Default)]
 pub struct Place {
@@ -88,6 +101,10 @@ pub struct Place {
     pub interacts: Vec<Interact>,
     pub regions: Vec<Region>,
     pub missions: Vec<Mission>,
+    /// 모듈을 놓는 자리.
+    pub pads: Vec<PadMark>,
+    /// 모듈을 노리는 습격.
+    pub raids: Option<super::posts::Raids>,
     /// 목표 문구의 앞부분.
     pub objective: String,
 }
@@ -250,12 +267,12 @@ impl World {
 
     /// 잠든 적인가 — 멀면 움직이지 않고, 다친 것도 쫓던 것도 처음으로 돌아간다.
     pub(super) fn sleeps(&mut self, i: usize, dist: f32) -> bool {
-        if !self.place.open || dist <= SLEEP_RANGE {
+        if !self.place.open || dist <= SLEEP_RANGE || self.enemies[i].raider {
             return false;
         }
         let e = &mut self.enemies[i];
-        if e.alert
-            && let Some(f) = self.fresh.get(i)
+        if let Some(f) = self.fresh.get(i)
+            && (e.alert || e.pos.distance_squared(f.pos) > 1.0)
         {
             let fit = e.fit;
             *e = Enemy { fit, ..f.clone() };
@@ -335,13 +352,7 @@ impl World {
                         && self.time - at >= camp.respawn
                         && camp.pos.distance(self.player.pos) > RESPAWN_CLEARANCE =>
                 {
-                    for i in members {
-                        if let Some(f) = self.fresh.get(i) {
-                            let fit = self.enemies[i].fit;
-                            self.enemies[i] = Enemy { fit, ..f.clone() };
-                        }
-                    }
-                    self.place.camps[c].cleared_at = None;
+                    self.refill(c);
                     changed = true;
                 }
                 _ => {}
@@ -349,6 +360,75 @@ impl World {
         }
         if changed {
             self.update_objective();
+        }
+    }
+
+    /// 거점 `c` 의 적을 처음 모습으로 되돌린다.
+    fn refill(&mut self, c: usize) {
+        for i in self.place.camps[c].members.clone() {
+            if let Some(f) = self.fresh.get(i) {
+                let fit = self.enemies[i].fit;
+                self.enemies[i] = Enemy { fit, ..f.clone() };
+            }
+        }
+        self.place.camps[c].cleared_at = None;
+    }
+
+    /// 맵에 없던 소품과 상호작용을 통째로 바꿔 세운다 — `event` 가 이 앞머리인 상호작용이 그 대상이다.
+    pub fn set_fixtures(
+        &mut self,
+        prefix: &str,
+        props: Vec<super::Prop>,
+        interacts: Vec<Interact>,
+        pads: Vec<PadMark>,
+    ) {
+        self.props.retain(|p| !p.fixture);
+        self.props.extend(props);
+        self.place
+            .interacts
+            .retain(|i| !i.event.starts_with(prefix));
+        self.place.interacts.extend(interacts);
+        self.place.pads = pads;
+        self.rebuild_props();
+    }
+
+    /// 쫓아오는 적이 가까이 있다 — 쉴 수 없다.
+    #[must_use]
+    pub fn threatened(&self) -> bool {
+        self.enemies
+            .iter()
+            .any(|e| e.alive() && e.alert && e.pos.distance(self.player.pos) < REST_CLEARANCE)
+    }
+
+    /// 쉰다 — 체력과 탄이 차고, 모든 거점의 적이 처음으로 돌아온다.
+    pub fn rest(&mut self) {
+        let p = &mut self.player;
+        p.health = p.max_health;
+        p.reload = 0.0;
+        p.reload_shells = 0;
+        p.ammo = self.weapons.iter().map(|w| w.magazine).collect();
+        self.projectiles.clear();
+        for c in 0..self.place.camps.len() {
+            self.refill(c);
+        }
+        self.update_objective();
+    }
+
+    /// 플레이어를 옮긴다 — 땅 위에 세우고 `toward` 를 본다.
+    pub fn stand_at(&mut self, at: Vec2, toward: Vec2) {
+        // 땅 위에 깔린 판이 있으면 그 위에 — 박히면 옆으로 밀려난다
+        let ground = self.place.floor(at.x, at.y);
+        let plate = ground.and_then(|z| self.ground_below(at.extend(z + 0.8), 1.0));
+        let floor = plate.or(ground);
+        let p = &mut self.player;
+        p.pos = at.extend(floor.unwrap_or(p.pos.z) + 0.05);
+        p.prev_pos = p.pos;
+        p.vel = Vec3::ZERO;
+        p.grapple = None;
+        let d = toward - at;
+        if d.length_squared() > 1e-6 {
+            p.yaw = d.y.atan2(d.x);
+            p.pitch = 0.0;
         }
     }
 

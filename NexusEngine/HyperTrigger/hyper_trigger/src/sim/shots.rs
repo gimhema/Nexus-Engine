@@ -69,6 +69,8 @@ pub enum ImpactKind {
     /// 전자전 자기장 · 방사능 (반경 m).
     Emp(f32),
     Radiation(f32),
+    /// 「운석」 의 충격파 (반경 m) — 발밑에서 퍼져 눈을 가리지 않는다.
+    Quake(f32),
 }
 
 impl ImpactKind {
@@ -79,7 +81,7 @@ impl ImpactKind {
             Self::Wall => 0.35,
             Self::Enemy | Self::Crit => 0.3,
             Self::Blast(_) => 0.6,
-            Self::Emp(_) | Self::Radiation(_) => 0.75,
+            Self::Emp(_) | Self::Radiation(_) | Self::Quake(_) => 0.75,
         }
     }
 }
@@ -121,14 +123,14 @@ impl Aabb {
         best.1
     }
 
-    fn grown(&self, by: f32) -> Self {
+    pub(super) fn grown(&self, by: f32) -> Self {
         Self {
             min: self.min - Vec3::splat(by),
             max: self.max + Vec3::splat(by),
         }
     }
 
-    fn nearest(&self, p: Vec3) -> Vec3 {
+    pub(super) fn nearest(&self, p: Vec3) -> Vec3 {
         p.clamp(self.min, self.max)
     }
 }
@@ -427,7 +429,12 @@ impl World {
                 }
             }
             (Some(_), Some(i)) => self.hurt_player(p.damage, Some(i), at),
-            (None, _) => {
+            (None, owner) => {
+                if owner.is_some()
+                    && let Some(k) = self.post_at(at)
+                {
+                    self.hurt_post(k, p.damage as f32);
+                }
                 self.hit_wall(at, normal);
                 if let Some(g) = p.gun.as_mut() {
                     self.burst(g, at, normal);
@@ -464,6 +471,16 @@ impl World {
                 }
             }
         }
+        // 모듈 — 적의 폭발만. 겉면이 막는 상자라 시야는 보지 않는다
+        if p.owner.is_some() {
+            for k in 0..self.posts.len() {
+                let d = self.post_box(k).nearest(at).distance(at);
+                if d <= radius {
+                    let power = 1.0 - (1.0 - EDGE_DAMAGE) * d / radius;
+                    self.hurt_post(k, p.damage as f32 * power);
+                }
+            }
+        }
         // 플레이어 — 자기 폭발은 덜 아프다. 회피 중에는 적의 폭발도 피한다
         let mine = p.owner.is_none();
         if !mine && self.player.dodge > 0.0 {
@@ -489,6 +506,9 @@ impl World {
         let from = by
             .and_then(|i| self.enemies.get(i))
             .map_or(at, |e| e.bounds().center());
+        if self.untouchable() {
+            return;
+        }
         let damage = (damage as f32 * self.frailty()).round() as i32;
         let p = &mut self.player;
         let weight = damage.max(0) as f32 / p.max_health.max(1) as f32;
@@ -508,9 +528,10 @@ impl World {
         });
         p.health -= damage;
         p.hurt = super::HURT_TIME;
-        let died = p.health <= 0 && self.state == State::Playing;
+        let fatal = p.health <= 0 && self.state == State::Playing;
+        let died = fatal && !self.defy();
         if died {
-            p.health = 0;
+            self.player.health = 0;
             self.state = State::Lost;
             let line = match by.and_then(|i| self.enemies.get(i)) {
                 Some(e) => format!("{} 에게 쓰러졌다", e.name),

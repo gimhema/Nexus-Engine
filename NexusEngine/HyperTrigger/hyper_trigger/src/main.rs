@@ -16,6 +16,7 @@ mod launcher;
 mod level;
 mod loot;
 mod models;
+mod nest;
 mod options;
 mod parts;
 mod perf;

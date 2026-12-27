@@ -66,6 +66,7 @@ const SYSTEM: &str = "\
   노을은 해를 낮게(10~20도) 주황색으로, 안개 낀 날은 fog 를 가깝게 둡니다.
 - 모델: 적은 봇 모델로 그립니다 — bot_training(연습용·약한 적), bot_trooper(기본 병사), bot_heavy(중장갑·엘리트, 체력을 높게),
   bot_assassin(근접 — attack_range 2.4, speed 6 이상), bot_shield(guard 0.85 — 옆·뒤로 돌아가야 뚫린다), bot_sniper(attack_range 60 이상, 느린 연사, shot.speed 75),
+  beast_gnawer(무리로 달려드는 작은 짐승 — height 1.0, attack_range 1.9, speed 6 이상, organic true), beast_brute(큰 짐승 — height 2.4, attack_range 3, organic true),
   bot_boss_spider·bot_boss_titan(보스 — 체력 800 이상, 폭발하는 투사체, 한 판에 하나, 넓은 공간에). 섞어 쓰면 싸움이 다채로워집니다.
  
   무기마다 1인칭 모델을 고릅니다 — weapon_pistol·weapon_smg·weapon_assault_rifle·weapon_shotgun·weapon_sniper_rifle·

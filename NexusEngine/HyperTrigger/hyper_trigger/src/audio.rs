@@ -37,6 +37,8 @@ pub struct SoundBank {
     last_played: HashMap<String, Instant>,
     /// 변주가 있는 소리 — 재생할 이름들과 방금 낸 차례.
     variants: HashMap<String, (Vec<String>, usize)>,
+    /// 함선 소리 파일이 와 있나.
+    there: HashMap<&'static str, bool>,
     /// 변주 고르기의 난수. 게임 결과와는 상관없다.
     dice: u32,
     /// 낸 소리를 적는다 (`HT_SOUND_LOG=1` — 소리 없이 확인용).
@@ -78,6 +80,7 @@ impl SoundBank {
         self.project = dir;
         self.tried.clear();
         self.variants.clear();
+        self.there.clear();
         // 싸우다가 파일을 읽느라 끊기지 않게 미리 다 읽는다
         if self.audio.is_some() {
             for key in sfx_on_disk(self.project.as_deref()) {
@@ -96,6 +99,24 @@ impl SoundBank {
     /// 효과음 하나를 재생한다.
     pub fn play(&mut self, key: &str) {
         self.play_at(key, (1.0, 1.0));
+    }
+
+    /// 함선 쪽 소리 — 파일이 아직 없으면 `nest::SOUNDS` 의 비슷한 것.
+    fn stand_in(&mut self, key: &'static str) -> &'static str {
+        let Some((_, old)) = crate::nest::SOUNDS.iter().find(|(k, _)| *k == key) else {
+            return key;
+        };
+        let project = self.project.as_deref();
+        let there = *self
+            .there
+            .entry(key)
+            .or_insert_with(|| find_on_disk(project, "sfx", &SFX_SUBDIRS, key).is_some());
+        if there { key } else { old }
+    }
+
+    pub fn play_nest(&mut self, key: &'static str) {
+        let key = self.stand_in(key);
+        self.play(key);
     }
 
     /// 왼쪽·오른쪽 크기를 정해 낸다.
@@ -124,6 +145,19 @@ impl SoundBank {
                 audio.play_voice(&voice, gain);
             } else {
                 audio.play(&voice, gain);
+            }
+        }
+    }
+
+    /// 이어지는 소리들의 크기 — `None` 이면 멈춘다. 매 프레임 불러도 된다.
+    pub fn set_loops(&mut self, want: &[(&'static str, Option<(f32, f32)>)]) {
+        for (key, gain) in want {
+            if gain.is_some() {
+                self.ensure_sfx(key);
+            }
+            let level = level(key);
+            if let Some(audio) = self.audio.as_mut() {
+                audio.set_loop(key, gain.map(|(l, r)| (l * level, r * level)));
             }
         }
     }
@@ -157,6 +191,7 @@ impl SoundBank {
             audio.stop_voice();
         }
         if let Some(key) = event_key(event) {
+            let key = self.stand_in(key);
             self.play_at(key, gain);
         }
     }
@@ -296,6 +331,7 @@ fn event_key(event: &SoundEvent) -> Option<&'static str> {
             Rarity::Legendary => "loot_drop_legendary",
         },
         SoundEvent::LevelUp => "level_up",
+        SoundEvent::Nest(key) => key,
         SoundEvent::CampClear => "camp_clear",
         SoundEvent::Victory => "result_victory",
         SoundEvent::Defeat => "result_defeat",
@@ -311,6 +347,9 @@ fn level(key: &str) -> f32 {
         "impact_wall" | "grenade_bounce" => 0.3,
         "explosion_heavy" | "player_hurt" | "player_death" | "level_up" | "camp_clear" => 0.75,
         "loot_drop_legendary" | "result_victory" | "result_defeat" | "enemy_die_boss" => 0.8,
+        "harvest_gain" | "ship_hum_loop" => 0.22,
+        _ if key.ends_with("_loop") => 0.32,
+        "turret_fire" | "module_hit" => 0.4,
         _ if key.starts_with("wpn_reload_") => 0.6,
         _ if key.starts_with("wpn_") => 0.5,
         _ if key.starts_with("reaction_") => 0.65,
@@ -457,8 +496,13 @@ mod tests {
         let keys = sfx_on_disk(Some(&dir));
         assert!(keys.len() >= 72, "{}", keys.len());
         let code = [include_str!("audio.rs"), include_str!("app.rs")].concat();
+        // 함선 쪽은 기능보다 소리가 먼저 올 수 있다 — 요청서에 있는 이름이면 된다
+        let asked = include_str!("../../NEST_SOUND_REQUESTS.md");
         for key in &keys {
-            assert!(code.contains(&format!("\"{key}\"")), "{key} 를 쓰지 않는다");
+            assert!(
+                code.contains(&format!("\"{key}\"")) || asked.contains(&format!("`{key}`")),
+                "{key} 를 쓰지 않는다"
+            );
             assert!((0.1..=1.0).contains(&level(key)));
         }
     }
@@ -478,6 +522,11 @@ mod tests {
                 audio.load(&name, std::fs::read(path).unwrap()).unwrap();
                 audio.play(&name, (1.0, 1.0));
                 audio.play(&name, (0.2, 1.0));
+                if name.ends_with("_loop") {
+                    audio.set_loop(&name, Some((0.5, 0.2)));
+                    audio.set_loop(&name, Some((0.1, 0.9)));
+                    audio.set_loop(&name, None);
+                }
             }
         }
     }

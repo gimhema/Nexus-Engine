@@ -293,6 +293,10 @@ impl World {
 
     /// 탄을 돌려준다 (가득까지).
     fn give_ammo(&mut self, weapon: usize, n: u32) {
+        // 「식기 전에」 동안에는 겹치지 않는다
+        if self.frenzied() {
+            return;
+        }
         let magazine = self.weapons.get(weapon).map_or(0, |w| w.magazine);
         if let Some(a) = self.player.ammo.get_mut(weapon) {
             *a = (*a + n).min(magazine.max(*a));

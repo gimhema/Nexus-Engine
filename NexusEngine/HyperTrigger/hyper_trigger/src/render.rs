@@ -18,8 +18,10 @@ use nexus_render::{
 };
 
 use crate::bake::ProbeGrid;
+use crate::models::LoadedModel;
 use crate::models::ModelLibrary;
 use crate::sim::parkour::Hold;
+use crate::sim::posts::{Post, PostKind};
 use crate::sim::{ImpactKind, JOIN_TIME, MARK_LIFE, Projectile, State, World};
 use crate::spec::{FogSpec, GameSpec, GoalKind, StyleSpec};
 
@@ -399,6 +401,14 @@ fn draw_body(
         let idle = looped("idle", w.time / rest);
         let walk = looped("walk", b.stride / BODY_STRIDE);
         let at = joints.len() as u32;
+        // 콘솔을 누르는 동안은 그 클립만
+        if let Some((_, since)) = w.player.using.map(|(n, t)| (n, w.time - t))
+            && let Some(d) = model.clip_duration("interact")
+            && since < d
+        {
+            joints.extend(model.pose(Some("interact"), since));
+            return at;
+        }
         joints.extend(
             idle.iter()
                 .zip(&walk)
@@ -410,6 +420,77 @@ fn draw_body(
         mesh: model.mesh,
         transform: model.transform(b.feet, b.yaw, model.height()),
         tint: [tint[0], tint[1], tint[2], 1.0],
+        joints: joints_at,
+        dye: [1.0; 4],
+    });
+}
+
+/// 「허수아비」 의 미끼 — 비치는 전신. 사라질 때 옅어진다. 모델이 없으면 빛나는 기둥.
+/// 함선 모듈의 자세 — 대기·작업·발사·고장 클립. 포탑은 그 위에 `yaw`·`pitch` 뼈를 겨눈 쪽으로 돌린다.
+fn module_pose(model: &LoadedModel, q: &Post, yaw: f32, now: f32) -> Vec<Mat4> {
+    let long = |clip: &str| model.clip_duration(clip).filter(|d| *d > 0.0);
+    let since = now - q.deployed_at;
+    if !q.broken
+        && let Some(d) = long("deploy")
+        && since < d
+    {
+        return model.pose(Some("deploy"), since.max(0.0));
+    }
+    let shot = now - q.turret.fired_at;
+    let (clip, time) = match (long("broken"), long("fire"), long("work")) {
+        // 무너진 채로 멈춘다. 불러왔을 때부터 고장이면 이미 무너져 있다
+        (Some(d), ..) if q.broken => ("broken", (now - q.hit_at).min(d - 1e-3)),
+        (_, Some(d), _) if shot < d => ("fire", shot),
+        (_, _, Some(d)) => ("work", now.rem_euclid(d)),
+        _ => ("idle", now.rem_euclid(long("idle").unwrap_or(1.0))),
+    };
+    let mut pose = model.pose(Some(clip), time);
+    if q.kind != PostKind::Turret || q.broken {
+        return pose;
+    }
+    let pivot = |name: &str| {
+        let at = model.node(name, Some(clip), time)?;
+        Some(at.transform_point3(Vec3::ZERO))
+    };
+    let around = |p: Vec3, r: Quat| {
+        Mat4::from_translation(p) * Mat4::from_quat(r) * Mat4::from_translation(-p)
+    };
+    let (Some(neck), Some(axle)) = (pivot("yaw"), pivot("pitch")) else {
+        return pose;
+    };
+    let turn = around(neck, Quat::from_rotation_z(q.turret.yaw - yaw));
+    let lift = turn * around(axle, Quat::from_rotation_y(-q.turret.pitch));
+    for (name, by) in [("yaw", turn), ("pitch", lift), ("barrels", lift)] {
+        if let Some(m) = model.joint_index(name).and_then(|i| pose.get_mut(i)) {
+            *m = by * *m;
+        }
+    }
+    pose
+}
+
+fn draw_decoy(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints: &mut Vec<Mat4>) {
+    let w = f.world;
+    let Some(d) = w.decoy() else { return };
+    let Some((model, ghost)) = f.models.get(PLAYER_BODY).and_then(|m| Some((m, m.ghost?))) else {
+        out.push(draw(
+            meshes.glow,
+            boxed(d.pos + Vec3::Z * 0.9, Vec3::new(0.4, 0.4, 1.8)),
+            [0.25, 0.85, 1.0],
+        ));
+        return;
+    };
+    let joints_at = model.skinned().then(|| {
+        let at = joints.len() as u32;
+        let rest = model.clip_duration("idle").unwrap_or(1.0).max(1e-3);
+        joints.extend(model.pose(Some("idle"), w.time.rem_euclid(rest)));
+        at
+    });
+    let fade = ((d.until - w.time) / 0.4).clamp(0.0, 1.0);
+    let flicker = 0.85 + 0.15 * (w.time * 23.0).sin();
+    out.push(RenderCommand::DrawMesh {
+        mesh: ghost,
+        transform: model.transform(d.pos, d.yaw, model.height()),
+        tint: [1.0, 1.0, 1.0, fade * flicker],
         joints: joints_at,
         dye: [1.0; 4],
     });
@@ -530,11 +611,14 @@ fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<Ren
                     sparks(8, 6.0, 0.05, [1.0, 0.6, 0.2], out);
                 }
             }
-            ImpactKind::Emp(r) | ImpactKind::Radiation(r) => {
+            ImpactKind::Emp(r) | ImpactKind::Radiation(r) | ImpactKind::Quake(r) => {
                 // 바닥을 따라 퍼지는 고리와 튀는 불똥 — 둘은 색으로 가른다
                 let emp = matches!(i.kind, ImpactKind::Emp(_));
+                let quake = matches!(i.kind, ImpactKind::Quake(_));
                 let color = if emp {
                     [0.35, 0.75, 1.0]
+                } else if quake {
+                    [1.0, 0.72, 0.35]
                 } else {
                     [0.7, 1.0, 0.2]
                 };
@@ -558,7 +642,7 @@ fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<Ren
                     ));
                 }
                 let core = r * 0.35 * (1.0 - k * 2.5).max(0.0);
-                if core > 0.0 {
+                if core > 0.0 && !quake {
                     out.push(draw(
                         meshes.ball_glow,
                         boxed(i.pos, Vec3::splat(fit(i.pos, core, 0.3))),
@@ -843,6 +927,12 @@ fn viewmodel_frame(
         if let Some(f) = once("bolt_cycle", shot - d) {
             return f;
         }
+    }
+    // 앞의 것을 누르거나 고친다
+    if let Some((name, at)) = p.using
+        && let Some(f) = once(name, now - at)
+    {
+        return f;
     }
     // 벽 달리기 — 한 손은 총을 든 채라 재장전·사격 다음
     if let Some(Hold::Run { left }) = k.hold {
@@ -1286,6 +1376,105 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     }
 
     // 떨어진 무기 — 도는 모델과 등급 색 빛기둥 (등급이 높을수록 높다)
+    // 함선 모듈 — 포탑의 총열(전용 모델이 올 때까지)과 고장 연기
+    for q in &w.posts {
+        if !in_view(f.camera, q.pos + Vec3::Z, 3.0, limit.min(160.0)) {
+            continue;
+        }
+        if q.broken {
+            // 모델에 연기 구멍이 있으면 거기서
+            let body = (w.props.iter())
+                .find(|p| p.fixture && p.solid && p.pos.distance_squared(q.pos) < 1e-4);
+            let vent = body.and_then(|p| {
+                let m = f.models.get(&p.model)?;
+                let clip = m.clip_duration("broken").map(|d| ("broken", d - 1e-3));
+                let at = m.node("vent", clip.map(|c| c.0), clip.map_or(0.0, |c| c.1))?;
+                let place = m.transform(p.pos, p.yaw, p.height);
+                Some(place.transform_point3(at.transform_point3(Vec3::ZERO)))
+            });
+            let base = vent.unwrap_or(q.pos + Vec3::Z);
+            // 겹치는 회색 덩어리 — 아래는 짙고 위로 갈수록 옅고 크다
+            let light = probe_factor(f.probes, q.pos + Vec3::Z * 2.0, character);
+            let puffs = if f.high { 12u32 } else { 7 };
+            for n in 0..puffs {
+                let rise = (w.time * 0.22 + n as f32 / puffs as f32).fract();
+                let lean = Vec3::new(0.6, 0.3, 0.0) * rise * rise;
+                let sway = (n as f32 * 2.4 + w.time * 0.8).sin() * 0.1;
+                let at = base + Vec3::Z * (1.9 * rise) + lean + Vec3::X * sway;
+                let size = (0.2 + 0.5 * rise) * (1.0 - rise.powi(4));
+                let shade = lit_color([0.42 + 0.3 * rise; 3], light);
+                out.push(draw(meshes.ball, boxed(at, Vec3::splat(size)), shade));
+            }
+        } else if q.kind == PostKind::Turret
+            // 전용 모델은 제 총열이 돈다
+            && !(w.props.iter().filter(|p| p.fixture && p.pos.distance_squared(q.pos) < 1e-4))
+                .any(|p| f.models.get(&p.model).is_some_and(|m| m.joint_index("yaw").is_some()))
+        {
+            let light = probe_factor(f.probes, q.muzzle(), character);
+            let t = &q.turret;
+            let turn = Quat::from_rotation_z(t.yaw);
+            let aim = turn * Quat::from_rotation_y(-t.pitch);
+            let body = |rot: Quat, off: Vec3, size: Vec3| {
+                Mat4::from_scale_rotation_translation(size, rot, q.muzzle() + rot * off)
+            };
+            let shell = lit_color([0.86, 0.88, 0.9], light);
+            let dark = lit_color([0.2, 0.22, 0.27], light);
+            let post = Vec3::new(0.0, 0.0, -0.48);
+            out.push(draw(
+                meshes.lit,
+                body(turn, post, Vec3::new(0.22, 0.22, 0.7)),
+                dark,
+            ));
+            out.push(draw(
+                meshes.lit,
+                body(aim, Vec3::ZERO, Vec3::new(0.62, 0.5, 0.36)),
+                shell,
+            ));
+            let kick = 0.12 * (1.0 - (w.time - t.fired_at) * 9.0).clamp(0.0, 1.0);
+            for y in [-0.13, 0.13] {
+                let at = Vec3::new(0.6 - kick, y, 0.0);
+                out.push(draw(
+                    meshes.lit,
+                    body(aim, at, Vec3::new(0.62, 0.09, 0.09)),
+                    dark,
+                ));
+            }
+            let eye = Vec3::new(0.3, 0.0, 0.14);
+            out.push(draw(
+                meshes.glow,
+                body(aim, eye, Vec3::new(0.06, 0.24, 0.05)),
+                [0.45, 0.95, 1.0],
+            ));
+        }
+    }
+
+    // 배치 자리 — 빈 자리는 네 귀의 표시등, 워프 지원기는 멀리서 보이는 빛기둥
+    for pad in &w.place.pads {
+        if pad.beacon && in_view(f.camera, pad.pos + Vec3::Z * 9.0, 12.0, limit.min(320.0)) {
+            let sway = 1.0 + 0.12 * (w.time * 1.6).sin();
+            out.push(draw(
+                meshes.glow,
+                boxed(
+                    pad.pos + Vec3::Z * 10.0,
+                    Vec3::new(0.09 * sway, 0.09 * sway, 16.0),
+                ),
+                pad.color,
+            ));
+        }
+        if pad.filled || !in_view(f.camera, pad.pos + Vec3::Z, 2.5, limit.min(120.0)) {
+            continue;
+        }
+        for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let mut corner = pad.pos + Vec3::new(x, y, 0.0) * 1.2;
+            corner.z = w.place.floor(corner.x, corner.y).unwrap_or(corner.z);
+            out.push(draw(
+                meshes.glow,
+                boxed(corner + Vec3::Z * 0.12, Vec3::new(0.1, 0.1, 0.24)),
+                pad.color,
+            ));
+        }
+    }
+
     for d in &w.drops {
         if !in_view(f.camera, d.pos + Vec3::Z, 2.5, limit.min(120.0)) {
             continue;
@@ -1344,19 +1533,74 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         if !in_view(f.camera, middle, reach, limit.min(reach * 130.0)) {
             continue;
         }
-        let factor = probe_factor(f.probes, middle, character);
-        let [r, g, b] = lit_color([1.0; 3], factor);
-        out.push(draw_tinted(
-            model.mesh,
-            model.transform(p.pos, p.yaw, p.height),
-            [r, g, b, 1.0],
-        ));
-        let size = model.half_width(p.height) * 4.5;
+        // 함선만 한 것은 한가운데(입구 조명 속)가 아니라 지붕 위의 밝기로
+        let lit_at = match p.bounds {
+            Some(b) if reach > 8.0 => b.center().with_z(b.max.z + 2.0),
+            _ => middle,
+        };
+        let factor = probe_factor(f.probes, lit_at, character);
+        // 고장 난 모듈 — 기울고 그을린다
+        let post =
+            (w.posts.iter()).find(|q| p.fixture && p.solid && q.pos.distance_squared(p.pos) < 1e-4);
+        let broken = post.is_some_and(|q| q.broken);
+        let falls = model.clip_duration("broken").is_some();
+        let [r, g, b] = lit_color([if broken { 0.42 } else { 1.0 }; 3], factor);
+        let mut place = model.transform(p.pos, p.yaw, p.height);
+        if broken && !falls {
+            let tilt = Quat::from_rotation_x(0.2);
+            place = Mat4::from_translation(p.pos)
+                * Mat4::from_quat(tilt)
+                * Mat4::from_translation(-p.pos)
+                * place;
+        }
+        let joints_at = model.skinned().then(|| {
+            let at = joints.len() as u32;
+            joints.extend(match post {
+                Some(q) => module_pose(model, q, p.yaw, w.time),
+                // 함선 — 맵에 들어온 때부터 내려앉아 발판을 편다
+                None => match model.clip_duration("land") {
+                    Some(d) => model.pose(Some("land"), w.time.min(d - 1e-3)),
+                    None => model.pose(None, 0.0),
+                },
+            });
+            at
+        });
         out.push(RenderCommand::DrawMesh {
-            mesh: meshes.shadow,
-            transform: on_ground(w, p.pos, size),
-            tint: [1.0; 4],
-            joints: None,
+            mesh: model.mesh,
+            transform: place,
+            tint: [r, g, b, 1.0],
+            joints: joints_at,
+            dye: [1.0; 4],
+        });
+        // 함선만 한 것은 구운 그림자가 있다
+        let size = model.half_width(p.height) * 4.5;
+        if size < 16.0 {
+            out.push(RenderCommand::DrawMesh {
+                mesh: meshes.shadow,
+                transform: on_ground(w, p.pos, size),
+                tint: [1.0; 4],
+                joints: None,
+                dye: [1.0; 4],
+            });
+        }
+    }
+    // 거두는 모듈 — 펼치기를 거꾸로
+    for p in &w.packing {
+        let Some(model) = f.models.get(&p.model) else {
+            continue;
+        };
+        let Some(d) = model.clip_duration("deploy").filter(|_| model.skinned()) else {
+            continue;
+        };
+        let light = probe_factor(f.probes, p.pos + Vec3::Z, character);
+        let [r, g, b] = lit_color([1.0; 3], light);
+        let at = joints.len() as u32;
+        joints.extend(model.pose(Some("deploy"), (d - (w.time - p.at)).clamp(0.0, d - 1e-3)));
+        out.push(RenderCommand::DrawMesh {
+            mesh: model.mesh,
+            transform: model.transform(p.pos, p.yaw, 0.0),
+            tint: [r, g, b, 1.0],
+            joints: Some(at),
             dye: [1.0; 4],
         });
     }
@@ -1551,6 +1795,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     // 1인칭 총 모델과 그 총구 (월드) — 내 궤적도 총구에서 나간다
     if f.playing {
         draw_body(f, meshes, character, out, joints);
+        draw_decoy(f, meshes, out, joints);
     }
     let holding =
         f.playing && w.state != State::Lost && w.hands_visible() && w.player.body.settled();

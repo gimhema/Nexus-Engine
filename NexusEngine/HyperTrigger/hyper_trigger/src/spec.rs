@@ -648,6 +648,7 @@ pub struct EnemySpec {
     /// "bot_trooper"(이족 보행 경비 봇 — 회색 장갑·붉은 바이저, 기본 병사, 1.82m),
     /// "bot_heavy"(중장갑 헤비 봇 — 두꺼운 장갑·노란 경고 띠, 탱커·엘리트, 1.94m),
     /// "bot_assassin"(암살자 — 팔의 칼날로 베는 근접 엘리트, 1.89m), "bot_shield"(방패 봇 — 에너지 방패, 2.08m),
+    /// "beast_gnawer"(작은 짐승, 1.0m), "beast_brute"(큰 짐승, 2.4m) — 둘 다 근접이고 organic 을 켠다,
     /// "bot_sniper"(저격 봇 — 긴 레일건, 1.95m), "bot_boss_spider"(네 발 거미 보스, 2.19m),
     /// "bot_boss_titan"(거대 메크 보스, 2.86m).
     pub model: String,

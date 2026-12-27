@@ -115,6 +115,8 @@ pub enum SoundEvent {
     LootDrop(Rarity),
     /// 플레이어 레벨업.
     LevelUp,
+    /// 함선 모듈 — 이름은 `nest::SOUNDS`.
+    Nest(&'static str),
     /// 황무지 거점 제압 완료.
     CampClear,
     /// 미션 승리.

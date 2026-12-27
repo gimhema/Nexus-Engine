@@ -3,8 +3,10 @@
 //! [`Perks`] 는 찍은 특성의 값(없으면 0), [`Edge`] 는 싸우는 동안 변하는 것이다.
 //! 이동 능력은 [`World::set_perks`] 가 더한 사본을 플레이어에게 주고, 나머지는 쓰는 자리에서 읽는다.
 
+use super::shots::ImpactKind;
 use super::{SWITCH_TIME, World};
 use crate::spec::MoveSpec;
+use nexus_core::Vec3;
 
 /// 무기 교체는 아무리 줄여도 이보다 빠르지 않다 (초).
 const SWITCH_MIN: f32 = 0.15;
@@ -14,6 +16,22 @@ const CROSS_TIME: f32 = 3.0;
 const GHOST_TIME: f32 = 1.5;
 /// 「숨 고르기」 — 이만큼 조준하고 있어야 한다 (초).
 const STEADY_TIME: f32 = 1.0;
+
+/// 「불놀이」 — 반응이 이어지는 간격 (초)과 커지는 횟수.
+const COMBO_GAP: f32 = 5.0;
+const COMBO_MAX: u32 = 3;
+/// 다시 일어나기까지 (초).
+const FRENZY_WAIT: f32 = 10.0;
+const METEOR_WAIT: f32 = 8.0;
+const DEFY_WAIT: f32 = 120.0;
+const DECOY_WAIT: f32 = 12.0;
+/// 「멈추면 죽는다」 — 이보다 빠르면 (m/s) 1초마다 회복.
+const PULSE_SPEED: f32 = 8.0;
+/// 「운석」 — 떨어진 높이와 충격파 반경 (m).
+const METEOR_DROP: f32 = 6.0;
+const METEOR_RADIUS: f32 = 5.0;
+/// 「아직이다」 — 다치지 않는 시간 (초).
+const DEFY_TIME: f32 = 2.0;
 
 /// 찍은 특성의 값.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -56,6 +74,19 @@ pub struct Perks {
     pub scrap: f32,
     /// 전자전의 기절 확률에 더하는 값.
     pub stun: f32,
+    // ── 핵심 ──
+    /// 「불놀이」 — 잇단 반응마다 넓어지는 비율.
+    pub combo: f32,
+    /// 「식기 전에」 — 탄이 줄지 않는 시간 (초).
+    pub frenzy: f32,
+    /// 「멈추면 죽는다」 — 1초마다 회복하는 체력 비율.
+    pub pulse: f32,
+    /// 「운석」 — 기절시키는 시간 (초).
+    pub meteor: f32,
+    /// 「아직이다」 — 버틴 뒤의 체력 비율.
+    pub defy: f32,
+    /// 「허수아비」 — 미끼가 남는 시간 (초).
+    pub decoy: f32,
 }
 
 impl Perks {
@@ -83,6 +114,27 @@ pub(super) struct Edge {
     ghost_until: f32,
     /// 정조준하고 있은 시간 (초).
     aimed: f32,
+    /// 잇단 반응 — 커진 횟수와 마지막 시각.
+    combo: (u32, Option<f32>),
+    /// 끝나는 시각과 다시 일어날 수 있는 시각.
+    frenzy: (f32, f32),
+    defy: (f32, f32),
+    meteor_ready: f32,
+    decoy_ready: f32,
+    decoy: Option<Decoy>,
+    /// 빠르게 움직인 시간 (초).
+    moved: f32,
+    /// 떨어지기 시작한 높이.
+    peak: Option<f32>,
+}
+
+/// 「허수아비」 의 미끼.
+#[derive(Clone, Copy, Debug)]
+pub struct Decoy {
+    /// 발 자리.
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub until: f32,
 }
 
 impl World {
@@ -116,8 +168,122 @@ impl World {
         self.edge.aimed = 0.0;
     }
 
+    /// 회피를 시작했다 — 「잔상」 과 「허수아비」.
     pub(super) fn dodged(&mut self, seconds: f32) {
-        self.edge.ghost_until = self.time + seconds + GHOST_TIME;
+        let now = self.time;
+        self.edge.ghost_until = now + seconds + GHOST_TIME;
+        if self.perks.decoy > 0.0 && now >= self.edge.decoy_ready {
+            let p = &self.player;
+            let floor = self.ground_below(p.pos + Vec3::Z * 0.1, 30.0);
+            self.edge.decoy_ready = now + DECOY_WAIT;
+            self.edge.decoy = Some(Decoy {
+                pos: p.pos.with_z(floor.unwrap_or(p.pos.z)),
+                yaw: p.yaw,
+                until: now + self.perks.decoy,
+            });
+        }
+    }
+
+    /// 서 있는 미끼.
+    #[must_use]
+    pub fn decoy(&self) -> Option<Decoy> {
+        self.edge.decoy.filter(|d| self.time < d.until)
+    }
+
+    /// 플레이어가 반응을 일으켰다 — 잇달아 일으킬수록 넓어진다.
+    pub(super) fn reacted(&mut self) {
+        let now = self.time;
+        let (n, last) = self.edge.combo;
+        let n = if last.is_some_and(|at| now - at <= COMBO_GAP) {
+            (n + 1).min(COMBO_MAX)
+        } else {
+            0
+        };
+        self.edge.combo = (n, Some(now));
+    }
+
+    /// 반응의 범위 (배).
+    pub(super) fn reaction_width(&self) -> f32 {
+        1.0 + self.perks.combo * self.edge.combo.0 as f32
+    }
+
+    /// 탄이 줄지 않는 동안인가.
+    pub(super) fn frenzied(&self) -> bool {
+        self.time < self.edge.frenzy.0
+    }
+
+    /// 다치지 않는 동안인가.
+    pub(super) fn untouchable(&self) -> bool {
+        self.time < self.edge.defy.0
+    }
+
+    /// 쓰러질 피해를 버틴다 — 버텼으면 `true`.
+    pub(super) fn defy(&mut self) -> bool {
+        let now = self.time;
+        if self.perks.defy <= 0.0 || now < self.edge.defy.1 {
+            return false;
+        }
+        self.edge.defy = (now + DEFY_TIME, now + DEFY_WAIT);
+        let p = &mut self.player;
+        p.health = ((p.max_health as f32 * self.perks.defy).round() as i32).max(1);
+        self.say(String::from("아직이다 — 버텼다"));
+        self.sound(super::SoundEvent::ShieldBreak);
+        true
+    }
+
+    /// 움직인 뒤 — 빠르게 움직인 시간과 떨어진 높이를 잰다. `was_grounded` 는 움직이기 전.
+    pub(super) fn step_momentum(&mut self, dt: f32, was_grounded: bool) {
+        let p = &self.player;
+        let moved = p.pos - p.prev_pos;
+        // 떨어지는 빠르기는 치지 않는다 — 그래플만 위아래도
+        let speed = if p.grapple.is_some() {
+            moved.length()
+        } else {
+            moved.truncate().length()
+        } / dt.max(1e-6);
+        if speed >= PULSE_SPEED && self.perks.pulse > 0.0 {
+            self.edge.moved += dt;
+            if self.edge.moved >= 1.0 {
+                self.edge.moved -= 1.0;
+                self.heal(self.perks.pulse);
+            }
+        }
+        // 매달리거나 떠 있던 만큼은 떨어진 것이 아니다
+        let p = &self.player;
+        let z = p.pos.z;
+        if p.on_ground {
+            let drop = self.edge.peak.take().map_or(0.0, |top| top - z);
+            if !was_grounded && drop > METEOR_DROP {
+                self.meteor();
+            }
+        } else if p.hovering || p.grapple.is_some() || p.parkour.hold.is_some() {
+            self.edge.peak = Some(z);
+        } else {
+            self.edge.peak = Some(self.edge.peak.map_or(z, |top| top.max(z)));
+        }
+    }
+
+    /// 「운석」 — 둘레의 적이 기절한다. 보스는 느려진다.
+    fn meteor(&mut self) {
+        let now = self.time;
+        if self.perks.meteor <= 0.0 || now < self.edge.meteor_ready {
+            return;
+        }
+        self.edge.meteor_ready = now + METEOR_WAIT;
+        let at = self.player.pos + Vec3::Z * 0.2;
+        self.add_impact(at, Vec3::Z, ImpactKind::Quake(METEOR_RADIUS));
+        self.sound_at(super::SoundEvent::ExplosionHeavy, at);
+        for i in self.near_enemies(at, METEOR_RADIUS, &[], u32::MAX) {
+            self.enemies[i].daze(now + self.perks.meteor);
+        }
+    }
+
+    fn heal(&mut self, ratio: f32) {
+        let p = &mut self.player;
+        if p.health > 0 {
+            let more = (p.max_health as f32 * ratio).round() as i32;
+            p.health = (p.health + more).min(p.max_health);
+        }
     }
 
     pub(super) fn warmed(&mut self) {
@@ -190,12 +356,12 @@ impl World {
         }
     }
 
-    /// 적을 쓰러뜨렸다 — 「뺏은 숨」.
+    /// 적을 쓰러뜨렸다 — 「뺏은 숨」 과 「식기 전에」. 탄을 돌려주는 옵션 다음에 부른다.
     pub(super) fn breathe(&mut self) {
-        let p = &mut self.player;
-        if p.health > 0 {
-            let heal = (p.max_health as f32 * self.perks.leech).round() as i32;
-            p.health = (p.health + heal).min(p.max_health);
+        self.heal(self.perks.leech);
+        let now = self.time;
+        if self.perks.frenzy > 0.0 && now >= self.edge.frenzy.1 {
+            self.edge.frenzy = (now + self.perks.frenzy, now + FRENZY_WAIT);
         }
     }
 }
@@ -557,5 +723,173 @@ mod tests {
             plain.abs_diff(140) < 30 && over.abs_diff(220) < 30,
             "{plain} {over}"
         );
+    }
+
+    #[test]
+    fn reactions_in_a_row_grow_wider() {
+        let mut w = world(Perks {
+            combo: 0.25,
+            ..Perks::default()
+        });
+        let mut react = |wait: u32| {
+            run(&mut w, wait, Controls::default());
+            w.enemies[0].health = 200;
+            hit(&mut w, 0, 100.0);
+            hit(&mut w, 1, 1.0);
+            w.reaction_width()
+        };
+        let widths = [
+            react(0),
+            react(60),
+            react(60),
+            react(60),
+            react(60),
+            react(320),
+        ];
+        assert_eq!(widths, [1.0, 1.25, 1.5, 1.75, 1.75, 1.0]);
+        // 넓어진 폭발은 이펙트도 그만큼 크다
+        react(10);
+        assert!(w.impacts.iter().any(|i| i.kind == ImpactKind::Blast(3.75)));
+    }
+
+    #[test]
+    fn a_kill_keeps_the_magazine_full_for_a_moment() {
+        let mut w = world(Perks {
+            frenzy: 3.0,
+            ..Perks::default()
+        });
+        w.place.open = true; // 다 잡아도 판이 끝나지 않는다
+        let fire = Controls {
+            fire: true,
+            ..Controls::default()
+        };
+        run(&mut w, 1, fire);
+        assert_eq!(w.player.ammo[0], 9);
+        hit(&mut w, 1, 9999.0);
+        run(&mut w, 60, fire);
+        assert_eq!(w.player.ammo[0], 9);
+        run(&mut w, 130, Controls::default());
+        // 끝난 뒤 바로 또 쓰러뜨려도 10초가 지나기 전에는 일어나지 않는다
+        w.breathe();
+        run(&mut w, 10, fire);
+        assert!(w.player.ammo[0] < 9);
+        run(&mut w, 420, Controls::default());
+        w.breathe();
+        assert!(w.frenzied());
+    }
+
+    #[test]
+    fn running_heals_and_standing_does_not() {
+        let healed = |walk: f32| {
+            let mut w = world(Perks {
+                pulse: 0.02,
+                ..Perks::default()
+            });
+            w.player.yaw = std::f32::consts::FRAC_PI_2;
+            w.player.health = 50;
+            let c = Controls {
+                sprint: true,
+                walk: Vec2::new(walk, 0.0),
+                ..Controls::default()
+            };
+            run(&mut w, 135, c);
+            (w.player.health - 50, w.player.max_health)
+        };
+        let (more, full) = healed(1.0);
+        assert_eq!(more, 2 * (full as f32 * 0.02).round() as i32);
+        assert_eq!(healed(0.0).0, 0);
+    }
+
+    #[test]
+    fn a_long_fall_stuns_nearby_enemies_once() {
+        let mut w = world(Perks {
+            meteor: 1.0,
+            ..Perks::default()
+        });
+        w.enemies[0].pos = Vec3::new(3.0, 0.0, 0.0);
+        let mut fall = |from: f32| {
+            w.player.pos.z = from;
+            w.player.on_ground = false;
+            w.player.vel = Vec3::ZERO;
+            for _ in 0..200 {
+                run(&mut w, 1, Controls::default());
+                if w.player.on_ground {
+                    break;
+                }
+            }
+            let hit = w.enemies[0].stunned(w.time);
+            run(&mut w, 70, Controls::default());
+            assert!(!w.enemies[0].stunned(w.time));
+            hit
+        };
+        assert!(!fall(5.0), "낮다");
+        assert!(fall(8.0));
+        assert!(!fall(8.0), "아직 다시 못 한다");
+        run(&mut w, 480, Controls::default());
+        w.player.pos.z = 8.0;
+        w.player.on_ground = false;
+        w.enemies[0].grow_for_test(1500);
+        run(&mut w, 80, Controls::default());
+        assert!(w.player.on_ground && !w.enemies[0].stunned(w.time));
+        assert!(w.enemies[0].pace(w.time, 0.0) < 1.0, "보스는 느려진다");
+    }
+
+    #[test]
+    fn a_fatal_hit_is_survived_once() {
+        let mut w = world(Perks {
+            defy: 0.3,
+            ..Perks::default()
+        });
+        let full = w.player.max_health;
+        w.hurt_player(9999, None, Vec3::ZERO);
+        let left = (full as f32 * 0.3).round() as i32;
+        assert_eq!(
+            (w.player.health, w.state),
+            (left, crate::sim::State::Playing)
+        );
+        run(&mut w, 60, Controls::default());
+        w.hurt_player(9999, None, Vec3::ZERO);
+        assert_eq!(w.player.health, left, "2초 동안 다치지 않는다");
+        run(&mut w, 70, Controls::default());
+        w.hurt_player(9999, None, Vec3::ZERO);
+        assert_eq!((w.player.health, w.state), (0, crate::sim::State::Lost));
+    }
+
+    /// 총 · 투사체 · 칼 모두 미끼를 노리고, 사라지면 다시 플레이어를 노린다.
+    #[test]
+    fn enemies_attack_the_decoy_while_it_stands() {
+        for kind in 0..3 {
+            let mut w = world(Perks {
+                decoy: 2.0,
+                ..Perks::default()
+            });
+            let e = &mut w.enemies[0];
+            (e.alert, e.damage, e.accuracy, e.fire_rate) = (true, 5, 1.0, 8.0);
+            match kind {
+                1 => (e.shot.speed, e.shot.size) = (60.0, 0.1),
+                2 => {
+                    e.pos.x = 1.5;
+                    e.attack_range = 2.0;
+                }
+                _ => {}
+            }
+            let side = Controls {
+                dodge: true,
+                walk: Vec2::new(0.0, 1.0),
+                ..Controls::default()
+            };
+            run(&mut w, 1, side);
+            let decoy = w.decoy().expect("미끼");
+            assert!(decoy.pos.truncate().length() < 0.2 && decoy.pos.z.abs() < 0.05);
+            let full = w.player.max_health;
+            run(&mut w, 110, Controls::default());
+            assert!(w.enemies[0].shot_at > 0.0, "{kind}: 쏘기는 한다");
+            assert_eq!(w.player.health, full, "{kind}");
+            w.enemies[0].attack_range = 30.0;
+            run(&mut w, 200, Controls::default());
+            assert!(w.decoy().is_none() && w.player.health < full, "{kind}");
+            run(&mut w, 1, side);
+            assert!(w.decoy().is_none(), "12초에 한 번");
+        }
     }
 }

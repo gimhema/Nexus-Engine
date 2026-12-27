@@ -11,7 +11,16 @@ use crate::traits::SLOTS_MAX;
 use nexus_ui::{Row, UiEvent, Value, ValueMap};
 
 /// 이 화면들이 열려 있을 때만 값을 채운다.
-pub const SCREENS: [&str; 5] = ["inventory", "dismantle", "weapon_mod", "loadout", "traits"];
+pub const SCREENS: [&str; 8] = [
+    "inventory",
+    "dismantle",
+    "weapon_mod",
+    "loadout",
+    "traits",
+    "mission",
+    "nest",
+    "rest",
+];
 /// 보관함 한 쪽의 칸 수 (8 × 5).
 const PAGE: usize = 40;
 /// 부품 한 쪽의 줄 수.
@@ -46,6 +55,15 @@ pub enum Act {
     /// 특성 표의 몇째 (0 부터).
     Invest(usize),
     Respec,
+    /// 함선 — 자리·모듈·워프 지원기는 0 부터.
+    Pad(usize),
+    Module(usize),
+    PlaceModule,
+    RemoveModule,
+    RepairModule,
+    BuildModule,
+    Rest,
+    Warp(usize),
 }
 
 impl Act {
@@ -75,6 +93,14 @@ impl Act {
             "save_preset" => Self::SavePreset,
             "invest_trait" => Self::Invest(usize::try_from(int()?).ok()?),
             "respec_traits" => Self::Respec,
+            "select_pad" => Self::Pad(index()?),
+            "select_module" => Self::Module(index()?),
+            "place_module" => Self::PlaceModule,
+            "remove_module" => Self::RemoveModule,
+            "repair_module" => Self::RepairModule,
+            "build_module" => Self::BuildModule,
+            "rest" => Self::Rest,
+            "warp_to" => Self::Warp(index()?),
             _ => return None,
         })
     }
@@ -92,6 +118,7 @@ pub struct Armory {
     pub part: Option<Part>,
     parts_page: usize,
     pub preset: Option<usize>,
+    pub nest: crate::nest::View,
 }
 
 fn step(at: usize, by: i64, len: usize) -> usize {

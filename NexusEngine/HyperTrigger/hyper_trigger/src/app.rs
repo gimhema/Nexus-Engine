@@ -30,7 +30,7 @@
 //! | `HT_WEAPON=3` · `HT_WEAPON=1,2` | 플레이 시작에 그 번호의 무기를 든다 · 1.5초마다 번갈아 든다 (반응 확인용) |
 //! | `HT_LEVEL=8` | 전리품이 있는 게임을 그 레벨로 시작한다 (저장되니 시험용 설정 폴더로) |
 //! | `HT_LOOT=1` | 전리품이 있는 게임에서 플레이를 시작하면 앞에 전설 무기를 하나 놓는다 |
-//! | `HT_SPRINT=1` · `HT_JUMP=1` · `HT_GRAPPLE=1` | 계속 앞으로 달린다 · 점프를 누르고 있는다 · 플레이 시작에 그래플을 한 번 건다 |
+//! | `HT_SPRINT=1` · `HT_JUMP=1` · `HT_GRAPPLE=1` | 계속 앞으로 달린다 · 점프를 누르고 있는다 · 플레이 시작에 그래플을 한 번 건다 (`HT_DODGE=1` 은 뒤로 한 번 회피) |
 //! | `HT_MAP=<맵>` · `HT_SPAWN=<스폰>` · `HT_AT=x,y,방향` | 월드맵 프로젝트에서 여는 맵 · 스폰 · 세울 자리(도) |
 //! | `HT_SCREENSHOT=out.png` · `HT_SCREENSHOT_FRAME=30` | 그 프레임을 PNG 로 저장하고 끝낸다 |
 //! | `HT_PERF=1` · `HT_PERF_LOG=perf.csv` | 성능 표시를 켜고 시작 · 1초마다 CSV 한 줄 (저사양 기계 측정용) |
@@ -63,12 +63,14 @@ use crate::launcher::Launcher;
 use crate::level::{Level, WorldSet};
 use crate::loot::{Arsenal, LootTable};
 use crate::models::ModelLibrary;
+use crate::nest::{self, NestTable};
 use crate::options::OptionTable;
 use crate::parts::PartTable;
 use crate::perf::{self, DynamicResolution, FrameMeter, FrameStats, Quality};
 use crate::project::{self, Project, Turn};
 use crate::render::{self, Meshes};
 use crate::settings::Settings;
+use crate::sim::posts::{Post, PostKind};
 use crate::sim::{Controls, EYE_HEIGHT, State, World};
 use crate::spec::{Rarity, WeaponSpec};
 use crate::surface;
@@ -227,6 +229,7 @@ pub struct HyperApp {
     /// `HT_SPRINT` — 플레이 중 늘 앞으로 달린다 · `HT_GRAPPLE` — 플레이를 시작하면 그래플을 한 번 건다 (창 없이 확인용).
     auto_sprint: bool,
     auto_grapple: bool,
+    auto_dodge: bool,
     /// `HT_JUMP` — 플레이 중 점프를 누르고 있는다 (창 없이 벽 타기 확인용).
     auto_jump: bool,
     /// 가진 무기 (전리품이 있는 게임만)와 저장 파일. 보관함은 화면에 보일 모양으로도 들고 있는다.
@@ -341,6 +344,7 @@ impl HyperApp {
         app.auto_level = std::env::var("HT_LEVEL").ok().and_then(|v| v.parse().ok());
         app.auto_loot = std::env::var_os("HT_LOOT").is_some();
         app.auto_grapple = std::env::var_os("HT_GRAPPLE").is_some();
+        app.auto_dodge = std::env::var_os("HT_DODGE").is_some();
         app.auto_jump = std::env::var_os("HT_JUMP").is_some();
         if let Some(saved) = Settings::load() {
             app.settings = saved;
@@ -464,6 +468,15 @@ impl HyperApp {
                         notes.push(e);
                         TraitTable::default()
                     });
+                    self.armory.nest.table = NestTable::load(&p.dir)
+                        .unwrap_or_else(|e| {
+                            notes.push(e);
+                            None
+                        })
+                        .map(Arc::new);
+                    if let (Some(ui), Some(t)) = (self.game_ui.as_mut(), &self.armory.nest.table) {
+                        ui.note_nest(t);
+                    }
                     if let Some(table) =
                         LootTable::new(&spec.weapons, table, parts, traits).map(Arc::new)
                     {
@@ -484,6 +497,9 @@ impl HyperApp {
                         }
                         // 표를 고치고 다시 시작했을 수도 있다
                         arsenal.settle_traits(&table.traits);
+                        if let Some(t) = &self.armory.nest.table {
+                            arsenal.nest.settle(t);
+                        }
                         if let Some(ui) = self.game_ui.as_mut() {
                             ui.note_loot(&table);
                         }
@@ -515,6 +531,7 @@ impl HyperApp {
                 self.notify(n, true);
             }
         }
+        self.land();
         self.ensure_bake();
     }
 
@@ -538,6 +555,11 @@ impl HyperApp {
     /// 다른 맵으로 넘어간다 — 체력·탄·든 무기는 그대로 가져간다(대기실에서는 회복).
     fn enter_map(&mut self, id: &str, spawn: &str) {
         let old = self.world.as_ref().map(|w| w.player.clone());
+        let site = |a: &Self| {
+            let t = a.armory.nest.table.as_ref();
+            (a.level.as_ref()).is_some_and(|l| t.is_some_and(|t| t.sites.contains_key(&l.id)))
+        };
+        let aboard = site(self);
         if !self.load_level(id, spawn) {
             return;
         }
@@ -556,10 +578,386 @@ impl HyperApp {
         if self.mode != Some(Mode::Play) {
             self.reset_view();
         } else {
-            self.sound.play("travel_warp");
+            if site(self) {
+                self.nest_sound("ship_land");
+            } else if aboard {
+                self.sound.play("ship_takeoff");
+            } else {
+                self.sound.play("travel_warp");
+            }
         }
         let name = self.level.as_ref().map_or("", |l| l.name.as_str());
         self.notify(format!("맵 — {name}"), false);
+    }
+
+    /// 이 맵에 함선이 내릴 자리가 있으면 내리고, 기억해 둔 배치대로 모듈을 편다.
+    fn land(&mut self) {
+        let (Some(level), Some(a), Some(t)) =
+            (&self.level, &mut self.arsenal, &self.armory.nest.table)
+        else {
+            return;
+        };
+        let here = t.sites.contains_key(&level.id);
+        if here {
+            a.nest.landed = Some(level.id.clone());
+        }
+        // 대기실에서는 내려 있는 대륙의 배치를 고친다. 아직 내린 적이 없으면 첫 대륙
+        let map = a
+            .nest
+            .landed
+            .clone()
+            .or_else(|| t.sites.keys().next().cloned());
+        let view = &mut self.armory.nest;
+        if let Some(map) = map
+            && view.map != map
+        {
+            view.map_name = self
+                .worlds
+                .as_ref()
+                .and_then(|w| w.name_of(&map))
+                .unwrap_or_else(|| map.clone());
+            view.map = map;
+            view.pad = None;
+            view.module = None;
+        }
+        view.at = None;
+        self.deploy_nest();
+    }
+
+    /// 놓인 모듈과 자리를 월드에 세운다 — 배치나 발견이 바뀔 때마다 통째로.
+    fn deploy_nest(&mut self) {
+        let (Some(w), Some(a), Some(level), Some(p)) =
+            (&mut self.world, &self.arsenal, &self.level, &self.project)
+        else {
+            return;
+        };
+        let Some(t) = &self.armory.nest.table else {
+            return;
+        };
+        let (mut props, mut interacts, mut marks) = (Vec::new(), Vec::new(), Vec::new());
+        let mut posts = Vec::new();
+        let plate = crate::models::or_stand_in(&p.dir, "module_pad", "");
+        // 함선 — 모습은 막지 않고, 보이지 않는 상자들이 막는다 (입구로 걸어 들어가야 한다)
+        if let Some(ship) = t.sites.get(&level.id).and_then(|s| s.ship.as_ref()) {
+            let [x, y] = ship.pos;
+            let pos = Vec3::new(x, y, w.place.floor(x, y).unwrap_or(0.0));
+            let part = |model: &str, body: Option<crate::sim::Aabb>| crate::sim::Prop {
+                model: model.to_owned(),
+                pos,
+                yaw: ship.yaw_deg.to_radians(),
+                height: 0.0,
+                solid: body.is_some(),
+                bounds: None,
+                body,
+                fixture: true,
+            };
+            props.push(part(&ship.model, None));
+            props.extend(ship.boxes(pos).into_iter().map(|b| part("", Some(b))));
+        }
+        for pad in t.sites.get(&level.id).iter().flat_map(|s| &s.pads) {
+            let [x, y] = pad.pos;
+            let pos = Vec3::new(x, y, w.place.floor(x, y).unwrap_or(0.0));
+            let yaw = pad.yaw_deg.to_radians();
+            let mut stand = |model: &str, pos: Vec3, solid: bool| {
+                if !model.is_empty() {
+                    props.push(crate::sim::Prop {
+                        model: model.to_owned(),
+                        pos,
+                        yaw,
+                        height: 0.0,
+                        solid,
+                        bounds: None,
+                        body: None,
+                        fixture: true,
+                    });
+                }
+            };
+            if let Some(r) = t.resource(&pad.resource) {
+                let model = crate::models::or_stand_in(&p.dir, &r.model, &r.stand_in);
+                // 대신 세우는 소품은 가운데가 솟아 있어 채취기 자리를 비켜 세운다
+                let aside = if model == r.model {
+                    Vec2::ZERO
+                } else {
+                    Vec2::from_angle(yaw) * 2.6
+                };
+                let at = pos.truncate() + aside;
+                let z = w.place.floor(at.x, at.y).unwrap_or(pos.z);
+                stand(model, at.extend(z), false);
+            }
+            let known = a.nest.knows(&level.id, pad);
+            let module = a
+                .nest
+                .placed(&level.id, &pad.id)
+                .and_then(|id| t.module(id));
+            if let Some(m) = module {
+                stand(
+                    crate::models::or_stand_in(&p.dir, &m.model, &m.stand_in),
+                    pos,
+                    true,
+                );
+                let kind = match m.id.as_str() {
+                    nest::WARP => PostKind::Warp,
+                    "turret" => PostKind::Turret,
+                    _ => PostKind::Harvester,
+                };
+                // 포탑은 처음에 함선 바깥쪽을 본다
+                let mut post = Post::new(&pad.id, &m.name, kind, pos, yaw, m.health);
+                post.broken = a.nest.is_broken(&level.id, &pad.id);
+                posts.push(post);
+            }
+            if !known {
+                continue;
+            }
+            // 빈 자리의 받침 — 자원 자리는 광맥이 표시다
+            let plated = module.is_none() && pad.kind != nest::PadKind::Node && !plate.is_empty();
+            if plated {
+                stand(plate, pos, false);
+            }
+            let broken = a.nest.is_broken(&level.id, &pad.id);
+            let warp = !broken && module.is_some_and(|m| m.id == nest::WARP);
+            interacts.push(crate::sim::place::Interact {
+                pos,
+                radius: 3.2,
+                label: match module {
+                    _ if warp => format!("쉬기 · {}", pad.name),
+                    Some(m) if broken => {
+                        format!("{} 수리 · {}", m.name, t.price(&m.repair))
+                    }
+                    Some(m) => format!("{} · {}", m.name, pad.name),
+                    None => format!("모듈 배치 · {}", pad.name),
+                },
+                event: format!("{}{}", nest::PAD_EVENT, pad.id),
+            });
+            marks.push(crate::sim::place::PadMark {
+                pos,
+                color: if warp {
+                    [1.0, 0.72, 0.32]
+                } else {
+                    [0.36, 0.9, 1.0]
+                },
+                filled: module.is_some() || plated,
+                beacon: warp,
+            });
+        }
+        w.set_fixtures(nest::PAD_EVENT, props, interacts, marks);
+        w.set_posts(posts);
+        if w.place.raids.is_none()
+            && let Some(plan) = t.sites.get(&level.id).and_then(|s| s.raids.as_ref())
+        {
+            let team = |kinds: &Vec<String>| {
+                let one = |k: &String| WorldSet::raider(k, &p.spec);
+                kinds.iter().map(one).collect()
+            };
+            w.place.raids = Some(crate::sim::posts::Raids {
+                first: plan.first,
+                every: plan.every,
+                waves: plan.waves.iter().map(team).collect(),
+            });
+        }
+    }
+
+    /// 한 tick 의 채취와 자리 발견, 고장.
+    fn step_nest(&mut self, dt: f32) {
+        let mut changed = false;
+        let (Some(w), Some(a), Some(level), Some(t)) = (
+            self.world.as_mut(),
+            self.arsenal.as_mut(),
+            &self.level,
+            self.armory.nest.table.clone(),
+        ) else {
+            return;
+        };
+        let t = &*t;
+        for id in std::mem::take(&mut w.broke) {
+            a.nest.break_down(&level.id, &id);
+            changed = true;
+        }
+        let cores = std::mem::take(&mut w.cores);
+        if cores > 0
+            && let Some(name) = a.nest.loot(t, cores)
+        {
+            w.say(format!("{name} +{cores}"));
+            self.saved_at.get_or_insert_with(Instant::now);
+        }
+        let view = &mut self.armory.nest;
+        let tick = a.nest.tick(t, dt);
+        view.gain_left = (view.gain_left - dt).max(0.0);
+        if cores > 0 {
+            view.gain(t, &t.boss_drop, cores);
+        }
+        for (id, n) in &tick.gained {
+            view.gain(t, id, *n);
+        }
+        let gained = !tick.gained.is_empty();
+        let found = a.nest.discover(t, &level.id, w.player.pos.truncate());
+        if let Some(pad) = found {
+            w.say(format!("{} 발견 · {}", pad.kind.label(), pad.name));
+        }
+        for name in &tick.full {
+            w.say(format!("창고가 찼다 · {name}"));
+        }
+        if tick.changed || found.is_some() {
+            self.saved_at.get_or_insert_with(Instant::now);
+        }
+        if changed {
+            self.saved_at.get_or_insert_with(Instant::now);
+        }
+        let found = found.is_some();
+        if gained {
+            self.sound.play("harvest_gain");
+        }
+        if !tick.full.is_empty() {
+            self.nest_sound("storage_full");
+        }
+        if found {
+            self.nest_sound("node_found");
+        }
+        if found || changed {
+            self.deploy_nest();
+        }
+    }
+
+    /// 함선 쪽 소리 — 파일이 아직 없으면 비슷한 것으로.
+    fn nest_sound(&mut self, key: &'static str) {
+        self.sound.play_nest(key);
+    }
+
+    /// 자리 앞에서 F — 워프 지원기면 쉼터, 아니면 그 자리를 고른 배치 화면.
+    fn use_pad(&mut self, id: &str) {
+        let (Some(a), Some(level)) = (&self.arsenal, &self.level) else {
+            return;
+        };
+        let view = &mut self.armory.nest;
+        let index = view
+            .site()
+            .and_then(|s| s.pads.iter().position(|p| p.id == id));
+        if let Some(i) = index {
+            view.pick_pad(i);
+        }
+        // 고장 — 자원이 있으면 바로 고치고, 모자라면 화면에서 값을 보여 준다
+        if a.nest.is_broken(&level.id, id) {
+            let ready = view
+                .table
+                .as_ref()
+                .is_some_and(|t| a.nest.can_repair(t, &level.id, id));
+            if ready {
+                self.armory_act(Act::RepairModule);
+            } else {
+                self.sound.play("ui_error");
+                self.open_screen("nest");
+            }
+            return;
+        }
+        if a.nest.placed(&level.id, id) == Some(nest::WARP) {
+            view.at = Some(id.to_owned());
+            self.open_screen("rest");
+        } else {
+            self.open_screen("nest");
+        }
+    }
+
+    /// 함선 화면에서 누른 것을 한다. 함선 것이 아니면 `false`.
+    fn nest_act(&mut self, act: Act) -> bool {
+        let view = &mut self.armory.nest;
+        match act {
+            Act::Pad(i) => {
+                view.pick_pad(i);
+                self.sound.play("ui_click");
+                return true;
+            }
+            Act::Module(i) => {
+                view.module = Some(i);
+                self.sound.play("ui_click");
+                return true;
+            }
+            Act::PlaceModule
+            | Act::RemoveModule
+            | Act::RepairModule
+            | Act::BuildModule
+            | Act::Rest
+            | Act::Warp(_) => {}
+            _ => return false,
+        }
+        let (Some(w), Some(a), Some(t)) = (
+            self.world.as_mut(),
+            self.arsenal.as_mut(),
+            view.table.clone(),
+        ) else {
+            return true;
+        };
+        let here = self.level.as_ref().is_some_and(|l| l.id == view.map);
+        let map = view.map.clone();
+        let pad = view.picked().map(|(p, _)| p.clone());
+        let module = view.picked_module().map(|m| m.id.clone());
+        let near = |w: &World, p: &nest::Pad| Vec2::from(p.pos) - w.player.pos.truncate();
+        let sfx = match act {
+            Act::PlaceModule => pad.zip(module).and_then(|(p, m)| {
+                a.nest.place(&t, &map, &p.id, &m).ok()?;
+                // 딛고 선 자리에 세우면 갇힌다 — 한 걸음 물린다
+                if here && near(w, &p).length() < 2.4 {
+                    let back = (-near(w, &p)).try_normalize().unwrap_or(Vec2::X);
+                    let at = Vec2::from(p.pos);
+                    w.stand_at(at + back * 2.6, at);
+                }
+                Some("module_deploy")
+            }),
+            Act::RemoveModule => pad.filter(|p| a.nest.remove(&map, &p.id)).map(|p| {
+                if here {
+                    w.pack(&p.id);
+                }
+                "module_pack"
+            }),
+            Act::RepairModule => pad
+                .is_some_and(|p| a.nest.repair(&t, &map, &p.id))
+                .then(|| {
+                    w.player.using = Some(("repair", w.time));
+                    "module_repair"
+                }),
+            Act::BuildModule => module
+                .and_then(|m| t.module(&m))
+                .is_some_and(|m| a.nest.build(m))
+                .then_some("craft_done"),
+            Act::Rest => {
+                let at = view.at.clone().filter(|_| here);
+                if w.threatened() {
+                    w.say(String::from("적이 쫓아와 쉴 수 없다"));
+                    None
+                } else if let Some(at) = at {
+                    w.rest();
+                    w.say(String::from("쉬었다 · 쓰러지면 여기서 다시 시작한다"));
+                    a.nest.rest = Some((map, at));
+                    self.close_screen();
+                    Some("warp_rest")
+                } else {
+                    None
+                }
+            }
+            Act::Warp(i) => {
+                let to = a.nest.warps(&t, &map).get(i).map(|p| (*p).clone());
+                let to = to.filter(|p| here && view.at.as_ref() != Some(&p.id));
+                if w.threatened() {
+                    w.say(String::from("적이 쫓아와 이동할 수 없다"));
+                    None
+                } else if let Some(p) = to {
+                    beside(w, &p);
+                    self.close_screen();
+                    self.sound.play("travel_warp");
+                    return true;
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        match sfx {
+            Some(key) => {
+                self.nest_sound(key);
+                self.deploy_nest();
+                self.save_arsenal();
+            }
+            None => self.sound.play("ui_error"),
+        }
+        true
     }
 
     /// 지금 맵의 구운 것.
@@ -609,13 +1007,17 @@ impl HyperApp {
 
     /// 보관함·부품·조합 화면에서 누른 것을 한다.
     fn armory_act(&mut self, act: Act) {
+        if self.nest_act(act) {
+            return;
+        }
         let (Some(w), Some(a)) = (self.world.as_mut(), self.arsenal.as_mut()) else {
             return;
         };
         let Some(table) = w.loot.clone() else { return };
         let v = &mut self.armory;
         let sfx = match &act {
-            Act::EquipTo(_) | Act::ApplyPreset | Act::SavePreset | Act::Craft => "ui_click",
+            Act::EquipTo(_) | Act::ApplyPreset | Act::SavePreset => "ui_click",
+            Act::Craft => "craft_done",
             Act::Lock => "ui_lock",
             Act::Dismantle => "weapon_dismantle",
             Act::Attach => "mod_attach",
@@ -779,6 +1181,13 @@ impl HyperApp {
         else {
             return;
         };
+        if let Some(w) = self.world.as_mut() {
+            w.player.using = Some(("interact", w.time));
+        }
+        if let Some(id) = event.strip_prefix(nest::PAD_EVENT) {
+            self.use_pad(id);
+            return;
+        }
         match event.as_str() {
             "open_mission_select" => self.open_screen("mission"),
             "open_loadout" => self.open_screen("inventory"),
@@ -798,6 +1207,7 @@ impl HyperApp {
             .world
             .iter()
             .flat_map(|w| &w.props)
+            .filter(|p| !p.fixture)
             .filter_map(|p| p.bounds)
             .map(|b| {
                 let c = (b.min + b.max) * 0.5;
@@ -807,6 +1217,12 @@ impl HyperApp {
                     max: c + half,
                 }
             })
+            // 함선은 모듈과 달리 늘 그 자리에 있다
+            .chain(
+                (self.world.iter().flat_map(|w| &w.props))
+                    .filter(|p| p.fixture && p.model.is_empty())
+                    .filter_map(|p| p.body),
+            )
             .collect();
         let spec = self.level.as_ref().map_or(&p.spec, |l| &l.spec);
         let terrain = self
@@ -980,6 +1396,12 @@ impl HyperApp {
             .iter()
             .map(|e| e.model.as_str())
             .chain(world.props.iter().map(|p| p.model.as_str()))
+            // 습격대 — 나타나는 순간 끊기지 않게 미리
+            .chain(
+                (world.place.raids.iter())
+                    .flat_map(|r| r.waves.iter().flatten())
+                    .map(|e| e.model.as_str()),
+            )
             .chain(spec.weapons.iter().map(|w| w.model.as_str()))
             .chain(spec.weapons.iter().map(|w| w.shot.model.as_str()))
             .chain(spec.enemies.iter().map(|e| e.shot.model.as_str()))
@@ -988,8 +1410,10 @@ impl HyperApp {
                 render::GRAPPLE_LAUNCHER,
                 render::GRAPPLE_HOOK,
             ])
-            // 전신은 3인칭으로 보는 곳에서만 읽는다
-            .chain(world.place.peaceful.then_some(render::PLAYER_BODY));
+            // 전신은 3인칭으로 보는 곳과 미끼를 세울 때만 읽는다
+            .chain(
+                (world.place.peaceful || world.perks.decoy > 0.0).then_some(render::PLAYER_BODY),
+            );
         for name in names {
             if let Some(note) = self.models.ensure(renderer, &project.dir, name) {
                 notes.push(note);
@@ -1048,7 +1472,7 @@ impl HyperApp {
                 let (min, max) = m.world_bounds(p.pos, p.yaw, height);
                 world.props[i].height = height;
                 world.set_prop_box(i, crate::sim::Aabb { min, max });
-                new_props = true;
+                new_props |= !world.props[i].fixture;
             }
         }
         // 소품 상자를 새로 알았으면 그림자를 다시 굽는다 (같은 상자면 열쇠가 같아 그대로)
@@ -1194,6 +1618,19 @@ impl HyperApp {
     fn play_now(&mut self) {
         if self.mode == Some(Mode::Play) {
             self.rebuild_world();
+            // 쓰러졌다 다시 시작 — 이 맵에서 쉰 곳이 있으면 거기서
+            if let (Some(w), Some(a), Some(l), Some(t)) = (
+                self.world.as_mut(),
+                &self.arsenal,
+                &self.level,
+                &self.armory.nest.table,
+            ) && let Some((map, pad)) = &a.nest.rest
+                && *map == l.id
+                && !a.nest.is_broken(map, pad)
+                && let Some(pad) = t.sites.get(map).and_then(|s| s.pad(pad))
+            {
+                beside(w, pad);
+            }
         }
         self.set_mode(Mode::Play);
         self.show_hud();
@@ -1206,7 +1643,7 @@ impl HyperApp {
     }
 
     /// `HT_PICK` — 보관함 화면에서 차례로 누른 셈 친다: `w50`(무기) · `s1`(부품 칸) · `p2`(부품) · `c1`(조합) ·
-    /// `t6`(특성, 0 부터) · `r0`(특성 되돌리기).
+    /// `x30`(0 번 모듈로 3 번 습격대) · `t6`(특성, 0 부터) · `r0`(특성 되돌리기) · `d1`(배치 자리) · `m2`(모듈) · `g0`(놓기).
     fn pick_for_check(&mut self, picks: &str) {
         for pick in picks.split(',') {
             let Some((kind, n)) = pick.split_at_checked(1) else {
@@ -1221,6 +1658,16 @@ impl HyperApp {
                 "c" => self.armory_act(Act::Preset(index)),
                 "t" => self.armory_act(Act::Invest(n as usize)),
                 "r" => self.armory_act(Act::Respec),
+                "d" => self.armory_act(Act::Pad(index)),
+                "m" => self.armory_act(Act::Module(index)),
+                "g" => self.armory_act(Act::PlaceModule),
+                "y" => self.armory_act(Act::RepairModule),
+                "k" => self.armory_act(Act::RemoveModule),
+                "x" => {
+                    if let Some(w) = self.world.as_mut() {
+                        w.raid_for_check((n % 10) as usize, (n / 10) as usize);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1794,6 +2241,55 @@ impl HyperApp {
             None
         };
         self.sound.play_music(track);
+        self.sync_loops();
+    }
+
+    /// 이어지는 소리 — 종류마다 가장 가까운 것 하나. 함선 안에서는 낮은 울림.
+    fn sync_loops(&mut self) {
+        let mut loops = [
+            ("harvester_loop", None),
+            ("warp_loop", None),
+            ("module_broken_loop", None),
+            ("ship_hum_loop", None),
+        ];
+        let live = self.mode == Some(Mode::Play) && !self.paused();
+        if let (true, Some(w), Some(l)) = (live, &self.world, &self.level) {
+            let nest = self.arsenal.as_ref().map(|a| &a.nest);
+            let table = self.armory.nest.table.as_ref();
+            for p in &w.posts {
+                let slot = match p.kind {
+                    _ if p.broken => 2,
+                    PostKind::Harvester => {
+                        let digs = nest
+                            .zip(table)
+                            .is_some_and(|(n, t)| n.digging(t, &l.id, &p.id));
+                        if !digs {
+                            continue;
+                        }
+                        0
+                    }
+                    PostKind::Warp => 1,
+                    PostKind::Turret => continue,
+                };
+                // 가까이에서만 — 45m 밖에서는 들리지 않는다
+                let at = p.pos + Vec3::Z;
+                let near = 1.0 - w.player.eye().distance(at) / 45.0;
+                let Some((a, b)) = crate::sim::sound::hear(w.player.eye(), w.player.yaw, at)
+                    .filter(|_| near > 0.0)
+                else {
+                    continue;
+                };
+                let gain = (a * near, b * near);
+                let louder = |old: (f32, f32)| gain.0 + gain.1 > old.0 + old.1;
+                if loops[slot].1.is_none_or(louder) {
+                    loops[slot].1 = Some(gain);
+                }
+            }
+            if w.place.peaceful && table.is_some() {
+                loops[3].1 = Some((1.0, 1.0));
+            }
+        }
+        self.sound.set_loops(&loops);
     }
 }
 
@@ -2221,8 +2717,8 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         return;
     }
     let c = rect.center();
-    // 누를 수 있는 것
-    if let Some(i) = w.nearby() {
+    // 누를 수 있는 것 — 모듈 자리는 전투 화면이 안내한다
+    if let Some(i) = w.nearby().filter(|i| !i.event.starts_with(nest::PAD_EVENT)) {
         let at = c + egui::vec2(0.0, 90.0) * px;
         let line = format!("F   {}", i.label);
         let font = egui::FontId::proportional(18.0 * px);
@@ -2651,7 +3147,9 @@ impl App for HyperApp {
                     jump: key(KeyCode::Space) || self.auto_jump,
                     jump_pressed: pressed(KeyCode::Space),
                     sprint: key(KeyCode::ShiftLeft) || key(KeyCode::ShiftRight) || self.auto_sprint,
-                    dodge: pressed(KeyCode::ControlLeft) || pressed(KeyCode::KeyC),
+                    dodge: pressed(KeyCode::ControlLeft)
+                        || pressed(KeyCode::KeyC)
+                        || std::mem::take(&mut self.auto_dodge),
                     grapple: pressed(KeyCode::KeyE) || grapple_once,
                     fire: (self.cursor_locked && input.button_held(MouseButton::Left))
                         || self.auto_fire,
@@ -2684,6 +3182,7 @@ impl App for HyperApp {
                 for ev in &events {
                     self.sound.play_event(ev, eye, yaw);
                 }
+                self.step_nest(dt);
                 self.keep_rank(false);
                 self.keep_parts();
                 if let Some((map, spawn)) = travel {
@@ -2820,6 +3319,12 @@ impl App for HyperApp {
     }
 }
 
+/// 워프 지원기 옆에 세운다.
+fn beside(w: &mut World, pad: &nest::Pad) {
+    let at = Vec2::from(pad.pos);
+    w.stand_at(at + Vec2::from_angle(pad.yaw_deg.to_radians()) * 2.6, at);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2838,6 +3343,184 @@ mod tests {
             mode: Some(Mode::Observe),
             ..HyperApp::default()
         }
+    }
+
+    fn frontier(map: &str) -> HyperApp {
+        let dir = project::sample().unwrap().with_file_name("frontier");
+        let (project, _) = Project::open(&dir).unwrap();
+        let mut app = HyperApp {
+            worlds: WorldSet::open(&project.dir).unwrap(),
+            project: Some(project),
+            mode: Some(Mode::Observe),
+            ..HyperApp::default()
+        };
+        assert!(app.load_level(map, ""));
+        app.rebuild_world();
+        app
+    }
+
+    /// 배치 자리는 평평하고 트인 땅에 있고, 전초 자리는 거점에서 떨어져 있다.
+    #[test]
+    fn nest_pads_stand_on_flat_open_ground_away_from_camps() {
+        let app = frontier("wasteland");
+        let w = app.world.as_ref().unwrap();
+        let t = w.place.terrain.as_ref().unwrap();
+        let site = &app.armory.nest.table.as_ref().unwrap().sites["wasteland"];
+        // 자리가 얼마나 나쁜가 — 0 이면 좋다
+        let bad = |at: Vec2| {
+            let Some(h) = t.height_at(at.x, at.y) else {
+                return 99.0;
+            };
+            let mut worst = 0.0f32;
+            for i in 0..8 {
+                let q = at + Vec2::from_angle(i as f32 * 0.785) * 2.0;
+                worst = worst.max((t.height_at(q.x, q.y).unwrap_or(99.0) - h).abs() - 0.35);
+            }
+            let clear = |c: Vec2, r: f32| (r - c.distance(at)).max(0.0);
+            for b in &w.blocks {
+                let q = at.clamp(b.min.truncate(), b.max.truncate());
+                worst = worst.max(clear(q, 2.4));
+            }
+            for p in w.props.iter().filter(|p| !p.fixture) {
+                worst = worst.max(clear(p.pos.truncate(), 4.0));
+            }
+            for c in &w.place.camps {
+                worst = worst.max(clear(c.pos.truncate(), 32.0));
+            }
+            worst.max(0.0)
+        };
+        let mut wrong = Vec::new();
+        for p in &site.pads {
+            let at = Vec2::from(p.pos);
+            if bad(at) > 0.0 {
+                let near = (0..900)
+                    .map(|i| at + Vec2::new((i % 30) as f32 - 15.0, (i / 30) as f32 - 15.0))
+                    .filter(|q| bad(*q) == 0.0)
+                    .min_by(|a, b| a.distance(at).total_cmp(&b.distance(at)));
+                wrong.push(format!("{} {at} ({:.2}) → {near:?}", p.id, bad(at)));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// 함선은 땅에 파묻히거나 뜨지 않고, 막는 상자가 입구는 비워 두어 걸어 들어갈 수 있다.
+    #[test]
+    fn the_ship_sits_on_the_ground_and_its_gate_is_open() {
+        let app = frontier("wasteland");
+        let w = app.world.as_ref().unwrap();
+        let ship = w.props.iter().find(|p| p.model == "nest_ship").unwrap();
+        for (x, y) in [
+            (-10.0, -166.0),
+            (10.0, -166.0),
+            (-10.0, -182.0),
+            (10.0, -182.0),
+            (0.0, -186.0),
+        ] {
+            let z = w.place.terrain.as_ref().unwrap().height_at(x, y).unwrap();
+            assert!(
+                (z - ship.pos.z).abs() < 0.6,
+                "({x}, {y}) 땅 {z}, 함선 {}",
+                ship.pos.z
+            );
+        }
+        let mut w = app.world.unwrap();
+        w.stand_at(Vec2::new(0.0, -152.0), Vec2::new(0.0, -160.0));
+        let walk = crate::sim::Controls {
+            walk: Vec2::X,
+            ..Default::default()
+        };
+        for _ in 0..60 * 4 {
+            w.step(1.0 / 60.0, &walk);
+            if w.travel.is_some() {
+                break;
+            }
+        }
+        assert!(w.travel.is_some(), "{}", w.player.pos);
+    }
+
+    /// 걸어가 자리를 찾고, 모듈을 놓고, 자원이 쌓이고, 쉰 곳에서 다시 시작한다.
+    #[test]
+    fn the_ship_lands_modules_deploy_and_resting_sets_the_restart() {
+        let mut app = frontier("wasteland");
+        app.mode = Some(Mode::Play);
+        let site = app.armory.nest.table.as_ref().unwrap().sites["wasteland"].clone();
+        let nth = |id: &str| site.pads.iter().position(|p| p.id == id).unwrap();
+        let fixtures = |a: &HyperApp| a.world.as_ref().unwrap().posts.len();
+        assert_eq!(fixtures(&app), 0);
+        let stand = |app: &mut HyperApp, id: &str| {
+            let at = Vec2::from(site.pad(id).unwrap().pos);
+            app.world.as_mut().unwrap().stand_at(at, at);
+            app.step_nest(1.0 / 60.0);
+        };
+
+        // 자원 자리 — 다가가면 알아보고, F 로 놓는다. 딛고 있던 자리에서는 물러난다
+        stand(&mut app, "iron_gate");
+        let label = |app: &HyperApp| {
+            let i = app.world.as_ref().unwrap().nearby();
+            i.map(|i| i.label.clone()).unwrap_or_default()
+        };
+        assert_eq!(label(&app), "모듈 배치 · 입구 철광맥");
+        app.interact();
+        assert_eq!(app.armory.nest.picked().unwrap().0.id, "iron_gate");
+        app.armory_act(Act::PlaceModule);
+        assert_eq!(fixtures(&app), 1);
+        let gap = app.world.as_ref().unwrap().player.pos.truncate()
+            - Vec2::from(site.pad("iron_gate").unwrap().pos);
+        assert!(gap.length() > 2.0, "{gap}");
+        for _ in 0..60 * 60 {
+            app.step_nest(1.0 / 60.0);
+        }
+        assert_eq!(app.arsenal.as_ref().unwrap().nest.amount("iron"), 6);
+
+        // 워프 지원기 — 쉬면 회복하고 거점이 다시 찬다. 적이 쫓아오면 못 쉰다
+        app.armory_act(Act::Pad(nth("base_west")));
+        app.armory_act(Act::PlaceModule);
+        assert_eq!(fixtures(&app), 2);
+        stand(&mut app, "base_west");
+        app.interact();
+        let w = app.world.as_mut().unwrap();
+        w.player.health = 7;
+        for i in w.place.camps[0].members.clone() {
+            w.enemies[i].health = 0;
+        }
+        let left = w.enemies_left();
+        let far = w.place.camps[1].members.start;
+        let home = w.enemies[far].pos;
+        w.enemies[far].alert = true;
+        w.enemies[far].pos = w.player.pos;
+        app.armory_act(Act::Rest);
+        let w = app.world.as_mut().unwrap();
+        assert_eq!(w.player.health, 7, "쫓기는 중");
+        w.enemies[far].alert = false;
+        w.enemies[far].pos = home;
+        app.armory_act(Act::Rest);
+        let w = app.world.as_ref().unwrap();
+        assert_eq!(w.player.health, w.player.max_health);
+        assert!(w.enemies_left() > left);
+
+        // 쓰러지면 쉰 곳에서 — 배치도 그대로
+        let w = app.world.as_mut().unwrap();
+        w.player.pos = Vec3::ZERO;
+        w.state = State::Lost;
+        app.play_now();
+        let w = app.world.as_ref().unwrap();
+        let at = Vec2::from(site.pad("base_west").unwrap().pos);
+        assert!(w.player.pos.truncate().distance(at) < 3.5);
+        assert_eq!((w.state, fixtures(&app)), (State::Playing, 2));
+
+        // 대기실에서도 캐고, 내린 대륙의 배치를 고친다
+        app.enter_map("lobby", "");
+        assert_eq!(fixtures(&app), 0);
+        assert_eq!(app.armory.nest.map, "wasteland");
+        for _ in 0..60 * 60 {
+            app.step_nest(1.0 / 60.0);
+        }
+        assert_eq!(app.arsenal.as_ref().unwrap().nest.amount("iron"), 12);
+        app.armory_act(Act::Pad(nth("base_west")));
+        app.armory_act(Act::RemoveModule);
+        app.enter_map("wasteland", "gate");
+        assert_eq!(fixtures(&app), 1);
+        assert_eq!(app.arsenal.as_ref().unwrap().nest.rest, None);
     }
 
     /// 특성으로 칸을 늘려 네 자루를 들고, 대기실에서만 되돌린다 — 줄어든 칸의 무기는 보관함에.

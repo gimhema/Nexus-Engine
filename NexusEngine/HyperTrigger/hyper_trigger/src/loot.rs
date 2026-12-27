@@ -200,6 +200,9 @@ pub struct Arsenal {
     /// 찍은 특성 — id → 단계 (`traits.rs`).
     #[serde(default)]
     pub traits: BTreeMap<String, u32>,
+    /// 함선 — 자원·모듈·배치 (`nest.rs`).
+    #[serde(default)]
+    pub nest: crate::nest::Nest,
     #[serde(default)]
     pub presets: Vec<Option<Preset>>,
     /// 다음에 붙일 이름표.
@@ -219,6 +222,7 @@ impl Arsenal {
             parts: Vec::new(),
             materials: 0,
             traits: BTreeMap::new(),
+            nest: crate::nest::Nest::default(),
             presets: Vec::new(),
             next_uid: 1,
         };

@@ -45,8 +45,8 @@
                 region: Some((0, 72, 64, 24)),
                 border: 8,
             )),
-            text: Some((0.05, 0.05, 0.07, 1.0)),
-            text_hover: Some((0.02, 0.02, 0.03, 1.0)),
+            text: Some((1.0, 1.0, 1.0, 1.0)),
+            text_hover: Some((1.0, 0.98, 0.84, 1.0)),
         ),
         "loot_btn_secondary": (
             normal: Some((

@@ -18,8 +18,10 @@ pub mod body;
 pub mod element;
 mod gear;
 pub mod parkour;
+mod paths;
 pub mod perks;
 pub mod place;
+pub mod posts;
 pub mod rank;
 mod shots;
 pub mod sound;
@@ -36,10 +38,13 @@ pub use place::Place;
 
 use std::sync::Arc;
 
+use self::paths::Goal;
 use crate::loot::{Drop, Item, LootTable};
 use crate::options::Gear;
 use crate::parts::Part;
-use crate::spec::{GameSpec, GoalKind, GoalSpec, MoveSpec, Rarity, ShotSpec, WeaponSpec};
+use crate::spec::{
+    EnemySpec, GameSpec, GoalKind, GoalSpec, MoveSpec, Rarity, ShotSpec, WeaponSpec,
+};
 
 /// 중력 가속도 (m/s²) — 실제(9.8)보다 세게: 게임에서 점프가 둥둥 뜨지 않게.
 pub const GRAVITY: f32 = 20.0;
@@ -61,6 +66,10 @@ const GRID_MAX_SPAN: i32 = 24;
 pub const SIGHT_RANGE: f32 = 70.0;
 /// 적 시선 검사 간격 (초) — 매 tick 광선을 쏘지 않는다.
 const SIGHT_INTERVAL: f32 = 0.25;
+/// 막힌 적이 길 지도를 따르는 시간 (초).
+const DETOUR: f32 = 2.5;
+/// 놓친 플레이어를 잊기까지 (초).
+const FORGET: f32 = 14.0;
 /// 화면 효과(탄 궤적) 수명 (초).
 const TRACER_LIFE: f32 = 0.08;
 /// 맞은 뒤 화면이 붉은 시간 (초).
@@ -321,6 +330,8 @@ pub struct Player {
     pub air_jumped_at: f32,
     pub landed_at: f32,
     pub land_speed: f32,
+    /// 앞의 것을 누르거나 고치는 손동작 — 클립 이름과 시작한 시각.
+    pub using: Option<(&'static str, f32)>,
     /// 착지 충격으로 눈이 내려앉은 깊이 (m)와 앞 tick 의 값 (화면 보간용).
     pub dip: f32,
     pub prev_dip: f32,
@@ -419,6 +430,8 @@ pub struct Prop {
     pub bounds: Option<Aabb>,
     /// 막는 상자 — 나무는 줄기만.
     pub body: Option<Aabb>,
+    /// 맵에 없던 것 — 함선 모듈처럼 플레이 중에 서고 사라진다. 라이팅을 굽지 않는다.
+    pub fixture: bool,
 }
 
 /// 적 하나.
@@ -478,9 +491,79 @@ pub struct Enemy {
     sight_timer: f32,
     sees_player: bool,
     shot: ShotSpec,
+    /// 마지막으로 표적을 본 시각과, 곧장 가지 않고 길 지도를 따르는 끝 시각, 막혀 있던 시간.
+    seen_at: f32,
+    detour: f32,
+    /// 다음에 돌아갈 시간 — 돌아가다 말고 되돌아오면 갑절로 는다.
+    detour_for: f32,
+    /// 모서리에 걸려 옆으로 비켜서는 끝 시각과 그쪽 (번갈아 바꾼다).
+    nudge: f32,
+    nudge_side: f32,
+    stuck: f32,
+    /// 노리는 모듈 (`World::posts` 의 id) — `sim/posts.rs`.
+    mark: Option<String>,
+    /// 습격대 — 잠들지 않고 모듈을 찾아간다.
+    raider: bool,
+    /// 이때까지는 모듈 대신 플레이어를 노린다.
+    angry: f32,
 }
 
 impl Enemy {
+    /// 명세대로 세운다. `i` 는 적마다 박자를 어긋나게 하는 번호.
+    fn new(e: &EnemySpec, i: usize) -> Self {
+        Self {
+            name: e.name.clone(),
+            pos: Vec3::from(e.pos),
+            prev_pos: Vec3::from(e.pos),
+            vel_z: 0.0,
+            health: e.health as i32,
+            max_health: e.health as i32,
+            level: 1,
+            tough: 1.0,
+            guard: e.guard,
+            shield: e.shield as f32,
+            max_shield: e.shield as f32,
+            organic: e.organic,
+            afflict: element::Afflict::default(),
+            head_from: 0.82,
+            height: e.height,
+            color: e.color,
+            yaw: 0.0,
+            alert: false,
+            flash: 0.0,
+            model: e.model.clone(),
+            shot_at: f32::NEG_INFINITY,
+            hit_at: f32::NEG_INFINITY,
+            died_at: None,
+            moving: false,
+            fit: None,
+            alerted_at: f32::NEG_INFINITY,
+            reload_until: f32::NEG_INFINITY,
+            shots: 0,
+            speed: e.speed,
+            damage: e.damage,
+            attack_range: e.attack_range,
+            fire_rate: e.fire_rate,
+            accuracy: e.accuracy,
+            // 첫 발을 조금 늦게, 적마다 어긋나게
+            cooldown: 0.6 + (i % 5) as f32 * 0.15,
+            sight_timer: (i % 8) as f32 * (SIGHT_INTERVAL / 8.0),
+            shot: e.shot.clone(),
+            sees_player: false,
+            strafe: 0.0,
+            strafe_timer: 0.0,
+            seen_at: f32::NEG_INFINITY,
+            detour: f32::NEG_INFINITY,
+            detour_for: DETOUR,
+            nudge: f32::NEG_INFINITY,
+            nudge_side: 1.0,
+            stuck: 0.0,
+            mark: None,
+            raider: false,
+            angry: f32::NEG_INFINITY,
+        }
+    }
+
     #[cfg(test)]
     pub fn max_health(&self) -> i32 {
         self.max_health
@@ -636,6 +719,16 @@ pub struct World {
     reacted: Option<(element::Reaction, f32)>,
     /// 이번 tick 에 일어난 소리 — 앱이 꺼내 재생한다.
     sounds: Vec<sound::Heard>,
+    /// 땅에 편 함선 모듈과 습격 (`sim/posts.rs`).
+    pub posts: Vec<posts::Post>,
+    pub packing: Vec<posts::Packing>,
+    /// 막 고장 난 모듈의 id — 앱이 꺼내 저장한다.
+    pub broke: Vec<String>,
+    /// 보스가 떨어뜨린 코어 — 앱이 꺼내 창고에 넣는다.
+    pub cores: u32,
+    raid: posts::RaidState,
+    /// 적의 길 (`sim/paths.rs`).
+    paths: paths::Paths,
 }
 
 impl World {
@@ -695,6 +788,7 @@ impl World {
             air_jumped_at: f32::NEG_INFINITY,
             landed_at: f32::NEG_INFINITY,
             land_speed: 0.0,
+            using: None,
             dip: 0.0,
             prev_dip: 0.0,
             parkour: parkour::Parkour::new(p.moves.climb_height),
@@ -705,48 +799,7 @@ impl World {
             .enemies
             .iter()
             .enumerate()
-            .map(|(i, e)| Enemy {
-                name: e.name.clone(),
-                pos: Vec3::from(e.pos),
-                prev_pos: Vec3::from(e.pos),
-                vel_z: 0.0,
-                health: e.health as i32,
-                max_health: e.health as i32,
-                level: 1,
-                tough: 1.0,
-                guard: e.guard,
-                shield: e.shield as f32,
-                max_shield: e.shield as f32,
-                organic: e.organic,
-                afflict: element::Afflict::default(),
-                head_from: 0.82,
-                height: e.height,
-                color: e.color,
-                yaw: 0.0,
-                alert: false,
-                flash: 0.0,
-                model: e.model.clone(),
-                shot_at: f32::NEG_INFINITY,
-                hit_at: f32::NEG_INFINITY,
-                died_at: None,
-                moving: false,
-                fit: None,
-                alerted_at: f32::NEG_INFINITY,
-                reload_until: f32::NEG_INFINITY,
-                shots: 0,
-                speed: e.speed,
-                damage: e.damage,
-                attack_range: e.attack_range,
-                fire_rate: e.fire_rate,
-                accuracy: e.accuracy,
-                // 첫 발을 조금 늦게, 적마다 어긋나게
-                cooldown: 0.6 + (i % 5) as f32 * 0.15,
-                sight_timer: (i % 8) as f32 * (SIGHT_INTERVAL / 8.0),
-                shot: e.shot.clone(),
-                sees_player: false,
-                strafe: 0.0,
-                strafe_timer: 0.0,
-            })
+            .map(|(i, e)| Enemy::new(e, i))
             .collect();
         Self {
             grid: Grid::build(&blocks),
@@ -765,6 +818,7 @@ impl World {
                     solid: p.solid,
                     bounds: None,
                     body: None,
+                    fixture: false,
                 })
                 .collect(),
             weapons: spec.weapons.clone(),
@@ -796,6 +850,12 @@ impl World {
             last_hit: None,
             reacted: None,
             sounds: Vec::new(),
+            posts: Vec::new(),
+            packing: Vec::new(),
+            broke: Vec::new(),
+            cores: 0,
+            raid: posts::RaidState::default(),
+            paths: paths::Paths::default(),
             perks: perks::Perks::default(),
             edge: perks::Edge::default(),
             base_moves: spec.player.moves.clone(),
@@ -854,7 +914,12 @@ impl World {
         } else {
             bounds
         });
-        // 지형 뒤를 막히는 소품으로 다시 채우고 격자를 새로 — 모델을 처음 읽을 때 한 번씩이라 싸다
+        self.rebuild_props();
+    }
+
+    /// 지형 뒤를 막히는 소품으로 다시 채우고 격자를 새로 — 모델을 처음 읽을 때 한 번씩이라 싸다.
+    pub(crate) fn rebuild_props(&mut self) {
+        self.paths.clear();
         self.blocks.truncate(self.block_colors.len());
         self.blocks
             .extend(self.props.iter().filter(|p| p.solid).filter_map(|p| p.body));
@@ -927,7 +992,11 @@ impl World {
         self.step_place();
         self.step_body(dt);
         self.step_afflictions(dt);
+        if !self.place.peaceful {
+            self.step_posts(dt);
+        }
         self.step_enemies(dt);
+        self.step_paths();
         self.step_projectiles(dt);
         if self.state == State::Playing && !self.place.open {
             self.check_goal();
@@ -1188,6 +1257,7 @@ impl World {
         if let Some(heavy) = landed {
             self.sound(SoundEvent::Land { heavy });
         }
+        self.step_momentum(dt, was_grounded);
         if self.player.pos.z < KILL_Z {
             self.player.health = 0;
             self.state = State::Lost;
@@ -1268,6 +1338,7 @@ impl World {
         }
 
         // 쏘기
+        let frenzied = self.frenzied();
         let p = &mut self.player;
         p.cooldown = (p.cooldown - dt).max(0.0);
         let loaded = magazine == 0 || p.ammo.get(p.weapon).is_some_and(|&a| a > 0);
@@ -1286,11 +1357,11 @@ impl World {
                 magazine == 1 || (magazine > 1 && p.ammo.get(p.weapon).is_some_and(|a| *a == 1));
             // 「땅 밟을 일 없음」 — 공중에서는 더 아프고 가끔 탄을 쓰지 않는다
             let mut w = w;
-            let mut free = false;
+            let mut free = frenzied;
             let airborne = self.gear.get(p.weapon).map_or((0.0, 0.0), |g| g.airborne);
             if !p.on_ground && airborne.0 > 0.0 {
                 w.damage = (w.damage as f32 * (1.0 + airborne.0)).round() as u32;
-                free = next_f32(&mut self.rng) < airborne.1;
+                free |= next_f32(&mut self.rng) < airborne.1;
             }
             if magazine > 0
                 && !free
@@ -1550,7 +1621,8 @@ impl World {
     }
 
     fn step_enemies(&mut self, dt: f32) {
-        let target = self.player.pos + Vec3::Z * (PLAYER_HEIGHT * 0.6);
+        // 알아챈 적은 미끼가 서 있는 동안 그쪽을 노린다
+        let decoy = self.decoy().map(|d| d.pos);
         for i in 0..self.enemies.len() {
             if !self.enemies[i].alive() {
                 continue;
@@ -1563,6 +1635,31 @@ impl World {
             if self.sleeps(i, dist) {
                 continue;
             }
+            // 습격대와 포탑에 맞은 적은 모듈을 노린다
+            let goal = self.quarry(i);
+            let post = match goal {
+                Goal::Post(k) => Some(k),
+                Goal::Player => None,
+            };
+            let shell = post.map(|k| self.post_box(k));
+            let e = &self.enemies[i];
+            let fooled = decoy.filter(|_| e.alert && post.is_none());
+            let prey = match post {
+                Some(k) => self.posts[k].pos,
+                None => fooled.unwrap_or(self.player.pos),
+            };
+            // 모듈은 겉면을 겨눈다 — 한가운데는 제 상자가 가린다
+            let target = match shell {
+                Some(b) => {
+                    let mid = Vec3::new(eye.x, eye.y, b.center().z);
+                    mid.clamp(b.min, b.max)
+                }
+                None => prey + Vec3::Z * (PLAYER_HEIGHT * 0.6),
+            };
+            let dist = match shell {
+                Some(b) => b.nearest(e.pos + Vec3::Z * 0.5).distance(e.pos),
+                None => e.pos.distance(prey),
+            };
             let sight = if self.place.open {
                 place::OPEN_SIGHT
             } else {
@@ -1587,6 +1684,7 @@ impl World {
                 }
                 if sees {
                     e.alert = true;
+                    e.seen_at = now;
                 }
                 if alerted {
                     self.sound_at(SoundEvent::EnemyAlert, eye);
@@ -1603,10 +1701,39 @@ impl World {
                 e.strafe = 0.0;
             }
             let speed = e.speed * pace;
-            let to_player = self.player.pos - e.pos;
+            let to_player = prey - e.pos;
             let flat = Vec2::new(to_player.x, to_player.y);
+            if e.flash > 0.0 {
+                e.seen_at = e.seen_at.max(now); // 맞는 동안은 잊지 않는다
+            }
+            // 놓친 지 오래면 잊는다 — 열린 맵에서만
+            if self.place.open && e.alert && !e.raider && now - e.seen_at.max(e.alerted_at) > FORGET
+            {
+                e.alert = false;
+                e.mark = None;
+            }
+            // 다가갈 것인가 — 사거리의 70% 까지, 가려져 있으면 보일 때까지
+            let near = if e.sees_player {
+                e.attack_range * 0.7
+            } else {
+                1.5
+            };
+            let chase = e.alert && speed > 0.0 && dist > near;
+            let blind = !e.sees_player || now < e.detour;
+            let arrived = e.alert && !chase;
+            let home = self.fresh.get(i).map(|f| (f.pos - e.pos).truncate());
+            let way = if chase && blind {
+                // 미끼로 가는 길은 따로 만들지 않는다 — 잠깐이다
+                let to = if fooled.is_some() { None } else { Some(prey) };
+                to.and_then(|to| self.way_to(i, goal, to))
+            } else {
+                None
+            };
+            let e = &mut self.enemies[i];
             if e.alert && pace > 0.0 && flat.length() > 1e-3 {
-                let want = flat.y.atan2(flat.x);
+                // 안 보이는 동안은 가는 쪽을 본다
+                let look = way.filter(|_| !e.sees_player).unwrap_or(flat);
+                let want = look.y.atan2(look.x);
                 if e.guard > 0.0 {
                     let d = want - e.yaw;
                     let d = d.sin().atan2(d.cos());
@@ -1615,10 +1742,21 @@ impl World {
                     e.yaw = want;
                 }
             }
-            // 다가가기 — 사거리의 70% 까지
             let mut delta = Vec3::new(0.0, 0.0, e.vel_z * dt);
-            if e.alert && speed > 0.0 && dist > e.attack_range * 0.7 {
-                let dir = flat.normalize_or_zero();
+            let back = home.filter(|h| {
+                self.place.open && !e.alert && speed > 0.0 && h.length() > 1.5 && now >= e.detour
+            });
+            if let Some(h) = back {
+                // 잊은 적은 제자리로 걸어 돌아간다. 막히면 그 자리에 머문다
+                let dir = h.normalize_or_zero();
+                e.yaw = dir.y.atan2(dir.x);
+                delta.x = dir.x * speed * 0.7 * dt;
+                delta.y = dir.y * speed * 0.7 * dt;
+            } else if chase {
+                let mut dir = way.unwrap_or_else(|| flat.normalize_or_zero());
+                if now < e.nudge {
+                    dir = Vec2::from_angle(e.nudge_side * 1.4).rotate(dir);
+                }
                 delta.x = dir.x * speed * dt;
                 delta.y = dir.y * speed * dt;
                 e.strafe = 0.0;
@@ -1644,7 +1782,26 @@ impl World {
                 true,
             );
             let e = &mut self.enemies[i];
-            e.moving = (moved.pos - e.pos).truncate().length() > 1e-4;
+            let gone = (moved.pos - e.pos).truncate().length();
+            e.moving = gone > 1e-4;
+            // 가려는데 제자리면 막힌 것이다 — 한동안 길 지도를 따른다
+            if (chase || back.is_some()) && gone < speed * dt * 0.3 {
+                e.stuck += dt;
+                if e.stuck > 0.3 {
+                    e.stuck = 0.0;
+                    if way.is_some() {
+                        e.nudge = now + 0.2;
+                        e.nudge_side = -e.nudge_side;
+                    }
+                    e.detour = now + if chase { e.detour_for } else { 20.0 };
+                    e.detour_for = (e.detour_for * 2.0).min(DETOUR * 8.0);
+                }
+            } else {
+                e.stuck = 0.0;
+            }
+            if arrived {
+                e.detour_for = DETOUR;
+            }
             e.pos = moved.pos;
             if !e.moving {
                 e.strafe = 0.0; // 벽에 막혔다 — 다음에 다시 고른다
@@ -1668,7 +1825,7 @@ impl World {
                 && dist <= e.attack_range
                 && e.cooldown <= 0.0
                 && self.time >= e.reload_until
-                && (e.guard <= 0.0 || e.faces(self.player.pos))
+                && (e.guard <= 0.0 || e.faces(prey))
             {
                 e.cooldown = 1.0 / e.fire_rate;
                 e.shot_at = self.time;
@@ -1689,7 +1846,9 @@ impl World {
                     // 휘두르기 — 회피 중이면 헛친다
                     let damage = e.might(wounds) as i32;
                     self.sound_at(SoundEvent::EnemyFire(fire_kind), eye);
-                    if self.player.dodge <= 0.0 {
+                    if let Some(k) = post {
+                        self.hurt_post(k, damage as f32);
+                    } else if self.player.dodge <= 0.0 && fooled.is_none() {
                         self.hurt_player(damage, Some(i), eye);
                         if self.state != State::Playing {
                             return;
@@ -1720,7 +1879,8 @@ impl World {
                 let roll = next_f32(&mut self.rng);
                 self.sound_at(SoundEvent::EnemyFire(fire_kind), eye);
                 // 회피 중에는 맞지 않는다
-                let hit = roll < chance && self.player.dodge <= 0.0;
+                let hit = roll < chance
+                    && (fooled.is_some() || post.is_some() || self.player.dodge <= 0.0);
                 let to = if hit {
                     target
                 } else {
@@ -1749,7 +1909,9 @@ impl World {
                     color: [1.0, 0.35, 0.25],
                     shooter: Some(i),
                 });
-                if hit {
+                if let Some(k) = post.filter(|_| hit) {
+                    self.hurt_post(k, damage as f32);
+                } else if hit && fooled.is_none() {
                     self.hurt_player(damage, Some(i), eye);
                     if self.state != State::Playing {
                         return;

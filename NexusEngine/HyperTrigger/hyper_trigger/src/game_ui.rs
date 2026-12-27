@@ -36,7 +36,35 @@ const LOG_CHARS: &str =
     "처치 에게 쓰러졌다 자기 폭발에 추락했다 승리! 저장된 진행이 없어 새로 시작 초 m";
 
 /// 게임이 더한 기본 화면 — `(이름, 내용, 부품인가)`. 전투 화면과 카드는 `ui_samples/weapon_system` 에서 왔다.
-const GAME_SCREENS: [(&str, &str, bool); 21] = [
+const GAME_SCREENS: [(&str, &str, bool); 29] = [
+    (
+        "cost_row",
+        include_str!("../ui/parts/cost_row.ui.ron"),
+        true,
+    ),
+    ("nest", include_str!("../ui/nest.ui.ron"), false),
+    (
+        "resource_card",
+        include_str!("../ui/parts/resource_card.ui.ron"),
+        true,
+    ),
+    (
+        "pickup_card",
+        include_str!("../ui/parts/pickup_card.ui.ron"),
+        true,
+    ),
+    ("rest", include_str!("../ui/rest.ui.ron"), false),
+    ("pad_row", include_str!("../ui/parts/pad_row.ui.ron"), true),
+    (
+        "module_row",
+        include_str!("../ui/parts/module_row.ui.ron"),
+        true,
+    ),
+    (
+        "warp_row",
+        include_str!("../ui/parts/warp_row.ui.ron"),
+        true,
+    ),
     ("hud", include_str!("../ui/hud.ui.ron"), false),
     (
         "weapon_card",
@@ -118,7 +146,21 @@ macro_rules! images {
         [$(($name, include_bytes!(concat!("../ui/images/", $name, ".png")).as_slice())),*]
     };
 }
-const GAME_IMAGES: [(&str, &[u8]); 31] = images![
+const GAME_IMAGES: [(&str, &[u8]); 45] = images![
+    "loot_btn_primary",
+    "mod_harvester",
+    "mod_turret",
+    "mod_warp",
+    "pad_base",
+    "pad_node",
+    "pad_outpost",
+    "res_core",
+    "res_crystal",
+    "res_iron",
+    "res_resin",
+    "state_broken",
+    "state_idle",
+    "state_work",
     "blank",
     "el_cold",
     "el_fire",
@@ -151,6 +193,15 @@ const GAME_IMAGES: [(&str, &[u8]); 31] = images![
     "wp_smg",
     "wp_sniper_rifle"
 ];
+
+/// 버튼·판의 겉모습 — 디자이너가 고친 것. 프로젝트의 `theme.ron` 이 있으면 그쪽을 쓴다.
+const GAME_THEME: &str = include_str!("../ui/theme.ron");
+
+/// 내장 그림에 있는 이름인가.
+#[must_use]
+pub fn has_image(name: &str) -> bool {
+    GAME_IMAGES.iter().any(|(n, _)| *n == name)
+}
 
 /// 무기 화면이 쓰는 값과 목록의 이름.
 const WEAPON_CATALOG: &str = include_str!("../ui/weapon_catalog.json");
@@ -243,7 +294,7 @@ fn files(dir: &Path, ext: &str) -> Vec<(String, PathBuf)> {
 impl Assets {
     fn load(project: &Path) -> Self {
         let mut a = Self {
-            theme: builtin::default_theme(),
+            theme: Theme::from_ron(GAME_THEME).expect("내장 테마"),
             catalog: Catalog::hypertrigger_default(),
             screens: builtin::default_screens(),
             parts: builtin::default_parts(),
@@ -314,6 +365,13 @@ impl Assets {
             report
                 .issues
                 .iter()
+                // 게임이 넣은 부품은 프로젝트가 화면을 바꾸면 남을 수 있다
+                .filter(|i| {
+                    let spare = |(id, _, part): &(&str, &str, bool)| {
+                        *part && i.screen == format!("parts/{id}")
+                    };
+                    !(i.message.contains("쓰이지 않습니다") && GAME_SCREENS.iter().any(spare))
+                })
                 .map(|i| format!("[{:?}] {}: {}", i.severity, i.screen, i.message)),
         );
         a.problems = problems;
@@ -551,6 +609,14 @@ impl GameUi {
         self.ui
             .note_text("준비 중 · 포인트 부족 완료 하나만 선택 윗줄에 더 장비 칸 개 되돌리기는 언제든 무료입니다 대기실에서 할 수 있습니다 무기를 고르세요 특성 [K] + ◆");
         for t in table.options.texts() {
+            self.ui.note_text(t);
+        }
+    }
+
+    /// 함선 화면에 나올 수 있는 글자를 미리 넣는다.
+    pub fn note_nest(&mut self, table: &crate::nest::NestTable) {
+        self.ui.note_text("기지자원전초리비어있음분당가득참지금는곳함선곁의거점으로가길목착륙중고치면바로반영됩니다하이대펼쳐집쉬체력과탄차정한적돌아옵모듈을르세요놓에수없습미남은더른발견했창고찼·+/m고장수리먼저치공격받막아냈다습쪽으로적노기계코어[F]앞뒤왼오른경작동멈춤창가득");
+        for t in table.texts() {
             self.ui.note_text(t);
         }
     }
@@ -1204,9 +1270,13 @@ pub fn values(s: &Source<'_>) -> ValueMap {
         })
         .collect();
     m.set_list("log", log);
+    if let Some((_, view)) = s.armory {
+        view.nest.fill_hud(&mut m, w);
+    }
     if let (true, Some((a, view)), Some(table)) = (s.browsing, s.armory, table) {
         view.fill(&mut m, a, table, p.weapon, w.might());
         crate::traits::fill(&mut m, a, &table.traits, w.place.peaceful);
+        view.nest.fill(&mut m, &a.nest, &w.posts);
     }
     m
 }
@@ -1289,6 +1359,15 @@ mod tests {
         let mut arsenal = Arsenal::new(&table);
         arsenal.add_part(table.parts.by_number(1).unwrap(), 1);
         let mut view = Armory::default();
+        let nest = crate::nest::tests::table();
+        arsenal.nest.settle(&nest);
+        arsenal
+            .nest
+            .place(&nest, "wasteland", "base_west", "warp")
+            .unwrap();
+        view.nest.table = Some(nest);
+        view.nest.map = String::from("wasteland");
+        view.nest.pick_pad(0);
         view.open(&arsenal, 0);
         world.loot = Some(std::sync::Arc::new(table));
         let ahead = world.player.pos + world.player.forward() * 2.0;
@@ -1395,6 +1474,11 @@ mod tests {
         assert!(arsenal.invest(&table.traits, 0));
         world.place.peaceful = true;
         let mut view = Armory::default();
+        let nest = crate::nest::tests::table();
+        arsenal.nest.settle(&nest);
+        view.nest.table = Some(nest);
+        view.nest.map = String::from("wasteland");
+        view.nest.pick_pad(0);
         view.open(&arsenal, 1);
         assert_eq!(view.picked, arsenal.equipped[1].uid);
         view.part = Some(part);
@@ -1407,6 +1491,8 @@ mod tests {
             ("weapon_mod", "btn_craft_part", Act::Craft),
             ("dismantle", "btn_dismantle_confirm", Act::Dismantle),
             ("traits", "tr_respec", Act::Respec),
+            ("nest", "btn_place_module", Act::PlaceModule),
+            ("rest", "btn_rest_now", Act::Rest),
         ] {
             ui.show_only("hud");
             ui.open(screen);

@@ -59,6 +59,19 @@ fn convert<T: DeserializeOwned>(from: &impl Serialize, what: &str) -> Result<T, 
 }
 
 impl WorldSet {
+    /// 습격대에 넣을 적 — 거점과 같은 수치.
+    #[must_use]
+    pub fn raider(kind: &str, base: &GameSpec) -> EnemySpec {
+        enemy_of(kind, base, &WorldCatalog::draft())
+    }
+
+    /// 맵의 화면 이름.
+    #[must_use]
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        let maps = &self.manifest.maps;
+        maps.iter().find(|m| m.id == id).map(|m| m.name.clone())
+    }
+
     /// 프로젝트의 맵 목록을 읽는다. 맵이 없는 프로젝트면 `Ok(None)`.
     ///
     /// # Errors
@@ -186,6 +199,35 @@ fn archetype(kind: &str) -> EnemySpec {
             accuracy: 1.0,
             height: 1.89,
             model: String::from("bot_assassin"),
+            ..base
+        },
+        // 짐승 — 기계가 아니라 기절하지 않고, 방사능에 약하다
+        "gnawer" => EnemySpec {
+            name: String::from("갉이"),
+            health: 32,
+            speed: 6.6,
+            damage: 4,
+            attack_range: 1.9,
+            fire_rate: 1.0,
+            accuracy: 1.0,
+            height: 1.0,
+            color: [0.5, 0.36, 0.26],
+            model: String::from("beast_gnawer"),
+            organic: true,
+            ..base
+        },
+        "brute" => EnemySpec {
+            name: String::from("들이받이"),
+            health: 210,
+            speed: 4.4,
+            damage: 26,
+            attack_range: 3.0,
+            fire_rate: 0.7,
+            accuracy: 1.0,
+            height: 2.4,
+            color: [0.42, 0.3, 0.24],
+            model: String::from("beast_brute"),
+            organic: true,
             ..base
         },
         // 정면은 방패가 막는다 — 돌아서는 것이 느리다
@@ -438,6 +480,8 @@ fn build(id: &str, map: &Map, spawn: &str, base: &GameSpec) -> Result<Level, Str
             })
             .collect(),
         missions: Vec::new(),
+        pads: Vec::new(),
+        raids: None,
         objective: String::from(if peaceful {
             "출격 콘솔에서 지역을 고른다"
         } else {

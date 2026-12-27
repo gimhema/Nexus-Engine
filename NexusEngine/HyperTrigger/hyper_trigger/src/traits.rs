@@ -7,7 +7,7 @@
 //! | 줄 | 같은 계열의 윗줄에 쓴 포인트로 열린다. 맨 아랫줄(핵심)은 계열마다 하나만 |
 //! | 장비 칸 | 기본 3 + 찍은 칸, 최대 5. 줄면 넘친 무기는 보관함으로 — 가득 차 있어도 잃지 않는다 |
 //!
-//! 효과의 규칙은 `sim/perks.rs`. `effect` 가 없는 특성(핵심 여섯)은 화면에 「준비 중」으로 나온다.
+//! 효과의 규칙은 `sim/perks.rs`. `effect` 가 없는 특성은 화면에 「준비 중」으로 나온다.
 
 use std::path::Path;
 
@@ -46,6 +46,12 @@ pub enum Effect {
     Wounds,
     Scrap,
     Stun,
+    Combo,
+    Frenzy,
+    Pulse,
+    Meteor,
+    Defy,
+    Decoy,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -284,6 +290,12 @@ impl Arsenal {
                 Effect::Wounds => p.wounds = v,
                 Effect::Scrap => p.scrap = v,
                 Effect::Stun => p.stun = v,
+                Effect::Combo => p.combo = v,
+                Effect::Frenzy => p.frenzy = v,
+                Effect::Pulse => p.pulse = v,
+                Effect::Meteor => p.meteor = v,
+                Effect::Defy => p.defy = v,
+                Effect::Decoy => p.decoy = v,
             }
         }
         p
@@ -461,15 +473,15 @@ mod tests {
         );
     }
 
-    /// 표의 값이 단계마다 그대로 효과가 되고, 핵심 여섯만 아직 효과가 없다.
+    /// 표의 값이 단계마다 그대로 효과가 된다. 효과가 없는 특성은 없다.
     #[test]
     fn ranks_turn_into_perks() {
         let (loot, mut a) = hero(30);
         let t = &loot.traits;
         assert_eq!(a.perks(t), Perks::default());
         for x in &t.traits {
-            assert_eq!(x.effect.is_none(), x.row == ROWS, "{}", x.name);
-            if matches!(x.effect, None | Some(Effect::Slots)) {
+            assert!(x.effect.is_some(), "{}", x.name);
+            if x.effect == Some(Effect::Slots) {
                 continue;
             }
             let mut last = Perks::default();

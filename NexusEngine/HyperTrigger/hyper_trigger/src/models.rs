@@ -21,6 +21,8 @@ use nexus_render::{MeshDesc, MeshId, Renderer, TextureId};
 #[derive(Debug)]
 pub struct LoadedModel {
     pub mesh: MeshId,
+    /// 전신 모델의 비치는 모습 — 「허수아비」 의 미끼.
+    pub ghost: Option<MeshId>,
     /// 뼈대·애니메이션만 남은 모델 (그림·정점은 GPU 에 있다).
     skeleton: Model,
     /// 묶기 자세의 키와 발바닥 높이 (모델 공간, m).
@@ -273,10 +275,25 @@ impl ModelLibrary {
     }
 }
 
+/// `name` 의 파일이 있으면 그 이름, 없으면 대신 쓸 것.
+#[must_use]
+pub fn or_stand_in<'a>(project: &Path, name: &'a str, stand_in: &'a str) -> &'a str {
+    let file = format!("{name}.glb");
+    let own = project.join("assets").join("models").join(&file);
+    let there = !name.is_empty()
+        && (own.is_file() || engine_models_dir().is_some_and(|d| d.join(&file).is_file()));
+    if there { name } else { stand_in }
+}
+
 /// 생성 요청에 적는 소품 모델 이름들 — 엔진 모델 폴더의 `.glb` 중 캐릭터·무기·바닥 타일이 아닌 것.
 #[must_use]
 pub fn prop_catalog() -> Vec<String> {
-    const NOT_PROPS: [&str; 10] = [
+    const NOT_PROPS: [&str; 15] = [
+        "module_",
+        "node_",
+        "nest_",
+        "item_",
+        "beast_",
         "fps_",
         "grapple_",
         "projectile_",
@@ -384,6 +401,24 @@ fn upload(renderer: &mut dyn Renderer, path: &Path) -> Result<LoadedModel, Strin
             parts: &parts,
         })
         .map_err(|e| e.to_string())?;
+    let ghost = if file_name.starts_with("hero_") {
+        for part in &mut parts {
+            part.texture = TextureId::WHITE;
+            part.color = [0.35, 0.85, 1.0, 0.4];
+            part.shade = [0.1, 0.4, 0.75];
+            part.alpha = nexus_render::MeshAlpha::Blend { order: 1 };
+            part.outline = None;
+        }
+        let desc = MeshDesc {
+            label: "ghost",
+            vertices: &model.vertices,
+            indices: &model.indices,
+            parts: &parts,
+        };
+        Some(renderer.load_mesh(&desc).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let (height, min_z) = (model.height(), model.min.z);
     let tip = far_tip(&model.vertices);
     let (min, max) = (model.min, model.max);
@@ -393,6 +428,7 @@ fn upload(renderer: &mut dyn Renderer, path: &Path) -> Result<LoadedModel, Strin
     model.indices.clear();
     Ok(LoadedModel {
         mesh,
+        ghost,
         skeleton: model,
         height,
         min_z,
@@ -538,6 +574,8 @@ mod tests {
             "bot_sniper",
             "bot_boss_spider",
             "bot_boss_titan",
+            "beast_gnawer",
+            "beast_brute",
         ] {
             let Ok(bytes) = std::fs::read(dir.join(format!("{bot}.glb"))) else {
                 eprintln!("건너뜀 — {bot} 없음");
@@ -546,7 +584,7 @@ mod tests {
             let model = Model::from_glb(&bytes).expect("glb");
             assert!(model.joint_count() > 0, "{bot}: 스킨 모델");
             assert!(
-                (1.5..3.0).contains(&model.height()),
+                (0.8..3.0).contains(&model.height()),
                 "{bot}: {}",
                 model.height()
             );
