@@ -8,7 +8,7 @@
 //! | 플레이어 | 반응 피해를 입지 않는다 |
 
 use super::gear::Pull;
-use super::{Aabb, Enemy, ImpactKind, World, next_f32};
+use super::{Aabb, Enemy, ImpactKind, Side, World, next_f32};
 use crate::options::Gear;
 use crate::spec::Element;
 use nexus_core::{Vec2, Vec3};
@@ -159,6 +159,9 @@ pub struct Afflict {
     /// 「해킹」 — 아군인 때와 노리는 적.
     pub(super) turned_until: f32,
     pub(super) foe: Option<usize>,
+    /// 밀려나기 시작한 때와 해킹당한 때 — 몸짓용.
+    pub knocked_at: Option<f32>,
+    pub hacked_at: Option<f32>,
     /// 「과녁」 — 더 받는 피해 비율과 끝나는 시각.
     pub(super) mark: (f32, f32),
     /// 출혈 — 상태 자리를 차지하지 않는다.
@@ -450,6 +453,7 @@ impl World {
         let Some(e) = self.enemies.get_mut(i).filter(|e| e.alive()) else {
             return ImpactKind::Enemy;
         };
+        let side = e.side_of(hit.from);
         let blocked = e.guard > 0.0
             && now >= e.afflict.open_until
             && !hit.source.burns()
@@ -514,6 +518,7 @@ impl World {
             // 큰 적은 웬만한 탄에 움찔하지 않는다 — 연사에 묶여 공격 동작이 안 보이지 않게
             if damage as i32 * 12 >= e.max_health {
                 e.hit_at = now;
+                e.hit_side = side;
             }
         }
         if !e.alert {
@@ -558,6 +563,10 @@ impl World {
             } else {
                 self.sound(super::SoundEvent::HitBody);
             }
+            if let Some(v) = self.enemies[i].beast_voice().filter(|_| !blocked) {
+                let at = self.enemies[i].bounds().center();
+                self.sound_at(super::SoundEvent::Nest(v.hit), at);
+            }
         }
         if let Some(el) = applied_status {
             self.sound(super::SoundEvent::StatusApplied(el));
@@ -575,6 +584,7 @@ impl World {
         // 산탄 여러 알이 같은 tick 에 맞아도 처치는 한 번
         if e.health <= 0 && e.died_at.is_none() {
             e.died_at = Some(now);
+            e.fell_back = side == Side::Front;
             let boss = e.boss();
             let xp = e.xp();
             let line = match self.rank {
@@ -583,7 +593,11 @@ impl World {
             };
             self.say(line);
             let body = self.enemies[i].bounds().center();
-            self.sound_at(super::SoundEvent::EnemyDie { boss }, body);
+            let cry = match self.enemies[i].beast_voice().filter(|_| !boss) {
+                Some(v) => super::SoundEvent::Nest(v.die),
+                None => super::SoundEvent::EnemyDie { boss },
+            };
+            self.sound_at(cry, body);
             self.sound(super::SoundEvent::KillConfirm);
             self.earn(xp);
             if let Some(g) = &trigger {

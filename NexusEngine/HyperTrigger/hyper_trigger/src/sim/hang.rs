@@ -54,6 +54,20 @@ fn feet_at(block: &Aabb, normal: Vec3, near: Vec3) -> Vec3 {
     (near + normal * (out - near.dot(normal))).with_z(block.max.z - DROP)
 }
 
+impl super::Player {
+    /// 매달린 채 옆으로 가는 쪽 — 왼쪽 1, 오른쪽 -1, 멈췄으면 0.
+    #[must_use]
+    pub fn shimmy(&self) -> f32 {
+        let along = |h: Hang| (self.pos - self.prev_pos).dot(h.left());
+        let moved = self.parkour.hang.map_or(0.0, along);
+        if moved.abs() > 1e-3 {
+            moved.signum()
+        } else {
+            0.0
+        }
+    }
+}
+
 impl World {
     /// 그 난간에 손을 걸 틈이 있고, 몸이 벽 앞에 늘어질 수 있나.
     fn can_hang(&mut self, feet: Vec3, block: &Aabb, normal: Vec3) -> bool {

@@ -131,6 +131,12 @@ impl Parkour {
         }
     }
 
+    /// 다 오른 뒤 벽에 매달려 있는가 (「벽 붙기」).
+    #[must_use]
+    pub fn gripping(&self) -> bool {
+        self.hold == Some(Hold::Climb) && self.climb_left <= 0.0
+    }
+
     /// 두 손을 다 쓰는 중 — 쏘거나 조준하지 못한다.
     #[must_use]
     pub fn hands_busy(&self) -> bool {

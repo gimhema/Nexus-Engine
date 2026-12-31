@@ -12,7 +12,6 @@
 use super::element::{Hit, Source};
 use super::gear::Pull;
 use super::shots::ImpactKind;
-use super::sound::EnemyFireKind;
 use super::{PLAYER_HALF, SoundEvent, World, move_body, next_f32};
 use crate::spec::Element;
 use nexus_core::Vec3;
@@ -105,8 +104,7 @@ impl World {
         b.share = share;
         let at = e.bounds().center();
         if fresh {
-            // 전용 소리가 올 때까지 칼날 소리 (RESOURCE_REQUIREMENTS S-16)
-            self.sound_at(SoundEvent::EnemyFire(EnemyFireKind::Assassin), at);
+            self.sound_at(SoundEvent::Nest("status_bleed"), at);
         }
     }
 
@@ -130,9 +128,7 @@ impl World {
             ended_at: None,
         };
         self.cue(super::cues::Cue::Dash, [0.95, 0.25, 0.25]);
-        // 전용 소리가 올 때까지 (RESOURCE_REQUIREMENTS S-15)
-        self.sound(SoundEvent::Dodge);
-        self.sound(SoundEvent::EnemyFire(EnemyFireKind::Assassin));
+        self.sound(SoundEvent::Nest("skill_cutting_wind"));
         Ok(())
     }
 

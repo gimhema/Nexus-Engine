@@ -336,6 +336,15 @@ pub struct Stage<'a> {
     plates: Vec<(f32, RenderCommand)>,
 }
 
+/// 화면에 붙어 되풀이하는 그림의 진하기.
+const HELD_ALPHA: f32 = 0.65;
+
+/// 맞힌 표시의 크기 (m) — 멀면 화면에서 너무 작아지지 않게 거리만큼 키운다.
+#[must_use]
+pub fn seen_from(size: f32, distance: f32) -> f32 {
+    size.max(distance * 0.05)
+}
+
 impl<'a> Stage<'a> {
     #[must_use]
     pub fn new(lib: &'a Library, eye: Vec3, right: Vec3, up: Vec3) -> Self {
@@ -460,6 +469,7 @@ impl<'a> Stage<'a> {
 
     /// 화면을 꽉 채우는 그림 — 그림의 비율과 상관없이 화면에 맞춰 늘인다.
     /// 화면 크기만큼 칠하는 값이 드니 부르는 쪽이 수를 줄인다.
+    /// 켜 두는 동안 되풀이하는 것은 [`HELD_ALPHA`] 만큼 옅게 — 오래 보여 시야를 막지 않게.
     pub fn screen(&mut self, name: &str, play: Play, camera: &Camera3d, color: [f32; 3]) -> bool {
         let Some(s) = self.lib.sheets.get(name) else {
             return false;
@@ -471,7 +481,11 @@ impl<'a> Stage<'a> {
         let scale = Vec3::new(height * w as f32 / h.max(1) as f32, height, 1.0);
         let at = self.eye + self.up.cross(self.right) * far;
         let m = Mat4::from_scale_rotation_translation(scale, self.facing(), at);
-        self.put(s.cell(play), m, at, color, 1.0);
+        let alpha = match play {
+            Play::Once(_) => 1.0,
+            Play::Loop(_) => HELD_ALPHA,
+        };
+        self.put(s.cell(play), m, at, color, alpha);
         true
     }
 
@@ -508,6 +522,21 @@ mod tests {
         (state: Idle, row: 0, frames: 6, frame_ms: 40, looping: false),
     ],
 )"#;
+
+    #[test]
+    fn far_marks_grow_and_held_screens_are_faint() {
+        assert_eq!(seen_from(0.5, 4.0), 0.5, "가까우면 제 크기");
+        assert!(seen_from(0.5, 40.0) > 1.5);
+        let lib = library("fx_rage", 2);
+        let cam = Camera3d::default();
+        let alpha = |play| {
+            let mut s = Stage::new(&lib, Vec3::ZERO, Vec3::X, Vec3::Z);
+            s.screen("fx_rage", play, &cam, [1.0; 3]);
+            drawn(s)[0].2
+        };
+        assert_eq!(alpha(Play::Once(0.0)), 1.0);
+        assert_eq!(alpha(Play::Loop(0.0)), HELD_ALPHA);
+    }
 
     fn library(name: &'static str, cells: u32) -> Library {
         let sheet = Sheet {

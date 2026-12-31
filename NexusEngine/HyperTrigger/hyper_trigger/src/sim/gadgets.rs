@@ -87,9 +87,9 @@ impl World {
         }
         self.posts[k].broken = true;
         self.salvage(k);
-        self.reach_out(RECALL_TIME * self.handy());
+        self.reach_out("pick_up", RECALL_TIME * self.handy());
         let at = self.posts[k].pos;
-        self.sound_at(SoundEvent::Nest("module_deploy"), at);
+        self.sound_at(SoundEvent::Nest("gadget_recall"), at);
         true
     }
 
@@ -205,6 +205,7 @@ impl World {
         let Some(k) = self.remote_target() else {
             return false;
         };
+        self.gesture("trigger");
         let g = self.posts[k].gadget;
         if g.is_some_and(|g| g.device == Device::Mine || g.sprung.is_some()) {
             self.blow(k);

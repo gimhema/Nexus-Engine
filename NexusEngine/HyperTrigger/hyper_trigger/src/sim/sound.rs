@@ -117,7 +117,7 @@ pub enum SoundEvent {
     LootDrop(Rarity),
     /// 플레이어 레벨업.
     LevelUp,
-    /// 함선 모듈 — 이름은 `nest::SOUNDS`.
+    /// 이름으로 내는 것 — 함선 모듈은 `nest::SOUNDS`, 도구·액티브·짐승은 `audio.rs` 의 `WAITING`.
     Nest(&'static str),
     /// 황무지 거점 제압 완료.
     CampClear,
@@ -125,6 +125,30 @@ pub enum SoundEvent {
     Victory,
     /// 미션 실패.
     Defeat,
+}
+
+/// 짐승이 내는 소리들의 이름.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Voice {
+    pub attack: &'static str,
+    pub hit: &'static str,
+    pub die: &'static str,
+}
+
+impl super::Enemy {
+    /// 봇과 다른 소리를 내는 적.
+    pub(super) fn beast_voice(&self) -> Option<Voice> {
+        let (attack, hit, die) = match self.model.as_str() {
+            "beast_gnawer" => (
+                "enemy_attack_gnawer",
+                "enemy_hit_gnawer",
+                "enemy_die_gnawer",
+            ),
+            "beast_brute" => ("enemy_attack_brute", "enemy_hit_brute", "enemy_die_brute"),
+            _ => return None,
+        };
+        Some(Voice { attack, hit, die })
+    }
 }
 
 #[cfg(test)]

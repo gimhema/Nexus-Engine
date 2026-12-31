@@ -496,6 +496,9 @@ pub struct Enemy {
     /// 마지막으로 쏜 / 맞은 시각 (월드 시간, 초) — 애니메이션용.
     pub shot_at: f32,
     pub hit_at: f32,
+    /// 그때 맞은 쪽과, 앞에서 맞아 쓰러졌는가 — 몸짓용.
+    pub hit_side: Side,
+    pub fell_back: bool,
     /// 쓰러진 시각.
     pub died_at: Option<f32>,
     /// 이번 tick 에 걸었나.
@@ -536,7 +539,30 @@ pub struct Enemy {
     angry: f32,
 }
 
+/// 몸에서 맞은 쪽.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Front,
+    Left,
+    Right,
+    Back,
+}
+
 impl Enemy {
+    /// `from` 에서 온 것이 몸의 어느 쪽에 닿나.
+    fn side_of(&self, from: Vec3) -> Side {
+        let to = (from - self.pos).truncate();
+        let (s, c) = self.yaw.sin_cos();
+        let (ahead, left) = (to.x * c + to.y * s, to.y * c - to.x * s);
+        if left.abs() > ahead.abs() {
+            if left > 0.0 { Side::Left } else { Side::Right }
+        } else if ahead < 0.0 {
+            Side::Back
+        } else {
+            Side::Front
+        }
+    }
+
     /// 명세대로 세운다. `i` 는 적마다 박자를 어긋나게 하는 번호.
     fn new(e: &EnemySpec, i: usize) -> Self {
         Self {
@@ -563,6 +589,8 @@ impl Enemy {
             model: e.model.clone(),
             shot_at: f32::NEG_INFINITY,
             hit_at: f32::NEG_INFINITY,
+            hit_side: Side::Front,
+            fell_back: false,
             died_at: None,
             moving: false,
             fit: None,
@@ -782,6 +810,7 @@ pub struct World {
     pub spoils: Vec<(String, u32)>,
     /// 일어나고 있는 지역 이벤트와 다음 것까지.
     pub incident: Option<incidents::Live>,
+    pub emptied: Option<incidents::Emptied>,
     calendar: incidents::Calendar,
     /// 만들어 입은 장비와 실드 (`sim/rig.rs`).
     rig: rig::Rig,
@@ -919,6 +948,7 @@ impl World {
             cores: 0,
             spoils: Vec::new(),
             incident: None,
+            emptied: None,
             calendar: incidents::Calendar::default(),
             rig: rig::Rig::default(),
             shield: rig::Shield::default(),
@@ -1988,7 +2018,11 @@ impl World {
                 if e.melee() {
                     // 휘두르기 — 회피 중이면 헛친다
                     let damage = e.might(wounds) as i32;
-                    self.sound_at(SoundEvent::EnemyFire(fire_kind), eye);
+                    let swing = match e.beast_voice() {
+                        Some(v) => SoundEvent::Nest(v.attack),
+                        None => SoundEvent::EnemyFire(fire_kind),
+                    };
+                    self.sound_at(swing, eye);
                     if let Some(k) = post {
                         self.hurt_post(k, damage as f32);
                     } else if fooled.is_none() && self.evading() {

@@ -96,7 +96,7 @@ impl World {
             radius,
             until: self.time + seconds,
         });
-        self.reach_out(0.4);
+        self.reach_out("place", 0.4);
         let p = &mut self.player;
         for (ammo, w) in p.ammo.iter_mut().zip(&self.weapons) {
             *ammo = w.magazine.max(*ammo);
@@ -104,10 +104,17 @@ impl World {
         Ok(())
     }
 
-    /// 왼손을 뻗는다 — `busy` 초 동안 손이 바쁘다.
-    pub(super) fn reach_out(&mut self, busy: f32) {
+    /// 왼손을 뻗는다 — `busy` 초 동안 손이 바쁘다. `clip` 은 손동작의 이름.
+    pub(super) fn reach_out(&mut self, clip: &'static str, busy: f32) {
         self.aid.busy_until = self.time + busy;
-        self.player.using = Some(("interact", self.time));
+        self.player.using = Some((clip, self.time));
+    }
+
+    /// 손을 묶지 않는 짧은 손짓 — 다른 일을 하던 손은 건드리지 않는다.
+    pub(super) fn gesture(&mut self, clip: &'static str) {
+        if !clip.is_empty() && !self.hands_in_use() {
+            self.player.using = Some((clip, self.time));
+        }
     }
 
     /// 앞의 땅에 무언가를 놓을 자리.

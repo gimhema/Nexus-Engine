@@ -380,7 +380,7 @@ impl World {
         let p = &mut self.player;
         p.health = ((p.max_health as f32 * self.perks.defy).round() as i32).max(1);
         self.say(String::from("아직이다 — 버텼다"));
-        self.sound(super::SoundEvent::ShieldBreak);
+        self.sound(super::SoundEvent::Nest("player_shield_break"));
         true
     }
 

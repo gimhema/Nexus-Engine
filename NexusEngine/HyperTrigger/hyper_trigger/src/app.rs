@@ -76,6 +76,7 @@ use crate::render::{self, Meshes};
 use crate::settings::Settings;
 use crate::sim::bosses::BossTable;
 use crate::sim::posts::{Post, PostKind};
+use crate::sim::tools::Device;
 use crate::sim::tools::MOST;
 use crate::sim::{Controls, EYE_HEIGHT, State, World};
 use crate::spec::{Rarity, WeaponSpec};
@@ -1782,6 +1783,8 @@ impl HyperApp {
         };
         let spec = self.level.as_ref().map_or(&project.spec, |l| &l.spec);
         let mut notes = Vec::new();
+        // 「치고 빠지기」 는 도구 없이도 트랩을 남긴다
+        let gadgets = world.has_tools() || world.perks.hit_run.0 > 0.0;
         let names = world
             .enemies
             .iter()
@@ -1814,7 +1817,7 @@ impl HyperApp {
                     .flat_map(|_| [render::INJECTOR, render::AMMO_BOX]),
             )
             .chain(
-                (world.has_tools().then_some(render::TOOL_MODELS))
+                (gadgets.then_some(render::TOOL_MODELS))
                     .into_iter()
                     .flatten(),
             )
@@ -1827,6 +1830,19 @@ impl HyperApp {
             if let Some(note) = self.models.ensure(renderer, &project.dir, name) {
                 notes.push(note);
             }
+        }
+        // 전용 모델 — 없으면 조용히 임시 모습으로
+        let landmarks = (world.place.incidents.iter())
+            .flat_map(|p| p.events.iter().filter_map(|e| e.landmark.as_deref()));
+        let own = gadgets
+            .then_some(render::OWN_GADGETS)
+            .into_iter()
+            .flatten()
+            .chain((world.perks.support.0 > 0.0).then_some(render::OWN_SHELL))
+            .chain((world.place.incidents.is_some()).then_some(render::OWN_CHEST))
+            .chain(landmarks);
+        for name in own {
+            notes.extend(self.models.ensure_own(renderer, &project.dir, name));
         }
         for note in notes {
             self.notify(note, true);
@@ -2700,6 +2716,7 @@ impl HyperApp {
             texture: !self.texture_off,
             volumes: self.settings.volumes(),
             dash_art: self.fx.has("fx_dash"),
+            slots: (self.game_ui.as_ref()).map_or_else(Default::default, GameUi::slots),
             baking: self.baking.is_some(),
             loading,
             maps: self.worlds.as_ref().map(|w| &w.manifest),
@@ -2791,21 +2808,24 @@ impl HyperApp {
         self.sync_loops();
     }
 
-    /// 이어지는 소리 — 종류마다 가장 가까운 것 하나. 함선 안에서는 낮은 울림.
+    /// 이어지는 소리 — 종류마다 가장 가까운 것 하나. 함선 안에서는 낮은 울림. 파일이 없는 것은 조용하다.
     fn sync_loops(&mut self) {
-        let mut loops = [
-            ("harvester_loop", None),
-            ("warp_loop", None),
-            ("module_broken_loop", None),
-            ("ship_hum_loop", None),
-        ];
+        let mut loops = Loops::default();
         let live = self.mode == Some(Mode::Play) && !self.paused();
         if let (true, Some(w), Some(l)) = (live, &self.world, &self.level) {
             let nest = self.arsenal.as_ref().map(|a| &a.nest);
             let table = self.armory.nest.table.as_ref();
             for p in &w.posts {
-                let slot = match p.kind {
-                    _ if p.broken => 2,
+                let key = match p.kind {
+                    PostKind::Gadget => {
+                        let field = (p.gadget)
+                            .is_some_and(|g| g.device == Device::Field && g.sprung.is_some());
+                        if !field || p.broken {
+                            continue;
+                        }
+                        "trap_field_loop"
+                    }
+                    _ if p.broken => "module_broken_loop",
                     PostKind::Harvester => {
                         let digs = nest
                             .zip(table)
@@ -2813,30 +2833,79 @@ impl HyperApp {
                         if !digs {
                             continue;
                         }
-                        0
+                        "harvester_loop"
                     }
-                    PostKind::Warp => 1,
-                    PostKind::Turret | PostKind::Gadget => continue,
+                    PostKind::Warp => "warp_loop",
+                    PostKind::Turret => continue,
                 };
-                // 가까이에서만 — 45m 밖에서는 들리지 않는다
-                let at = p.pos + Vec3::Z;
-                let near = 1.0 - w.player.eye().distance(at) / 45.0;
-                let Some((a, b)) = crate::sim::sound::hear(w.player.eye(), w.player.yaw, at)
-                    .filter(|_| near > 0.0)
-                else {
-                    continue;
-                };
-                let gain = (a * near, b * near);
-                let louder = |old: (f32, f32)| gain.0 + gain.1 > old.0 + old.1;
-                if loops[slot].1.is_none_or(louder) {
-                    loops[slot].1 = Some(gain);
-                }
+                loops.near(w, key, p.pos + Vec3::Z);
+            }
+            for (a, b) in w.fences() {
+                loops.near(w, "fence_loop", a.lerp(b, 0.5));
             }
             if w.place.peaceful && table.is_some() {
-                loops[3].1 = Some((1.0, 1.0));
+                loops.mine("ship_hum_loop");
+            }
+            if w.last_stand().is_some() {
+                loops.mine("last_stand_loop");
+            }
+            if w.player.hovering {
+                loops.mine("move_hover_loop");
+            }
+            if w.player.grapple.is_some() && w.player.grapple_fly <= 0.0 {
+                loops.mine("grapple_reel_loop");
             }
         }
-        self.sound.set_loops(&loops);
+        self.sound.set_loops(&loops.0);
+    }
+}
+
+/// 이어지는 소리의 이름과 지금 크기 — 크기가 없으면 멈춘다.
+struct Loops([(&'static str, Option<(f32, f32)>); 9]);
+
+impl Default for Loops {
+    fn default() -> Self {
+        Self(
+            [
+                "harvester_loop",
+                "warp_loop",
+                "module_broken_loop",
+                "ship_hum_loop",
+                "trap_field_loop",
+                "fence_loop",
+                "last_stand_loop",
+                "move_hover_loop",
+                "grapple_reel_loop",
+            ]
+            .map(|key| (key, None)),
+        )
+    }
+}
+
+impl Loops {
+    fn set(&mut self, key: &str, gain: (f32, f32)) {
+        let louder = |old: (f32, f32)| gain.0 + gain.1 > old.0 + old.1;
+        if let Some(slot) = self.0.iter_mut().find(|l| l.0 == key)
+            && slot.1.is_none_or(louder)
+        {
+            slot.1 = Some(gain);
+        }
+    }
+
+    /// 내게서 나는 소리.
+    fn mine(&mut self, key: &str) {
+        self.set(key, (1.0, 1.0));
+    }
+
+    /// `at` 에서 나는 소리 — 45m 밖에서는 들리지 않는다.
+    fn near(&mut self, w: &World, key: &str, at: Vec3) {
+        let eye = w.player.eye();
+        let near = 1.0 - eye.distance(at) / 45.0;
+        if near > 0.0
+            && let Some((a, b)) = crate::sim::sound::hear(eye, w.player.yaw, at)
+        {
+            self.set(key, (a * near, b * near));
+        }
     }
 }
 
@@ -2852,6 +2921,8 @@ struct UiView<'a> {
     hud: Option<f32>,
     /// 돌진의 그림이 있는가.
     dash_art: bool,
+    /// 부품으로 그리는 전투 화면의 칸.
+    slots: crate::slots::Drawn,
     /// 라이팅을 굽는 중인가.
     baking: bool,
     /// 맵이 준비되지 않아 게임이 기다리는 중인가.
@@ -3146,7 +3217,18 @@ fn draw_signals(
     };
     let unit = rect.height() / 900.0;
     let ink = egui::Stroke::new(4.0 * unit, egui::Color32::from_black_alpha(170));
+    // 그림은 32px, 1080p 기준
+    let art = |at: egui::Pos2, name: &str, size: f32| {
+        let place = egui::Rect::from_center_size(
+            at,
+            egui::Vec2::splat(32.0 * size * rect.height() / 1080.0),
+        );
+        paint_picture(painter, place, name, 1.0)
+    };
     for at in w.scouted().into_iter().filter_map(on_screen) {
+        if art(at, "mark_scout", 1.0) {
+            continue;
+        }
         let r = 9.0 * unit;
         let points = [(0.0, -r), (r, 0.0), (0.0, r), (-r, 0.0)].map(|(x, y)| at + egui::vec2(x, y));
         let color = egui::Color32::from_rgb(120, 230, 255);
@@ -3156,6 +3238,9 @@ fn draw_signals(
     }
     for (at, aimed) in w.remote_marks() {
         let Some(at) = on_screen(at) else { continue };
+        if art(at, "mark_trap", if aimed { 1.4 } else { 1.0 }) {
+            continue;
+        }
         let r = if aimed { 11.0 } else { 7.0 } * unit;
         let color = egui::Color32::from_rgb(255, if aimed { 220 } else { 130 }, 50);
         for stroke in [ink, egui::Stroke::new(2.0 * unit, color)] {
@@ -3164,6 +3249,9 @@ fn draw_signals(
         painter.circle_filled(at, 2.5 * unit, color);
     }
     for at in w.weak_spots().into_iter().filter_map(on_screen) {
+        if art(at, "mark_weak", 1.0) {
+            continue;
+        }
         let color = egui::Color32::from_rgb(255, 90, 60);
         for stroke in [ink, egui::Stroke::new(2.0 * unit, color)] {
             painter.circle_stroke(at, 11.0 * unit, stroke);
@@ -3296,7 +3384,7 @@ fn draw_compass(ui: &egui::Ui, view: egui::Rect, strip: [f32; 4], marks: &[Mark]
             snap(rect.center().y - size * 0.5),
         );
         let place = egui::Rect::from_min_size(corner, egui::Vec2::splat(size));
-        draw_mark(ui.ctx(), &painter, place, m.picture, alpha);
+        draw_mark(&painter, place, m.picture, alpha);
     }
     let corner = egui::pos2(rect.right() + 10.0 * k, rect.center().y);
     ui.painter_at(view).text(
@@ -3309,15 +3397,9 @@ fn draw_compass(ui: &egui::Ui, view: egui::Rect, strip: [f32; 4], marks: &[Mark]
 }
 
 /// 나침반·지도의 표시 하나 — 그림이 없는 것(이벤트·길잡이)은 도형으로.
-fn draw_mark(ctx: &egui::Context, painter: &egui::Painter, at: egui::Rect, name: &str, alpha: f32) {
+fn draw_mark(painter: &egui::Painter, at: egui::Rect, name: &str, alpha: f32) {
     let a = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
-    if let Some(art) = small_picture(ctx, name) {
-        painter.image(
-            art.id(),
-            at,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            egui::Color32::from_white_alpha(a),
-        );
+    if paint_picture(painter, at, name, alpha) {
         return;
     }
     let (c, r) = (at.center(), at.width() * 0.42);
@@ -3372,7 +3454,6 @@ fn draw_map(
         // 밝은 땅에서도 보이게 바탕을 깐다
         painter.circle_filled(c, 14.0 * k, egui::Color32::from_black_alpha(120));
         draw_mark(
-            ui.ctx(),
             &painter,
             place,
             m.picture,
@@ -3418,13 +3499,28 @@ fn draw_map(
     }));
 }
 
-/// 게임 UI 의 내장 그림을 egui 에 한 번만 올린다.
+/// 이름의 그림이 있으면 `at` 에 그리고 `true`.
+fn paint_picture(painter: &egui::Painter, at: egui::Rect, name: &str, alpha: f32) -> bool {
+    let Some(art) = small_picture(painter.ctx(), name) else {
+        return false;
+    };
+    let whole = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+    let tint = egui::Color32::from_white_alpha((alpha.clamp(0.0, 1.0) * 255.0) as u8);
+    painter.image(art.id(), at, whole, tint);
+    true
+}
+
+/// 게임 UI 의 그림을 egui 에 한 번만 올린다.
 fn small_picture(ctx: &egui::Context, name: &str) -> Option<egui::TextureHandle> {
-    let id = egui::Id::new(("game_picture", name));
+    if !game_ui::has_image(name) {
+        return None;
+    }
+    // 화면을 다시 읽으면(F6) 그림도 새로 올린다
+    let id = egui::Id::new(("game_picture", name, game_ui::pictures_read()));
     if let Some(art) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return Some(art);
     }
-    let img = nexus_assets::Image::decode_png(game_ui::picture_bytes(name)?).ok()?;
+    let img = nexus_assets::Image::decode_png(&game_ui::picture_bytes(name)?).ok()?;
     let size = [img.width() as usize, img.height() as usize];
     let pixels = egui::ColorImage::from_rgba_unmultiplied(size, img.pixels());
     let art = ctx.load_texture(name, pixels, egui::TextureOptions::NEAREST);
@@ -3588,7 +3684,19 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
             egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 220, 255)),
         );
     }
-    if let Some(t) = w.tool().filter(|_| !w.place.peaceful) {
+    // 부품이 와 있는 칸은 게임 UI 가 그린다 (`slots.rs`)
+    // 칸의 그림이 있으면 글자 앞에 놓고 그만큼 비킨다
+    let slot_art = |back: egui::Rect, names: &[&str], ready: bool| {
+        let side = back.height();
+        let at = egui::Rect::from_min_size(back.min, egui::Vec2::splat(side));
+        let name = crate::slots::art(names);
+        if name != "blank" && paint_picture(&painter, at, name, if ready { 1.0 } else { 0.45 }) {
+            side
+        } else {
+            0.0
+        }
+    };
+    if let Some(t) = w.tool().filter(|_| !w.place.peaceful && !v.slots.tool) {
         // 도구 — 액티브 칸 위에. 쓰는 만큼의 잡동사니가 없으면 흐리다
         let size = egui::vec2(220.0, 30.0) * px;
         let min = rect.left_bottom() + egui::vec2(20.0, -340.0) * px;
@@ -3609,8 +3717,10 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         let placed = t
             .placed
             .map_or_else(String::new, |n| format!("  {n}/{MOST}"));
+        let icons = [format!("mode_{}", t.mode_id), format!("tool_{}", t.id)];
+        let aside = slot_art(back, &icons.each_ref().map(String::as_str), ready);
         label(
-            back.left_center() + egui::vec2(8.0, -1.0) * px,
+            back.left_center() + egui::vec2(8.0, -1.0) * px + egui::vec2(aside, 0.0),
             egui::Align2::LEFT_CENTER,
             &format!("X  {name}{placed}"),
             14.0 * px,
@@ -3633,8 +3743,16 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         let next = t
             .next
             .map_or_else(String::new, |n| format!("   길게 X  {n}"));
+        let mut at = back.right_center() + egui::vec2(10.0, 0.0) * px;
+        let place = egui::Rect::from_center_size(
+            at + egui::vec2(9.0, 0.0) * px,
+            egui::Vec2::splat(18.0 * px),
+        );
+        if paint_picture(&painter, place, "res_junk", 1.0) {
+            at.x += 22.0 * px;
+        }
         label(
-            back.right_center() + egui::vec2(10.0, 0.0) * px,
+            at,
             egui::Align2::LEFT_CENTER,
             &format!("잡동사니 {}/{}{next}", t.junk, t.junk_most),
             12.0 * px,
@@ -3660,7 +3778,18 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
             painter.line_segment([c + dir * near, c + dir * r], stroke);
         }
     }
-    if let Some((now, next)) = w.skills().filter(|_| !w.place.peaceful) {
+    let bonus = w.bonus_shield();
+    if bonus > 0.0 && !w.place.peaceful {
+        // 액티브 칸 바로 위 왼쪽
+        label(
+            rect.left_bottom() + egui::vec2(22.0, -288.0) * px,
+            egui::Align2::LEFT_BOTTOM,
+            &format!("보너스 실드 {bonus:.0}"),
+            13.0 * px,
+            egui::Color32::from_rgb(120, 220, 255),
+        );
+    }
+    if let Some((now, next)) = w.skills().filter(|_| !w.place.peaceful && !v.slots.skill) {
         // 액티브 — 비서가 하는 일(아래 236) 위에. 고른 것은 크게, 다음 것은 작게
         let size = egui::vec2(220.0, 36.0) * px;
         let min = rect.left_bottom() + egui::vec2(20.0, -284.0) * px;
@@ -3681,8 +3810,9 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
             color,
         );
         let ready = now.wait <= 0.0 || now.on.is_some();
+        let aside = slot_art(back, &[&format!("skill_{}", now.art)], ready);
         label(
-            back.left_center() + egui::vec2(8.0, -1.0) * px,
+            back.left_center() + egui::vec2(8.0, -1.0) * px + egui::vec2(aside, 0.0),
             egui::Align2::LEFT_CENTER,
             &format!("Q  {}", now.name),
             15.0 * px,
@@ -3709,16 +3839,6 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
                 &format!("V  {}{wait}", next.name),
                 12.0 * px,
                 if next.wait > 0.0 { grey } else { text },
-            );
-        }
-        let bonus = w.bonus_shield();
-        if bonus > 0.0 {
-            label(
-                back.left_top() + egui::vec2(2.0, -4.0) * px,
-                egui::Align2::LEFT_BOTTOM,
-                &format!("보너스 실드 {bonus:.0}"),
-                13.0 * px,
-                egui::Color32::from_rgb(120, 220, 255),
             );
         }
     }
@@ -3765,7 +3885,7 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         if let Some((element, n)) = w.bonus_shots() {
             next.push(format!("{} 탄 {n}", element.label()));
         }
-        if !next.is_empty() && !w.place.peaceful {
+        if !next.is_empty() && !w.place.peaceful && !v.slots.next {
             label(
                 rect.center() + egui::vec2(0.0, 60.0) * px,
                 egui::Align2::CENTER_CENTER,
@@ -5086,6 +5206,7 @@ mod tests {
                 volumes: (0.75, 0.45),
                 texture: true,
                 dash_art: false,
+                slots: crate::slots::Drawn::default(),
                 threats: true,
                 view_proj: nexus_core::Mat4::IDENTITY,
                 compass: None,

@@ -17,6 +17,8 @@ use nexus_assets::Model;
 use nexus_core::{Mat4, Quat, Vec3};
 use nexus_render::{MeshDesc, MeshId, Renderer, TextureId};
 
+use crate::sim::Side;
+
 /// 올라간 모델 하나.
 #[derive(Debug)]
 pub struct LoadedModel {
@@ -176,11 +178,20 @@ pub struct AnimInput<'a> {
     pub strafe: f32,
     /// 보스전의 틀이 시키는 클립과 흐른 시간 (`sim/bosses.rs`).
     pub act: Option<(&'a str, f32)>,
+    /// 갈고리에 끌려오는 중 · 기절한 중.
+    pub dragged: bool,
+    pub stunned: bool,
+    /// 밀려나기 시작한 때 · 해킹당한 때.
+    pub knocked_at: Option<f32>,
+    pub hacked_at: Option<f32>,
+    /// 마지막으로 맞은 쪽과, 앞에서 맞아 쓰러졌는가.
+    pub hit_side: Side,
+    pub fell_back: bool,
 }
 
 /// 지금 재생할 `(클립, 시각)`. `duration` 은 그 이름의 클립 길이(없으면 `None`).
 ///
-/// 우선순위: 사망(마지막 자세에서 멈춤) → 보스의 공격 → 피격 → 발견 → 탄창 교체 → 옆걸음(총을 겨눈 채라 쏘는 중에도) → 공격 → 쫓기(run, 없으면 charge) → 걷기 → 대기. 없는 클립은 건너뛴다 —
+/// 우선순위: 사망(마지막 자세에서 멈춤) → 보스의 공격 → 끌려옴 · 밀려남 · 기절 · 해킹 → 피격(맞은 쪽) → 발견 → 탄창 교체 → 옆걸음(총을 겨눈 채라 쏘는 중에도) → 공격 → 쫓기(run, 없으면 charge) → 걷기 → 대기. 없는 클립은 건너뛴다 —
 /// 사망 클립이 없으면 대기의 첫 자세로 멈춘다.
 #[must_use]
 pub fn choose_clip<'a>(
@@ -197,8 +208,13 @@ pub fn choose_clip<'a>(
         Some((Some(name), (a.now + a.phase).rem_euclid(d)))
     };
     if let Some(died) = a.died_at {
-        return match duration("die") {
-            Some(d) => (Some("die"), (a.now - died).clamp(0.0, d)),
+        let name = if a.fell_back && duration("die_back").is_some() {
+            "die_back"
+        } else {
+            "die"
+        };
+        return match duration(name) {
+            Some(d) => (Some(name), (a.now - died).clamp(0.0, d)),
             None => (duration("idle").map(|_| "idle"), 0.0),
         };
     }
@@ -216,7 +232,24 @@ pub fn choose_clip<'a>(
             (d * (1.0 - left / crate::sim::ENEMY_RELOAD)).clamp(0.0, d),
         ))
     };
-    once("hit", a.hit_at)
+    // 제 뜻대로 움직이지 못하는 동안
+    let helpless = || {
+        let begun = |name: &'static str, at: Option<f32>| at.and_then(|at| once(name, at));
+        let held = |name: &'static str, on: bool| on.then(|| looped(name)).flatten();
+        held("dragged", a.dragged)
+            .or_else(|| begun("knockback", a.knocked_at))
+            .or_else(|| held("stunned", a.stunned))
+            .or_else(|| begun("hacked", a.hacked_at))
+    };
+    let hit = match a.hit_side {
+        Side::Left => "hit_left",
+        Side::Right => "hit_right",
+        Side::Back => "hit_back",
+        Side::Front => "hit",
+    };
+    let hit = if duration(hit).is_some() { hit } else { "hit" };
+    helpless()
+        .or_else(|| once(hit, a.hit_at))
         .or_else(|| once("alert", a.alerted_at))
         .or_else(reloading)
         .or_else(|| {
@@ -277,9 +310,32 @@ impl ModelLibrary {
         note
     }
 
+    /// 전용 모델을 올린다 — 파일이 아직 없으면 말없이 넘어가고, 그리는 쪽이 임시 모습을 쓴다.
+    pub fn ensure_own(
+        &mut self,
+        renderer: &mut dyn Renderer,
+        project: &Path,
+        name: &str,
+    ) -> Option<String> {
+        if self.models.contains_key(name) {
+            return None;
+        }
+        if or_stand_in(project, name, "").is_empty() {
+            self.models.insert(name.to_owned(), None);
+            return None;
+        }
+        self.ensure(renderer, project, name)
+    }
+
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&LoadedModel> {
         self.models.get(name).and_then(Option::as_ref)
+    }
+
+    /// 이름들 가운데 올라가 있는 첫째.
+    #[must_use]
+    pub fn first(&self, names: &[&str]) -> Option<&LoadedModel> {
+        names.iter().find_map(|n| self.get(n))
     }
 }
 
@@ -296,7 +352,11 @@ pub fn or_stand_in<'a>(project: &Path, name: &'a str, stand_in: &'a str) -> &'a 
 /// 생성 요청에 적는 소품 모델 이름들 — 엔진 모델 폴더의 `.glb` 중 캐릭터·무기·바닥 타일이 아닌 것.
 #[must_use]
 pub fn prop_catalog() -> Vec<String> {
-    const NOT_PROPS: [&str; 15] = [
+    const NOT_PROPS: [&str; 19] = [
+        "gadget_",
+        "event_",
+        "support_",
+        "companion_",
         "module_",
         "node_",
         "nest_",
@@ -387,11 +447,13 @@ fn upload(renderer: &mut dyn Renderer, path: &Path) -> Result<LoadedModel, Strin
     // 조준경 렌즈·유리 — 재질 이름에 `lens`·`glass` 가 들어가면 비쳐 보이게 (정조준 때 렌즈 너머가 보이도록)
     for (part, src) in parts.iter_mut().zip(&model.parts) {
         let name = src.name.to_ascii_lowercase();
-        // 탄의 빛나는 부분은 명세의 탄 색으로 물든다 (`DrawMesh::dye`)
-        if name.contains("glow") && file_name.starts_with("projectile_") {
+        // 탄·도구의 빛나는 부분은 그 색으로 물든다 (`DrawMesh::dye`)
+        let shot = file_name.starts_with("projectile_");
+        let dyes = shot || file_name.starts_with("gadget_") || file_name.starts_with("support_");
+        if name.contains("glow") && dyes {
             part.dyed = true;
             // 에너지 껍질은 비쳐서 안쪽 알맹이가 보인다
-            if name.contains("shell") {
+            if shot && name.contains("shell") {
                 part.alpha = nexus_render::MeshAlpha::Blend { order: 1 };
                 part.color[3] = 0.45;
             }
@@ -474,6 +536,12 @@ mod tests {
             chasing: false,
             strafe: 0.0,
             act: None,
+            dragged: false,
+            stunned: false,
+            knocked_at: None,
+            hacked_at: None,
+            hit_side: Side::Front,
+            fell_back: false,
         }
     }
 
@@ -511,6 +579,78 @@ mod tests {
             ..shooting
         };
         assert_eq!(choose_clip(&clips, later).0, Some("walk"));
+    }
+
+    /// 새 클립은 모델에 있을 때만 — 없으면 하던 대로.
+    #[test]
+    fn new_enemy_clips_play_only_when_the_model_has_them() {
+        let all = |_: &str| Some(1.0);
+        let hurt = AnimInput {
+            hit_at: 9.9,
+            ..input()
+        };
+        let cases = [
+            (
+                AnimInput {
+                    dragged: true,
+                    ..hurt
+                },
+                "dragged",
+            ),
+            (
+                AnimInput {
+                    knocked_at: Some(9.9),
+                    ..hurt
+                },
+                "knockback",
+            ),
+            (
+                AnimInput {
+                    stunned: true,
+                    ..hurt
+                },
+                "stunned",
+            ),
+            (
+                AnimInput {
+                    hacked_at: Some(9.9),
+                    ..hurt
+                },
+                "hacked",
+            ),
+            (
+                AnimInput {
+                    hit_side: Side::Left,
+                    ..hurt
+                },
+                "hit_left",
+            ),
+            (
+                AnimInput {
+                    hit_side: Side::Right,
+                    ..hurt
+                },
+                "hit_right",
+            ),
+            (
+                AnimInput {
+                    hit_side: Side::Back,
+                    ..hurt
+                },
+                "hit_back",
+            ),
+        ];
+        for (a, name) in cases {
+            assert_eq!(choose_clip(&all, a).0, Some(name));
+            assert_eq!(choose_clip(&clips, a).0, Some("hit"), "{name}");
+        }
+        let dead = AnimInput {
+            died_at: Some(9.0),
+            fell_back: true,
+            ..input()
+        };
+        assert_eq!(choose_clip(&all, dead).0, Some("die_back"));
+        assert_eq!(choose_clip(&clips, dead).0, Some("die"));
     }
 
     #[test]

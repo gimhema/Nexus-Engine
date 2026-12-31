@@ -825,7 +825,7 @@ mod tests {
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
             // 날아가는 탄은 원점이 한가운데
-            let held = ["fps_", "weapon_", "projectile_"]
+            let held = ["fps_", "weapon_", "projectile_", "support_"]
                 .iter()
                 .any(|p| name.starts_with(p));
             assert!(
@@ -834,8 +834,9 @@ mod tests {
                 path.display(),
                 m.min.z
             );
-            // 캐릭터(애니메이션이 있는 모델)는 사람 키 — 1인칭 손은 빼고
-            if !held && m.animations.iter().any(|a| a == "idle") {
+            // 캐릭터(애니메이션이 있는 모델)는 사람 키 — 1인칭 손과, 납작한 트랩·커다란 착륙선은 빼고
+            let thing = name.starts_with("gadget_") || name.starts_with("event_");
+            if !held && !thing && m.animations.iter().any(|a| a == "idle") {
                 let h = m.height();
                 assert!(h > 0.5 && h < 3.0, "{}: 키 {h}", path.display());
             }

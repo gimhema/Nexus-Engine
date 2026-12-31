@@ -309,6 +309,13 @@ impl Armory {
             row([
                 ("id", int(i + 1)),
                 ("name", text(name.map_or(t.id, |x| &x.name))),
+                (
+                    "icon",
+                    image(crate::slots::art(&[
+                        &format!("mode_{}", mode.id),
+                        &format!("tool_{}", t.id),
+                    ])),
+                ),
                 ("mode", text(if own.is_some() { mode.label } else { "" })),
                 (
                     "text",

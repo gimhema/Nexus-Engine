@@ -227,7 +227,7 @@ impl World {
         p.air_jumps = p.moves.air_jumps;
         p.jumped_at = now;
         self.forget_fall();
-        self.sound(super::SoundEvent::Jump);
+        self.sound(super::SoundEvent::Nest("stomp"));
         self.add_impact(at, Vec3::Z, super::shots::ImpactKind::Enemy);
         let rested = self
             .agility
@@ -291,6 +291,14 @@ impl World {
     /// 내가 끌려가는 대신 적을 끌어오는 중인가.
     pub(super) fn reeling(&self) -> bool {
         self.player.grapple.is_some() && self.agility.hook.is_some_and(|h| h.small)
+    }
+
+    /// `i` 번 적이 갈고리에 끌려오는 중인가.
+    #[must_use]
+    pub fn dragged(&self, i: usize) -> bool {
+        self.player.grapple_fly <= 0.0
+            && self.reeling()
+            && self.agility.hook.is_some_and(|h| h.enemy == i)
     }
 
     /// 걸린 적을 따라가고, 박히면 작은 적은 끌어오고 큰 적은 약점을 연다.

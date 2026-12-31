@@ -197,6 +197,28 @@ pub(super) enum Fuse {
     Shell,
 }
 
+impl Fuse {
+    /// 던진 수류탄의 모델 — 전용 파일이 오면 쓴다. 포탑의 유탄은 제 모델 그대로.
+    fn model(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Frag | Self::Shard => "gadget_grenade",
+            Self::Cluster => "gadget_grenade_split",
+            Self::Bouncy => "gadget_grenade_bounce",
+            Self::Sticky => "gadget_grenade_sticky",
+            Self::Buster => "gadget_grenade_buster",
+            Self::Shell => return None,
+        })
+    }
+}
+
+impl Projectile {
+    /// 손으로 던진 수류탄이면 그 모델의 이름.
+    #[must_use]
+    pub fn grenade(&self) -> Option<&'static str> {
+        self.bomb.and_then(|b| b.fuse.model())
+    }
+}
+
 /// 던진 것에 실린 성질.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Bomb {
@@ -224,6 +246,17 @@ impl Stuck {
     #[must_use]
     pub fn color(&self) -> [f32; 3] {
         self.p.shot.color
+    }
+
+    /// 붙은 면의 바깥쪽과 모델의 이름.
+    #[must_use]
+    pub fn normal(&self) -> Vec3 {
+        self.normal
+    }
+
+    #[must_use]
+    pub fn grenade(&self) -> Option<&'static str> {
+        self.p.grenade()
     }
 
     #[must_use]
@@ -313,6 +346,9 @@ pub(super) struct Kit {
 /// 전투 화면에 보일 것.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolView {
+    /// 도구와 고른 종류 — 그림의 이름.
+    pub id: &'static str,
+    pub mode_id: &'static str,
     pub name: String,
     /// 기본이 아닌 종류의 이름.
     pub mode: Option<&'static str>,
@@ -373,6 +409,8 @@ impl World {
         };
         let next = &k.slots[(k.at + 1) % k.slots.len()];
         Some(ToolView {
+            id: l.tool.id,
+            mode_id: l.tool.modes[l.mode].id,
             name: l.name.clone(),
             mode: (l.mode > 0).then(|| l.tool.modes[l.mode].label),
             wait,
@@ -402,7 +440,11 @@ impl World {
     }
 
     pub(super) fn gain_junk(&mut self, n: f32) {
+        let before = self.junk();
         self.kit.junk = (self.kit.junk + n).min(self.perks.junk.1);
+        if self.junk() > before {
+            self.sound(SoundEvent::Nest("junk_gain"));
+        }
     }
 
     /// 지닐 수 있는 잡동사니.
@@ -473,11 +515,12 @@ impl World {
             self.kit.ready.retain(|r| r.0 != id);
             self.kit.ready.push((id, self.time + l.wait()));
         }
-        self.reach_out(if l.cost() > 0 {
-            0.4 * self.handy()
+        // 던지는 것은 바로 나가고, 세우는 것은 몸을 굽힌다
+        if l.cost() > 0 {
+            self.reach_out("place", 0.4 * self.handy());
         } else {
-            0.4
-        });
+            self.reach_out("throw", 0.4);
+        }
         true
     }
 
@@ -499,9 +542,7 @@ impl World {
             element: self.kit.element,
         };
         self.toss((from, hand), dir * THROW, (damage, radius), bounces, bomb);
-        self.sound(SoundEvent::WeaponFire(String::from(
-            "weapon_grenade_launcher",
-        )));
+        self.sound(SoundEvent::Nest("gadget_throw"));
     }
 
     fn toss(
@@ -561,7 +602,14 @@ impl World {
             until: now + fuse,
             drill: now + DRILL_STEP,
         });
-        self.sound_at(SoundEvent::GrenadeBounce, at);
+        self.sound_at(
+            if bomb.fuse == Fuse::Sticky {
+                SoundEvent::Nest("sticky_stick")
+            } else {
+                SoundEvent::GrenadeBounce
+            },
+            at,
+        );
         true
     }
 
@@ -699,7 +747,7 @@ impl World {
         });
         self.posts.push(post);
         self.paths.clear();
-        self.sound_at(SoundEvent::Nest("module_deploy"), pos);
+        self.sound_at(SoundEvent::Nest("gadget_place"), pos);
     }
 
     /// 트랩의 한 tick.
@@ -783,8 +831,9 @@ impl World {
             g.until = now + FIELD_TIME;
         }
         let g = *g;
-        self.sound_at(SoundEvent::Nest("turret_spot"), at);
+        self.sound_at(SoundEvent::Nest("trap_trip"), at);
         if g.device == Device::Bind {
+            self.sound_at(SoundEvent::Nest("trap_bind"), at);
             self.add_impact(at + Vec3::Z * 0.2, Vec3::Z, ImpactKind::Bind(g.radius));
             for i in self.trap_foes(k, g.radius) {
                 self.enemies[i].bind(now);

@@ -66,6 +66,8 @@ pub struct Skill {
     pub lasts: bool,
     /// 켜 둔 동안 화면에 붙는 신호와 그 색.
     look: Option<(Cue, [f32; 3])>,
+    /// 쓰는 순간의 손짓 — 손 모델에 그 클립이 없으면 아무것도 하지 않는다.
+    hand: &'static str,
     /// 쓴다. 쓸 수 없으면 까닭을 돌려주고 대기 시간도 돌지 않는다.
     start: Start,
     /// 켜 둔 동안의 강화.
@@ -80,6 +82,7 @@ const PLAIN: Skill = Skill {
     values: &[],
     lasts: false,
     look: None,
+    hand: "cast",
     start: |_, _| Ok(()),
     boost: |_, _| {},
     event: |_, _, _| {},
@@ -154,6 +157,7 @@ pub static SKILLS: &[Skill] = &[
     },
     Skill {
         id: "mag_dump",
+        hand: "rapid_fire",
         values: &["share"],
         start: |w, v| w.dump_magazine(v[0]),
         ..PLAIN
@@ -218,12 +222,14 @@ pub static SKILLS: &[Skill] = &[
     },
     Skill {
         id: "cutting_wind",
+        hand: "dash",
         values: &["range", "damage", "crit", "power"],
         start: |w, v| w.rush([v[0], v[1], v[2], v[3]]),
         ..PLAIN
     },
     Skill {
         id: "blink",
+        hand: "dash",
         values: &["range"],
         start: |w, v| w.blink(v[0]),
         ..PLAIN
@@ -292,6 +298,7 @@ pub static SKILLS: &[Skill] = &[
     },
     Skill {
         id: "empty_pouch",
+        hand: "trigger",
         values: &["damage", "radius"],
         start: |w, v| w.turn_out(v[0], v[1]),
         ..PLAIN
@@ -344,6 +351,8 @@ impl Boost {
 #[derive(Clone, Debug)]
 pub struct Loaded {
     pub skill: &'static Skill,
+    /// 표의 특전 이름 — 그림을 찾는다.
+    pub art: String,
     pub name: String,
     pub wait: f32,
     pub seconds: f32,
@@ -382,6 +391,8 @@ pub(super) struct Actives {
 /// 전투 화면에 보일 칸 하나.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkillView {
+    /// 그림의 이름 (`skill_<art>`).
+    pub art: String,
     pub name: String,
     /// 다시 쓰기까지 남은 시간 (초)과 그 비율.
     pub wait: f32,
@@ -409,6 +420,7 @@ impl World {
             let wait = self.skill_wait(l.skill.id);
             let on = a.on.filter(|r| r.skill.id == l.skill.id);
             SkillView {
+                art: l.art.clone(),
                 name: l.name.clone(),
                 wait,
                 wait_ratio: (wait / l.wait.max(0.01)).min(1.0),
@@ -464,6 +476,16 @@ impl World {
         }
         if a.on.is_some_and(|r| now >= r.until) {
             self.end_skill();
+            self.sound(SoundEvent::Nest("skill_end"));
+        }
+        let a = &mut self.actives;
+        // 대기가 막 끝난 것 — 장착한 것만 알린다
+        let done = |r: &(&str, f32)| now >= r.1;
+        let slotted = |id: &str| a.slots.iter().any(|l| l.skill.id == id);
+        let rested = a.ready.iter().any(|r| done(r) && slotted(r.0));
+        a.ready.retain(|r| !done(r));
+        if rested {
+            self.sound(SoundEvent::Nest("skill_ready"));
         }
         let a = &mut self.actives;
         if !c.pick_skill {
@@ -511,6 +533,7 @@ impl World {
             self.sound(SoundEvent::DryFire);
             return false;
         }
+        self.gesture(l.skill.hand);
         let now = self.time;
         self.actives.ready.retain(|r| r.0 != id);
         self.actives.ready.push((id, now + l.wait));
@@ -524,7 +547,7 @@ impl World {
                 count: 0.0,
                 renewed: 0.0,
             });
-            self.sound(SoundEvent::Nest("companion_buff"));
+            self.sound(SoundEvent::Nest("skill_cast"));
         }
         true
     }
@@ -595,6 +618,7 @@ impl World {
         let until = now + self.actives.slots[self.actives.at].seconds;
         let at = self.player.pos + Vec3::Z * 0.2;
         self.add_impact(at, Vec3::Z, ImpactKind::Quake(radius));
+        self.sound(SoundEvent::Nest("skill_taunt"));
         for i in self.near_enemies(at, radius, &[], u32::MAX) {
             let e = &mut self.enemies[i];
             if !e.alert {
@@ -670,7 +694,7 @@ impl World {
         p.prev_pos = at; // 화면이 그 사이를 미끄러지지 않게
         p.vel.z = p.vel.z.max(0.0);
         self.cue(Cue::Dash, [0.4, 0.8, 1.0]);
-        self.sound(SoundEvent::Dodge);
+        self.sound(SoundEvent::Nest("skill_blink"));
         Ok(())
     }
 
@@ -695,7 +719,7 @@ impl World {
         p.vel = Vec3::ZERO;
         p.health = health.clamp(1, p.max_health);
         self.cue(Cue::Rewind, [0.6, 0.75, 1.0]);
-        self.sound(SoundEvent::Dodge);
+        self.sound(SoundEvent::Nest("skill_rewind"));
         Ok(())
     }
 
@@ -780,7 +804,8 @@ impl World {
 
     /// 조준한 기계 적을 아군으로 — 보스는 느려진다.
     fn hack(&mut self, seconds: f32, range: f32) -> Result<(), &'static str> {
-        let until = self.time + seconds;
+        let now = self.time;
+        let until = now + seconds;
         let Some(i) = self.aimed_enemy(range) else {
             return Err("적을 조준한다");
         };
@@ -792,11 +817,12 @@ impl World {
             e.daze(until);
         } else {
             e.afflict.turned_until = until;
+            e.afflict.hacked_at = Some(now);
             e.sight_timer = 0.0;
         }
         let at = e.bounds().center();
         self.add_impact(at, Vec3::Z, ImpactKind::Emp(1.5));
-        self.sound_at(SoundEvent::Nest("companion_buff"), at);
+        self.sound_at(SoundEvent::Nest("skill_hack"), at);
         Ok(())
     }
 

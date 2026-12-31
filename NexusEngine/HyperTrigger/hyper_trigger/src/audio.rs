@@ -101,22 +101,26 @@ impl SoundBank {
         self.play_at(key, (1.0, 1.0));
     }
 
-    /// 함선 쪽 소리 — 파일이 아직 없으면 `nest::SOUNDS` 의 비슷한 것.
-    fn stand_in(&mut self, key: &'static str) -> &'static str {
-        let Some((_, old)) = crate::nest::SOUNDS.iter().find(|(k, _)| *k == key) else {
-            return key;
+    /// 낼 소리들 — 파일이 아직 없으면 대신 내는 것 ([`stand_ins`]). 대신할 것도 없으면 비어 있다.
+    fn resolve(&mut self, key: &'static str) -> Vec<&'static str> {
+        let Some(others) = stand_ins(key) else {
+            return vec![key];
         };
         let project = self.project.as_deref();
         let there = *self
             .there
             .entry(key)
             .or_insert_with(|| find_on_disk(project, "sfx", &SFX_SUBDIRS, key).is_some());
-        if there { key } else { old }
+        if there {
+            return vec![key];
+        }
+        others.into_iter().flat_map(|k| self.resolve(k)).collect()
     }
 
     pub fn play_nest(&mut self, key: &'static str) {
-        let key = self.stand_in(key);
-        self.play(key);
+        for key in self.resolve(key) {
+            self.play(key);
+        }
     }
 
     /// 왼쪽·오른쪽 크기를 정해 낸다.
@@ -191,8 +195,9 @@ impl SoundBank {
             audio.stop_voice();
         }
         if let Some(key) = event_key(event) {
-            let key = self.stand_in(key);
-            self.play_at(key, gain);
+            for key in self.resolve(key) {
+                self.play_at(key, gain);
+            }
         }
     }
 
@@ -265,6 +270,48 @@ impl SoundBank {
     }
 }
 
+/// 전용 파일을 기다리는 소리 — `(이름, 그때까지 대신 내는 것들)`. 빈 목록이면 올 때까지 조용하다.
+/// 파일이 오면 저절로 바뀐다 (RESOURCE_REQUIREMENTS 4장). 이어지는 소리(`_loop`)는 `app.rs` 의 `sync_loops`.
+const WAITING: &[(&str, &[&str])] = &[
+    ("gadget_throw", &["wpn_grenade_launcher_fire"]),
+    ("gadget_place", &["module_deploy"]),
+    ("gadget_recall", &["module_deploy"]),
+    ("trap_trip", &["turret_spot"]),
+    ("trap_bind", &[]),
+    ("sticky_stick", &["grenade_bounce"]),
+    ("skill_cast", &["companion_buff"]),
+    ("skill_end", &[]),
+    ("skill_ready", &[]),
+    ("skill_blink", &["move_dodge"]),
+    ("skill_rewind", &["move_dodge"]),
+    ("skill_hack", &["companion_buff"]),
+    ("skill_taunt", &[]),
+    (
+        "skill_cutting_wind",
+        &["move_dodge", "enemy_attack_assassin"],
+    ),
+    ("status_bleed", &["enemy_attack_assassin"]),
+    ("support_incoming", &[]),
+    ("player_shield_break", &["shield_break"]),
+    ("stomp", &["move_jump"]),
+    ("junk_gain", &[]),
+    ("move_slide", &["move_dodge"]),
+    ("enemy_attack_gnawer", &["enemy_attack_assassin"]),
+    ("enemy_attack_brute", &["enemy_attack_assassin"]),
+    ("enemy_hit_gnawer", &[]),
+    ("enemy_hit_brute", &[]),
+    ("enemy_die_gnawer", &["enemy_die_bot"]),
+    ("enemy_die_brute", &["enemy_die_bot"]),
+];
+
+/// 파일이 없을 때 대신 내는 것들. 기다리는 소리가 아니면 `None`.
+fn stand_ins(key: &str) -> Option<Vec<&'static str>> {
+    let nest = crate::nest::SOUNDS.iter().find(|(k, _)| *k == key);
+    let waiting = WAITING.iter().find(|(k, _)| *k == key);
+    nest.map(|(_, old)| vec![*old])
+        .or_else(|| waiting.map(|(_, old)| old.to_vec()))
+}
+
 /// 이벤트에 맞는 효과음의 이름.
 fn event_key(event: &SoundEvent) -> Option<&'static str> {
     Some(match event {
@@ -309,8 +356,7 @@ fn event_key(event: &SoundEvent) -> Option<&'static str> {
         SoundEvent::GrappleFire => "grapple_fire",
         SoundEvent::GrappleHook => "grapple_hook",
         SoundEvent::GrappleRelease => "grapple_release",
-        // 전용 파일이 올 때까지 회피 소리로
-        SoundEvent::Slide => "move_dodge",
+        SoundEvent::Slide => "move_slide",
         SoundEvent::ParkourVault => "parkour_vault",
         SoundEvent::ParkourMantle => "parkour_mantle",
         SoundEvent::ParkourWallClimb => "parkour_wall_climb",
@@ -349,7 +395,10 @@ fn level(key: &str) -> f32 {
         "impact_wall" | "grenade_bounce" => 0.3,
         "explosion_heavy" | "player_hurt" | "player_death" | "level_up" | "camp_clear" => 0.75,
         "loot_drop_legendary" | "result_victory" | "result_defeat" | "enemy_die_boss" => 0.8,
-        "harvest_gain" | "ship_hum_loop" => 0.22,
+        "player_shield_break" | "last_stand_loop" => 0.7,
+        "skill_ready" | "junk_gain" => 0.18,
+        "sticky_stick" => 0.3,
+        "harvest_gain" | "ship_hum_loop" | "move_hover_loop" => 0.22,
         _ if key.ends_with("_loop") => 0.32,
         "turret_fire" | "module_hit" => 0.4,
         "companion_fire" => 0.25,
@@ -359,6 +408,8 @@ fn level(key: &str) -> f32 {
         _ if key.starts_with("hit_") || key.starts_with("status_") => 0.35,
         _ if key.starts_with("move_") || key.starts_with("parkour_") => 0.35,
         _ if key.starts_with("ui_") || key.starts_with("mod_") => 0.4,
+        _ if key.starts_with("gadget_") => 0.45,
+        _ if key.starts_with("enemy_hit_") => 0.35,
         _ => 0.55,
     }
 }
@@ -431,6 +482,9 @@ fn min_interval(key: &str) -> Duration {
         "explosion_heavy" | "reaction_explosion" | "reaction_emp" | "reaction_radiation" => {
             Duration::from_millis(45)
         }
+        // 짐승의 비명 — 연사에 맞아도 겹치지 않게
+        _ if key.starts_with("enemy_hit_") => Duration::from_millis(140),
+        "junk_gain" => Duration::from_millis(90),
         _ => Duration::from_millis(15),
     }
 }
@@ -507,6 +561,44 @@ mod tests {
                 "{key} 를 쓰지 않는다"
             );
             assert!((0.1..=1.0).contains(&level(key)));
+        }
+    }
+
+    /// 기다리는 소리는 파일이 없으면 지금 소리를, 있으면 그것만 낸다.
+    /// 저장소에는 이미 온 소리가 있으니, 있고 없음을 정해 두고 본다.
+    #[test]
+    fn a_waiting_sound_uses_its_file_when_it_arrives() {
+        let dir = std::env::temp_dir().join(format!("ht-waiting-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets/audio/sfx")).unwrap();
+        let mut bank = SoundBank {
+            project: Some(dir.clone()),
+            ..SoundBank::default()
+        };
+        for (name, _) in WAITING {
+            bank.there.insert(name, false);
+        }
+        assert_eq!(bank.resolve("gadget_throw"), ["wpn_grenade_launcher_fire"]);
+        assert_eq!(
+            bank.resolve("skill_cutting_wind"),
+            ["move_dodge", "enemy_attack_assassin"]
+        );
+        assert!(bank.resolve("junk_gain").is_empty());
+        std::fs::write(dir.join("assets/audio/sfx/gadget_throw.wav"), b"x").unwrap();
+        let mut bank = SoundBank {
+            project: Some(dir.clone()),
+            ..SoundBank::default()
+        };
+        let there = bank.resolve("gadget_throw");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(there, ["gadget_throw"]);
+        // 대신 내는 것은 모두 실제로 있는 소리다
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let keys = sfx_on_disk(Some(&shipped));
+        for (name, others) in WAITING {
+            for other in *others {
+                let known = keys.iter().any(|k| k == other) || sfx_gen::synthesize(other).is_some();
+                assert!(known, "{name} → {other}");
+            }
         }
     }
 

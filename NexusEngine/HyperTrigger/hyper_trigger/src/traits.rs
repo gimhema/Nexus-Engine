@@ -29,11 +29,13 @@ use std::path::Path;
 use nexus_ui::{Row, Value, ValueMap};
 use serde::Deserialize;
 
+use crate::game_ui::image;
 use crate::loot::{Arsenal, BASE_SLOTS};
 use crate::sim::actives::{Loaded, SKILLS, Skill, Values};
 use crate::sim::perks::Perks;
 use crate::sim::rig::ShieldSpec;
 use crate::sim::tools::{self, TOOLS, Tool};
+use crate::slots::art;
 
 const TABLE: &str = "tables/traits.json";
 /// 장비 칸의 상한.
@@ -624,6 +626,7 @@ impl Arsenal {
                 *to = value(name)?;
             }
             Some(Loaded {
+                art: t.id.clone(),
                 skill,
                 name: t.name.clone(),
                 wait: value("wait")?,
@@ -797,6 +800,11 @@ fn row(a: &Arsenal, table: &TraitTable, i: usize, t: &Trait) -> Row {
         (Kind::Tool, _) => format!("도구 · {}", t.name),
         (Kind::Passive, _) => t.name.clone(),
     };
+    let picture = match t.kind {
+        Kind::Active => format!("skill_{}", t.id),
+        Kind::Tool => format!("tool_{}", t.effect.as_deref().unwrap_or(&t.id)),
+        Kind::Passive => format!("trait_{}", t.id),
+    };
     let steps = if t.ready() {
         format!("{rank}/{}", t.max())
     } else {
@@ -804,6 +812,7 @@ fn row(a: &Arsenal, table: &TraitTable, i: usize, t: &Trait) -> Row {
     };
     Row::from([
         (String::from("id"), Value::Int(i as i64)),
+        (String::from("icon"), image(art(&[&picture]))),
         (String::from("name"), Value::Text(name)),
         (String::from("rank"), Value::Text(steps)),
         (

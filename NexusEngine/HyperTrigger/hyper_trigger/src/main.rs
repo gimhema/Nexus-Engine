@@ -14,7 +14,6 @@ mod field;
 mod fx;
 mod game_ui;
 mod generate;
-mod icon_art;
 mod launcher;
 mod level;
 mod loot;
@@ -31,6 +30,7 @@ mod sfx_gen;
 mod shipyard;
 mod sim;
 mod sky;
+mod slots;
 mod spec;
 mod surface;
 mod traits;
@@ -45,7 +45,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         height: 900,
         // FPS 는 20Hz 로는 조작이 끊겨 보인다 — 시뮬레이션을 60Hz 로
         sim_hz: 60,
-        icon: Some((icon_art::rgba(64), 64)),
+        // build.rs 가 만든다 — `ui/app_icon.png` 가 있으면 그것, 없으면 `icon_art.rs`
+        icon: Some((
+            include_bytes!(concat!(env!("OUT_DIR"), "/icon_64.rgba")).to_vec(),
+            64,
+        )),
     };
     nexus_platform::run(config, app::HyperApp::new())?;
     Ok(())

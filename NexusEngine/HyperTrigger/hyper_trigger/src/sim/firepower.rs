@@ -102,6 +102,7 @@ impl World {
             let away = (e.pos - at).truncate().normalize_or(Vec2::X);
             // 느려지며 멈출 때까지 꼭 그만큼 간다
             e.afflict.shove = away * (self.perks.shove * SHOVE_DRAG);
+            e.afflict.knocked_at = Some(self.time);
         }
     }
 
@@ -171,6 +172,7 @@ impl World {
         self.forge.support_ready = now + wait;
         self.forge.support = Some((i, at, now + SUPPORT_DELAY));
         self.say(String::from("용의 둥지 — 지원 사격"));
+        self.sound_at(SoundEvent::Nest("support_incoming"), at);
     }
 
     /// 부른 지원 사격이 떨어진다 — 노린 적을 따라가고, 쓰러졌으면 그 자리에.
@@ -299,7 +301,7 @@ impl World {
         p.dodge = 0.0;
         p.vel = Vec3::ZERO;
         self.say(String::from("불굴의 의지 — 처치하면 살아난다"));
-        self.sound(SoundEvent::ShieldBreak);
+        self.sound(SoundEvent::Nest("player_shield_break"));
     }
 
     /// 「적응형 장갑」 의 무적이 이어지는 중인가.

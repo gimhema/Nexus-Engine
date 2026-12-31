@@ -36,6 +36,8 @@ pub struct Incident {
     pub leader: Option<String>,
     pub raise: u32,
     pub chest: bool,
+    /// 자리를 알리는 모델 — 상자 뒤에 선다. 파일이 없으면 그리지 않는다.
+    pub landmark: Option<String>,
     pub seconds: f32,
     /// 보상 — 무기 수와 가장 낮은 등급, 자원.
     pub weapons: u32,
@@ -61,6 +63,14 @@ pub struct Live {
     members: Vec<usize>,
     /// 지키는 적이 없다.
     pub open: bool,
+}
+
+/// 막 열린 상자 — 잠깐 남아 뚜껑이 열리는 것을 보인다.
+#[derive(Clone, Copy, Debug)]
+pub struct Emptied {
+    pub at: Vec3,
+    pub yaw: f32,
+    pub since: f32,
 }
 
 /// 진행.
@@ -177,6 +187,13 @@ impl World {
     fn reward_incident(&mut self, at: Vec3) {
         let Some(l) = &self.incident else { return };
         let what = l.what.clone();
+        if what.chest {
+            self.emptied = Some(Emptied {
+                at: l.at,
+                yaw: l.yaw,
+                since: self.time,
+            });
+        }
         if let Some(table) = self.loot.clone() {
             for n in 0..what.weapons {
                 let rng = &mut self.rng;
@@ -334,6 +351,7 @@ mod tests {
             leader: Some(String::from("대장")),
             raise: 2,
             chest,
+            landmark: None,
             seconds: 20.0,
             weapons: 2,
             floor: Rarity::Rare,

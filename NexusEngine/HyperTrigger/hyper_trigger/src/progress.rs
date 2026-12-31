@@ -165,6 +165,9 @@ struct EventRow {
     raise: u32,
     #[serde(default)]
     chest: bool,
+    /// 자리를 알리는 모델의 이름.
+    #[serde(default)]
+    landmark: Option<String>,
     seconds: f32,
     #[serde(default)]
     weapons: u32,
@@ -244,6 +247,7 @@ impl EventTable {
             leader: e.leader.clone(),
             raise: e.raise,
             chest: e.chest,
+            landmark: e.landmark.clone(),
             seconds: e.seconds,
             weapons: e.weapons,
             floor: e.floor,

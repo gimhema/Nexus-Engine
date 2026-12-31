@@ -10,6 +10,8 @@
 //!
 //! 보관함·부품·조합 화면의 값은 `armory.rs` 가 채운다. 아직 게임에 없는 것(실드·크레딧)은 빈 값(0 · 1 · 「일반」)을 준다 — 지어내지 않는다.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -29,6 +31,7 @@ use crate::perf::FrameStats;
 use crate::settings::{CROSSHAIR_COLORS, Rgba, Settings};
 use crate::sim::element::Reaction;
 use crate::sim::{Enemy, State, World};
+use crate::slots;
 use crate::spec::{Element, GameSpec, GoalKind, Rarity, WeaponSpec};
 
 /// 기록 문장에 쓰이는 글자 — 플레이 중에 글자판을 다시 굽지 않게 미리 넣는다.
@@ -274,19 +277,35 @@ const GAME_IMAGES: [(&str, &[u8]); 67] = images![
 /// 버튼·판의 겉모습 — 디자이너가 고친 것. 프로젝트의 `theme.ron` 이 있으면 그쪽을 쓴다.
 const GAME_THEME: &str = include_str!("../ui/theme.ron");
 
-/// 내장 그림의 PNG.
+thread_local! {
+    /// 프로젝트의 `ui/images` 에 있는 그림들과, 몇 번째로 읽은 것인지. 화면을 다시 읽을 때마다 바뀐다.
+    static OWN_IMAGES: RefCell<(u32, BTreeMap<String, PathBuf>)> = const { RefCell::new((0, BTreeMap::new())) };
+}
+
+/// 그림의 PNG — 프로젝트의 것이 먼저.
 #[must_use]
-pub fn picture_bytes(name: &str) -> Option<&'static [u8]> {
+pub fn picture_bytes(name: &str) -> Option<Cow<'static, [u8]>> {
+    let own = OWN_IMAGES.with_borrow(|(_, own)| own.get(name).cloned());
+    if let Some(bytes) = own.and_then(|path| std::fs::read(path).ok()) {
+        return Some(Cow::Owned(bytes));
+    }
     GAME_IMAGES
         .iter()
         .find(|(n, _)| *n == name)
-        .map(|(_, b)| *b)
+        .map(|(_, b)| Cow::Borrowed(*b))
 }
 
-/// 내장 그림에 있는 이름인가.
+/// 그림을 몇 번째로 읽었나 — 올려 둔 것을 새로 올릴 때를 안다.
+#[must_use]
+pub fn pictures_read() -> u32 {
+    OWN_IMAGES.with_borrow(|(n, _)| *n)
+}
+
+/// 내장 그림이나 프로젝트의 그림에 있는 이름인가.
 #[must_use]
 pub fn has_image(name: &str) -> bool {
     GAME_IMAGES.iter().any(|(n, _)| *n == name)
+        || OWN_IMAGES.with_borrow(|(_, own)| own.contains_key(name))
 }
 
 /// 무기 화면이 쓰는 값과 목록의 이름.
@@ -431,6 +450,7 @@ impl Assets {
                 }
             }
         }
+        let mut own = BTreeMap::new();
         for (id, path) in files(&dir.join(IMAGES_SUBDIR), ".png") {
             let read = std::fs::read(&path)
                 .map_err(|e| e.to_string())
@@ -439,9 +459,17 @@ impl Assets {
                 Ok(img) => {
                     a.images
                         .insert(format!("{UI_DIR}/{IMAGES_SUBDIR}/{id}.png"), img);
+                    own.insert(id, path);
                 }
                 Err(e) => fail(&path, e),
             }
+        }
+        OWN_IMAGES.with_borrow_mut(|(n, images)| {
+            *n += 1;
+            *images = own;
+        });
+        if let Some(hud) = a.screens.get_mut("hud") {
+            slots::attach(hud, &a.parts);
         }
 
         extend_catalog(&mut a.catalog);
@@ -770,7 +798,7 @@ impl GameUi {
         if self.calm && id == "hud" {
             screen
                 .widgets
-                .retain(|w| !COMBAT_WIDGETS.contains(&w.id.as_str()));
+                .retain(|w| !COMBAT_WIDGETS.contains(&w.id.as_str()) && !slots::is_slot(&w.id));
         }
         Some(screen)
     }
@@ -782,6 +810,12 @@ impl GameUi {
                 self.ui.replace_screen(&id, screen);
             }
         }
+    }
+
+    /// 전투 화면의 칸 가운데 부품으로 그리는 것.
+    #[must_use]
+    pub fn slots(&self) -> slots::Drawn {
+        slots::drawn(self.screens.get("hud"))
     }
 
     /// 비전투인지 알린다 (바뀌었을 때만 열린 화면을 고친다).
@@ -1189,6 +1223,7 @@ pub fn values(s: &Source<'_>) -> ValueMap {
     let rank = w.rank.unwrap_or_default();
     m.set("level", Value::Int(i64::from(rank.level)));
     m.set("xp_ratio", Value::ratio(rank.ratio()));
+    slots::fill(&mut m, w);
     let rarity = w.weapon().map_or(Rarity::Common, |wp| wp.rarity);
     m.set("weapon_rarity", text(rarity.label()));
     m.set("weapon_rarity_strip", image(rarity.strip()));
@@ -1244,7 +1279,11 @@ pub fn values(s: &Source<'_>) -> ValueMap {
         });
         // 출혈은 상태가 아니지만 함께 보인다. 전용 그림이 올 때까지 물리 그림 (RESOURCE_REQUIREMENTS U-06)
         let b = &e.afflict.bleed;
-        let icon = Element::Physical.icon();
+        let icon = if has_image("el_bleed") {
+            "el_bleed"
+        } else {
+            Element::Physical.icon()
+        };
         let bleed = b
             .left(w.time)
             .map(|k| status_row("출혈", b.stacks, icon, k));
@@ -1477,6 +1516,52 @@ mod tests {
         let (ui, problems) = GameUi::load(&sample(), &spec, &settings);
         assert!(problems.is_empty(), "{problems:#?}");
         (ui, World::from_spec(&spec, 1), settings)
+    }
+
+    /// 디자이너의 부품과 그림은 프로젝트에 넣기만 하면 나온다.
+    #[test]
+    fn slot_parts_and_pictures_join_the_hud_when_they_arrive() {
+        let (before, ..) = ui();
+        assert_eq!(before.slots(), slots::Drawn::default());
+        assert_eq!(slots::art(&["skill_blink"]), "blank");
+
+        let dir = std::env::temp_dir().join(format!("ht-slots-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ui/parts")).unwrap();
+        std::fs::create_dir_all(dir.join("ui/images")).unwrap();
+        for (part, value) in [
+            ("skill_slot", "skill_name"),
+            ("tool_slot", "tool_name"),
+            ("next_shot", "grant_count"),
+        ] {
+            let text = format!(
+                r##"(version: 1, name: "{part}", widgets: [(id: "a", anchor: TopLeft, pos: (0, 0), size: Some((200, 70)), kind: Text(format: "{{{value}}}"))])"##
+            );
+            std::fs::write(dir.join(format!("ui/parts/{part}.ui.ron")), text).unwrap();
+        }
+        let icon = picture_bytes("el_fire").unwrap();
+        for name in ["skill_blink", "el_bleed"] {
+            std::fs::write(dir.join(format!("ui/images/{name}.png")), &icon).unwrap();
+        }
+        let (ui, problems) = GameUi::load(&dir, &GameSpec::starter(), &Settings::default());
+        let own = (
+            has_image("el_bleed"),
+            picture_bytes("skill_blink").is_some(),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(problems.is_empty(), "{problems:#?}");
+        let all = slots::Drawn {
+            skill: true,
+            tool: true,
+            next: true,
+        };
+        assert_eq!(ui.slots(), all);
+        assert_eq!(own, (true, true));
+        assert_eq!(slots::art(&["skill_none", "skill_blink"]), "skill_blink");
+        // 도구 칸은 액티브 칸과 겹치지 않는다
+        let hud = &ui.screens["hud"];
+        let find = |id: &str| hud.widgets.iter().find(|w| w.id == id).unwrap();
+        let (skill, tool) = (find("skill_slot"), find("tool_slot"));
+        assert!(tool.pos.1 <= skill.pos.1 - skill.size.unwrap().1 as i32);
     }
 
     fn source<'a>(world: &'a World, settings: &'a Settings, rows: (usize, usize)) -> Source<'a> {

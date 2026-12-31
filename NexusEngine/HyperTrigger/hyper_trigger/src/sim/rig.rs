@@ -127,7 +127,7 @@ impl World {
         let took = (damage as f32).min(self.shield.now);
         self.shield.now -= took;
         if self.shield.now <= 0.0 {
-            self.sound(super::SoundEvent::ShieldBreak);
+            self.sound(super::SoundEvent::Nest("player_shield_break"));
             self.shield_cue(false);
             self.shield_broke();
         } else {

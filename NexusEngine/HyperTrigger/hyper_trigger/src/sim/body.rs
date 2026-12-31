@@ -12,7 +12,7 @@ use nexus_core::Vec3;
 
 /// 대기실 걸음과 빠른 걸음 (m/s).
 const WALK_SPEED: f32 = 2.4;
-const BRISK_SPEED: f32 = 4.2;
+pub const BRISK_SPEED: f32 = 4.2;
 /// 1인칭 ↔ 3인칭으로 넘어가는 시간 (초).
 const SWITCH: f32 = 0.45;
 /// 눈에서 본 카메라 자리 — 뒤, 오른쪽, 위 (m).
