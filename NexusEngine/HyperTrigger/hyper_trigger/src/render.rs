@@ -527,6 +527,51 @@ fn draw_helper(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>) {
     }
 }
 
+/// 지역 이벤트의 자리 — 멀리서 보이는 빛기둥과, 열 상자.
+fn draw_incident(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>) {
+    let w = f.world;
+    let Some(l) = &w.incident else { return };
+    let color = if l.open {
+        [0.5, 1.0, 0.6]
+    } else {
+        [1.0, 0.55, 0.16]
+    };
+    let sway = 1.0 + 0.2 * (w.time * 2.2).sin();
+    // 가까이서는 눈앞을 가리지 않게 가늘고 높이서 시작한다
+    let near = l.at.distance(w.player.pos) < 12.0;
+    let (from, wide) = if near { (4.0, 0.05) } else { (0.0, 0.16) };
+    let tall = 26.0;
+    out.push(draw(
+        meshes.glow,
+        boxed(
+            l.at + Vec3::Z * (from + tall * 0.5),
+            Vec3::new(wide * sway, wide * sway, tall),
+        ),
+        color,
+    ));
+    if !l.what.chest {
+        return;
+    }
+    match f.models.get(EVENT_CHEST) {
+        Some(m) => {
+            let light = probe_factor(f.probes, l.at + Vec3::Z * 0.5, Vec3::ONE);
+            let [r, g, b] = lit_color([1.0; 3], light);
+            out.push(RenderCommand::DrawMesh {
+                mesh: m.mesh,
+                transform: m.transform(l.at, l.yaw, 1.15),
+                tint: [r, g, b, 1.0],
+                joints: None,
+                dye: [1.0; 4],
+            });
+        }
+        None => out.push(draw(
+            meshes.lit,
+            boxed(l.at + Vec3::Z * 0.5, Vec3::new(1.4, 1.0, 1.0)),
+            [0.8, 0.45, 0.2],
+        )),
+    }
+}
+
 /// 땅에 놓인 탄약 상자와 닿는 범위. 끝나기 전에 가라앉듯 작아진다.
 fn draw_supply(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>) {
     let w = f.world;
@@ -874,6 +919,8 @@ pub const GRAPPLE_LAUNCHER: &str = "fps_grapple_launcher";
 /// 소모품 — 왼손에 쥐는 주사와 땅에 놓는 상자.
 pub const INJECTOR: &str = "item_injector";
 pub const AMMO_BOX: &str = "item_ammo_box";
+/// 지역 이벤트의 상자 — 전용 모델이 올 때까지 로비의 보급 상자.
+pub const EVENT_CHEST: &str = "prop_lobby_crate";
 pub const GRAPPLE_HOOK: &str = "grapple_hook";
 
 /// 1인칭 한 장면 — 손이 재생할 `(클립, 시각)`과, 넣는 중이라 바꾸기 전 총을 그려야 하는지.
@@ -1126,6 +1173,14 @@ fn parkour_motion(p: &crate::sim::Player, now: f32) -> (Quat, Vec3) {
     };
     if let Some(m) = k.mantle {
         return lowered((m.progress() * std::f32::consts::PI).sin());
+    }
+    // 한 손으로 매달려 있다 — 총을 옆으로 뉘어 든다
+    if let Some(h) = k.hang {
+        let s = ((now - h.at) * 8.0).clamp(0.0, 1.0);
+        return (
+            Quat::from_rotation_x(0.35 * s),
+            Vec3::new(0.0, -0.04 * s, 0.02 * s),
+        );
     }
     let since = now - k.held_at;
     let ease = (since * 8.0).clamp(0.0, 1.0);
@@ -1571,6 +1626,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         }
     }
 
+    draw_incident(f, meshes, out);
     for d in &w.drops {
         if !in_view(f.camera, d.pos + Vec3::Z, 2.5, limit.min(120.0)) {
             continue;

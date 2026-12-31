@@ -34,7 +34,8 @@ pub const PAD_EVENT: &str = "pad:";
 pub const WARP: &str = "warp";
 
 /// 이 기능의 소리 — `(새 이름, 파일이 올 때까지 대신 내는 것)`. 목록은 `NEST_SOUND_REQUESTS.md`.
-pub const SOUNDS: [(&str, &str); 15] = [
+pub const SOUNDS: [(&str, &str); 16] = [
+    ("shield_up", "mod_attach"),
     ("ship_land", "travel_warp"),
     ("module_deploy", "mod_attach"),
     ("module_pack", "mod_detach"),
@@ -186,6 +187,16 @@ pub struct RaidPlan {
     pub every: (f32, f32),
     /// 습격대 — 적 종류(`level.rs` 의 이름)의 목록들.
     pub waves: Vec<Vec<String>>,
+    /// 해방한 뒤에는 이것으로 바뀐다.
+    #[serde(default)]
+    pub freed: Option<Box<RaidPlan>>,
+}
+
+impl RaidPlan {
+    #[must_use]
+    pub fn stage(&self, freed: bool) -> &Self {
+        self.freed.as_deref().filter(|_| freed).unwrap_or(self)
+    }
 }
 
 impl Site {
@@ -307,8 +318,17 @@ impl NestTable {
         let pads = self.sites.values().flat_map(|s| &s.pads).map(|p| &p.name);
         let resources = self.resources.iter().map(|r| &r.name);
         let items = self.items.iter().flat_map(|i| [&i.name, &i.text]);
+        let kinds = [
+            "소모품",
+            "점프팩",
+            "그래플",
+            "실드",
+            "장착 중 벗기 장착하기",
+        ];
         let ups = self.upgrades.iter().map(|u| &u.name);
-        (modules.chain(pads).chain(resources).chain(items).chain(ups)).map(String::as_str)
+        (modules.chain(pads).chain(resources).chain(items).chain(ups))
+            .map(String::as_str)
+            .chain(kinds)
     }
 }
 
@@ -557,6 +577,19 @@ impl Nest {
                 *v = (*v - *n as f32).max(0.0);
             }
         }
+    }
+
+    /// 자원을 넣는다 — 창고가 차면 넘치는 것은 버린다. 들어간 양.
+    pub fn receive(&mut self, table: &NestTable, id: &str, n: u32) -> u32 {
+        let Some(r) = table.resource(id) else {
+            return 0;
+        };
+        let cap = self.cap(table, r) as f32;
+        let v = self.store.entry(r.id.clone()).or_default();
+        let next = (*v + n as f32).min(cap.max(*v));
+        let got = next - *v;
+        *v = next;
+        got as u32
     }
 
     /// 보스가 떨어뜨린 자원을 넣는다. 넣은 것의 이름.

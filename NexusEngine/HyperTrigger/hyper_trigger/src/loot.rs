@@ -90,6 +90,18 @@ impl LootTable {
         self.pool.iter().take(BASE_SLOTS).map(plain).collect()
     }
 
+    /// 고를 수 있는 본체 — `game.json` 의 차례.
+    #[must_use]
+    pub fn bodies(&self) -> &[WeaponSpec] {
+        &self.pool
+    }
+
+    /// 새 게임에서 고르는 무기 수.
+    #[must_use]
+    pub fn picks(&self) -> usize {
+        BASE_SLOTS.min(self.pool.len())
+    }
+
     /// 하나 뽑는다. `floor` 보다 낮은 등급은 나오지 않는다. `rand` 는 `[0, 1)`.
     pub fn roll(&self, floor: Rarity, rand: &mut dyn FnMut() -> f32) -> Item {
         let pick = |n: usize, r: f32| ((r * n as f32) as usize).min(n - 1);
@@ -200,9 +212,15 @@ pub struct Arsenal {
     /// 찍은 특성 — id → 단계 (`traits.rs`).
     #[serde(default)]
     pub traits: BTreeMap<String, u32>,
+    /// 전투 비서가 쌓을 속성 — 없으면 불 (`sim/tactics.rs`).
+    #[serde(default)]
+    pub helper_element: Option<Element>,
     /// 함선 — 자원·모듈·배치 (`nest.rs`).
     #[serde(default)]
     pub nest: crate::nest::Nest,
+    /// 정리한 거점과 지도의 길잡이 (`progress.rs`).
+    #[serde(default)]
+    pub progress: crate::progress::Progress,
     #[serde(default)]
     pub presets: Vec<Option<Preset>>,
     /// 다음에 붙일 이름표.
@@ -213,15 +231,28 @@ pub struct Arsenal {
 impl Arsenal {
     #[must_use]
     pub fn new(table: &LootTable) -> Self {
+        Self::armed(table.starting())
+    }
+
+    /// 새 게임 — 본체 목록에서 고른 것들을 들고 시작한다.
+    #[must_use]
+    pub fn chosen(table: &LootTable, picks: &[usize]) -> Self {
+        let bodies = picks.iter().filter_map(|i| table.pool.get(*i));
+        Self::armed(bodies.map(plain).collect())
+    }
+
+    fn armed(equipped: Vec<Item>) -> Self {
         let mut a = Self {
             version: VERSION,
             capacity: BASE_SLOTS,
-            equipped: table.starting(),
+            equipped,
             stash: Vec::new(),
             rank: Rank::default(),
             parts: Vec::new(),
             materials: 0,
+            progress: crate::progress::Progress::default(),
             traits: BTreeMap::new(),
+            helper_element: None,
             nest: crate::nest::Nest::default(),
             presets: Vec::new(),
             next_uid: 1,
@@ -376,6 +407,22 @@ impl Arsenal {
     }
 }
 
+/// 저장 파일을 지우지 않고 옆으로 치운다 — `<이름>.old1.json` 부터 빈 번호로. 저장이 없으면 `None`.
+///
+/// # Errors
+/// 이름을 바꾸지 못하면 (저장은 그대로 있다).
+pub fn set_aside(path: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let to = (1u32..)
+        .map(|n| path.with_extension(format!("old{n}.json")))
+        .find(|p| !p.exists())
+        .ok_or("빈 이름이 없음")?;
+    std::fs::rename(path, &to).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(to))
+}
+
 /// 프로젝트의 저장 파일 자리 — 같은 이름의 프로젝트가 섞이지 않게 길의 해시를 붙인다.
 #[must_use]
 pub fn save_path(project: &Path) -> Option<PathBuf> {
@@ -454,6 +501,30 @@ pub(crate) mod tests {
         for _ in 0..200 {
             assert!(t.roll(Rarity::Rare, &mut rand).rarity >= Rarity::Rare);
         }
+    }
+
+    #[test]
+    fn a_new_game_starts_with_the_chosen_weapons_and_keeps_the_old_save() {
+        let t = table();
+        let last = t.bodies().len() - 1;
+        let a = Arsenal::chosen(&t, &[last, 0]);
+        assert_eq!(a.equipped[0].base, t.bodies()[last].name);
+        assert_eq!(a.equipped[1].base, t.bodies()[0].name);
+        assert!(a.equipped.iter().all(|i| i.uid > 0));
+
+        let dir = std::env::temp_dir().join(format!("ht_aside_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("game-1234.json");
+        assert_eq!(set_aside(&path), Ok(None));
+        for n in 1..=2 {
+            std::fs::write(&path, n.to_string()).unwrap();
+            let kept = set_aside(&path).unwrap().unwrap();
+            assert!(!path.exists());
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), n.to_string());
+            assert!(kept.ends_with(format!("game-1234.old{n}.json")));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

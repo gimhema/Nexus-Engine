@@ -14,17 +14,23 @@ use crate::nest::{PadKind, WARP, icon};
 use crate::sim::World;
 use crate::sim::gear::ProcState;
 use crate::sim::helper::Duty;
+use crate::sim::place::Mission;
 
 /// 띠의 끝이 가리키는 방향 — 정면에서 이만큼 (라디안).
 pub const REACH: f32 = 75.0 * PI / 180.0;
 /// 정면에서 이 안에 든 표시만 가운데에 이름을 알린다.
 const FOCUS: f32 = 7.0 * PI / 180.0;
 
+/// 지역 이벤트와 길잡이의 표시 이름 — 그림이 없으면 `app.rs` 가 도형으로 그린다.
+pub const EVENT: &str = "cmp_event";
+pub const WAY: &str = "cmp_way";
+
 /// 나침반의 표시.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mark {
     pub picture: &'static str,
     pub name: String,
+    pub pos: Vec3,
     /// 정면에서 오른쪽으로 벌어진 각 (라디안).
     pub turn: f32,
     pub distance: f32,
@@ -56,6 +62,7 @@ pub fn marks(w: &World, own: Option<(&Arsenal, &Armory)>) -> Vec<Mark> {
     let at = |picture, name: String, pos: Vec3| Mark {
         picture,
         name,
+        pos,
         turn: turn_to(w, pos),
         distance: (pos - w.player.pos).truncate().length(),
         faded: false,
@@ -99,6 +106,15 @@ pub fn marks(w: &World, own: Option<(&Arsenal, &Armory)>) -> Vec<Mark> {
             });
         }
     }
+    if let Some(l) = &w.incident {
+        out.push(at(EVENT, l.what.name.clone(), l.at));
+    }
+    if let Some((a, v)) = own
+        && let Some(way) = a.progress.way(&v.nest.map)
+    {
+        let z = w.place.floor(way.x, way.y).unwrap_or(0.0);
+        out.push(at(WAY, String::from("길잡이"), way.extend(z)));
+    }
     out.sort_by(|a, b| b.distance.total_cmp(&a.distance));
     out
 }
@@ -130,7 +146,13 @@ pub fn fill_hud(m: &mut ValueMap, w: &World, own: Option<(&Arsenal, &Armory)>) {
     m.set("compass_focus_show", Value::Bool(near.is_some()));
     m.set(
         "compass_focus_icon",
-        image(near.map_or("blank", |n| n.picture)),
+        image(near.map_or("blank", |n| {
+            if has_image(n.picture) {
+                n.picture
+            } else {
+                "blank"
+            }
+        })),
     );
     m.set(
         "compass_focus_text",
@@ -208,11 +230,25 @@ pub fn fill_missions(m: &mut ValueMap, w: &World, a: &Arsenal, view: &Armory) {
             .count();
         (a.nest.count(map), broken)
     };
+    // 아직 해방하지 않아 길을 막고 있는 곳들
+    let blocked = |to: &Mission| -> Vec<&str> {
+        let left = to.needs.iter().filter(|n| !a.progress.is_free(n));
+        let name = |n: &String| list.iter().find(|x| x.map == *n).map(|x| x.name.as_str());
+        left.map(|n| name(n).unwrap_or("?")).collect()
+    };
+    let detail = |to: &Mission| match blocked(to)[..] {
+        _ if !to.readable => to.detail.clone(),
+        [] if to.freed => format!("{} · 해방", to.detail),
+        [] => to.detail.clone(),
+        [one] => format!("먼저 해방 · {one}"),
+        [one, two] => format!("먼저 해방 · {one}, {two}"),
+        _ => format!("다른 지역 {}곳을 먼저 해방", blocked(to).len()),
+    };
     let rows = list.iter().enumerate().map(|(i, to)| {
         row(vec![
             ("slot", Value::Int(i as i64 + 1)),
             ("name", text(&to.name)),
-            ("detail", text(&to.detail)),
+            ("detail", Value::Text(detail(to))),
             ("selected", Value::Bool(view.mission == Some(i))),
             ("open", Value::Bool(to.open)),
             ("alert", Value::Bool(modules(&to.map).1 > 0)),
@@ -223,12 +259,14 @@ pub fn fill_missions(m: &mut ValueMap, w: &World, a: &Arsenal, view: &Armory) {
     let to = view.mission.and_then(|i| list.get(i));
     m.set("mission_picked", Value::Bool(to.is_some()));
     m.set("mission_name", text(to.map_or("", |t| &t.name)));
-    m.set("mission_text", text(to.map_or("", |t| &t.about)));
-    let art = to.map_or_else(String::new, |t| format!("region_{}", t.map));
-    m.set(
-        "mission_art",
-        image(if has_image(&art) { &art } else { "blank" }),
-    );
+    let about = to.map_or_else(String::new, |t| match (t.freed, &t.free_when[..]) {
+        (false, camps @ [_, ..]) => format!("{} 해방 조건 · {} 제압", t.about, camps.join(", ")),
+        _ => t.about.clone(),
+    });
+    m.set("mission_text", Value::Text(about));
+    // 그림이 없는 지역은 월드를 세울 때 이름을 비워 둔다
+    let art = to.map(|t| t.art.as_str()).filter(|a| !a.is_empty());
+    m.set("mission_art", image(art.unwrap_or("blank")));
     let (lo, hi) = to.map_or((1, 1), |t| t.levels);
     m.set("mission_levels", Value::Text(format!("레벨 {lo} ~ {hi}")));
     m.set(
@@ -249,7 +287,11 @@ pub fn fill_missions(m: &mut ValueMap, w: &World, a: &Arsenal, view: &Armory) {
     let camps = to.map_or(&[][..], |t| &t.camps).iter().map(|c| {
         row(vec![
             ("name", text(&c.name)),
-            ("level", Value::Text(format!("Lv {}", c.level))),
+            ("level", {
+                let done = to.is_some_and(|t| a.progress.is_cleared(&t.map, &c.name));
+                let state = if done { " · 제압" } else { "" };
+                Value::Text(format!("Lv {}{state}", c.level))
+            }),
             ("boss", Value::Bool(c.boss)),
         ])
     });
@@ -272,7 +314,7 @@ pub fn fill_missions(m: &mut ValueMap, w: &World, a: &Arsenal, view: &Armory) {
 }
 
 /// 이 화면들에 나올 수 있는 글자.
-pub const LETTERS: &str = "회복하는보호초준비됨까머리다음탄폭발첫에추가마지막지금무기교체이번창피해증가함선출구레벨펴둔모듈없음개작동중고장Lv~";
+pub const LETTERS: &str = "회복하는보호초준비됨까머리다음탄폭발첫에추가마지막지금무기교체이번창피해증가함선출구레벨펴둔모듈없음개작동중고장Lv~먼저해방조건제압른지역곳을,?";
 
 #[cfg(test)]
 mod tests {

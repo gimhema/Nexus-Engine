@@ -108,6 +108,10 @@ pub struct Status {
     /// 반응해도 남을 확률 · 반응의 피해와 범위에 더하는 비율 — 건 무기의 옵션.
     keep: f32,
     power: (f32, f32),
+    /// 「연쇄 폭발」 로 옮아온 횟수.
+    pub(super) hops: u8,
+    /// 전투 비서가 건 것 — 그 화상은 내 처치로 치지 않는다.
+    pub(super) helped: bool,
 }
 
 impl Status {
@@ -118,6 +122,8 @@ impl Status {
             left: element.status_seconds(),
             keep: gear.keep,
             power: gear.power,
+            hops: 0,
+            helped: false,
         }
     }
 }
@@ -133,6 +139,10 @@ pub struct Afflict {
     stun_until: f32,
     slow_until: f32,
     weak_until: f32,
+    /// 「장갑 파쇄」 — 방패가 열려 있는 때.
+    pub(super) open_until: f32,
+    /// 「갈고리 사냥」 — 어디를 맞아도 약점인 때.
+    pub(super) bare_until: f32,
     /// 「과녁」 — 더 받는 피해 비율과 끝나는 시각.
     pub(super) mark: (f32, f32),
     /// 「한 꼬치」 — 묶음 번호, 끝나는 시각, 나누는 비율.
@@ -161,6 +171,23 @@ impl Afflict {
             self.statuses.remove(i);
         }
         Some((r, s))
+    }
+
+    /// 짝이 되는 상태를 써 버리고 반응을 돌려준다 — 비서의 것이라 옵션은 보지 않는다.
+    pub(super) fn spend(&mut self, with: Element) -> Option<Reaction> {
+        let of = |s: &Status| Reaction::of(s.element, with);
+        let i = self.statuses.iter().position(|s| of(s).is_some())?;
+        of(&self.statuses.remove(i))
+    }
+
+    /// 비서가 게이지를 쌓는다 — 걸려 있는 것은 시간만 늘리고, 자리가 없으면 걸지 않는다. 막 걸렸으면 `true`.
+    pub(super) fn seed(&mut self, status: Status, amount: f32, full: f32, now: f32) -> bool {
+        let same = |s: &&mut Status| s.element == status.element;
+        if let Some(s) = self.statuses.iter_mut().find(same) {
+            s.left = s.left.max(status.left);
+            return false;
+        }
+        self.statuses.len() < MAX_STATUS && self.build(status, amount, full, now)
     }
 
     /// 상태를 건다 — 이미 있으면 새로 고치고, 자리가 없으면 가장 오래된 것을 밀어낸다.
@@ -226,6 +253,23 @@ pub(super) enum Source {
     Turret,
     /// 전투 비서.
     Helper,
+    /// 비서가 일으킨 반응 · 비서가 건 화상.
+    Assist,
+    Smolder,
+}
+
+impl Source {
+    /// 플레이어가 한 것인가 — 처치가 조건인 특전과 옵션은 이것만 본다.
+    pub(super) fn mine(self) -> bool {
+        !matches!(
+            self,
+            Self::Turret | Self::Helper | Self::Assist | Self::Smolder
+        )
+    }
+
+    fn burns(self) -> bool {
+        matches!(self, Self::Burn | Self::Smolder)
+    }
 }
 
 /// 적에게 들어가는 피해 하나.
@@ -263,7 +307,7 @@ impl Enemy {
     }
 
     /// 상태가 걸리는 데 필요한 피해.
-    fn gauge_full(&self) -> f32 {
+    pub(super) fn gauge_full(&self) -> f32 {
         (self.max_health as f32 * GAUGE_RATIO)
             .round()
             .clamp(1.0, GAUGE_MAX * self.tough)
@@ -339,7 +383,7 @@ impl Enemy {
 
 impl World {
     /// 적이 다쳤다. 맞은 자리에 낼 이펙트를 돌려준다.
-    pub(super) fn strike(&mut self, i: usize, hit: Hit) -> ImpactKind {
+    pub(super) fn strike(&mut self, i: usize, mut hit: Hit) -> ImpactKind {
         let now = self.time;
         let gun = match hit.source {
             Source::Gun(g) => Some(g),
@@ -349,19 +393,29 @@ impl World {
         // 옵션이 만든 탄은 처치·머리·반응 옵션을 일으키지 않는다
         let trigger = gun.filter(|g| !g.made);
         let might = self.might();
-        let (soak, embers) = (self.soak(), self.perks.embers);
+        let (soak, life) = (self.soak(), self.status_life());
+        let (crit, crit_power) = (self.crit_chance(), self.crit_power());
+        let mine = hit.source.mine();
         let rng = &mut self.rng;
         let Some(e) = self.enemies.get_mut(i).filter(|e| e.alive()) else {
             return ImpactKind::Enemy;
         };
-        let blocked = e.guard > 0.0 && hit.source != Source::Burn && e.faces(hit.from);
-        // 이어진 적에게서 넘어온 피해에는 이미 레벨이 들어 있다
+        let blocked = e.guard > 0.0
+            && now >= e.afflict.open_until
+            && !hit.source.burns()
+            && e.faces(hit.from);
+        // 이어진 적에게서 넘어온 피해에는 이미 레벨과 특전이 들어 있다
         let mut damage = match hit.source {
             Source::Link => hit.damage,
+            _ if mine => hit.damage * might * super::agility::cull(e, self.perks.cull),
             _ => hit.damage * might,
         };
+        // 몸에 맞은 탄도 치명타가 될 수 있다
+        if gun.is_some() && !blocked && !hit.head {
+            hit.head = now < e.afflict.bare_until || (crit > 0.0 && next_f32(rng) < crit);
+        }
         if hit.head && !blocked {
-            damage *= HEAD_DAMAGE * (1.0 + gear.map_or(0.0, |g| g.head));
+            damage *= HEAD_DAMAGE * (1.0 + gear.map_or(0.0, |g| g.head) + crit_power);
         }
         if now < e.afflict.weak_until {
             damage *= WEAK;
@@ -392,8 +446,16 @@ impl World {
             left -= taken / k;
             shield_broke = e.shield <= 0.0;
         }
+        let tenths = |e: &Enemy| (e.max_health - e.health) * 10 / e.max_health.max(1);
+        let before = tenths(e);
         e.health -= left.round() as i32;
-        if !blocked && hit.source != Source::Burn {
+        // 보스는 체력이 10% 깎일 때마다 처치 한 번으로 친다. 쓰러뜨린 것은 아래에서
+        let bites = if e.boss() && e.health > 0 {
+            tenths(e) - before
+        } else {
+            0
+        };
+        if !blocked && !hit.source.burns() {
             e.flash = 0.08;
             // 큰 적은 웬만한 탄에 움찔하지 않는다 — 연사에 묶여 공격 동작이 안 보이지 않게
             if damage as i32 * 12 >= e.max_health {
@@ -404,7 +466,7 @@ impl World {
             e.alert = true;
             e.alerted_at = now;
         }
-        if !matches!(hit.source, Source::Turret | Source::Helper | Source::Burn) {
+        if mine && !hit.source.burns() {
             e.angry = now + super::posts::ANGRY;
         }
         let mut reaction = None;
@@ -416,7 +478,7 @@ impl World {
                 let full = e.gauge_full();
                 let amount = damage * (1.0 + gear.buildup) * soak * gun.soak;
                 let mut status = Status::new(gun.element, &gear);
-                status.left *= 1.0 + embers;
+                status.left *= life;
                 if e.afflict.build(status, amount, full, now) {
                     applied_status = Some(gun.element);
                 }
@@ -439,6 +501,11 @@ impl World {
         if let Some(el) = applied_status {
             self.sound(super::SoundEvent::StatusApplied(el));
         }
+        if mine {
+            for _ in 0..bites {
+                self.felled();
+            }
+        }
         let e = &mut self.enemies[i];
         // 산탄 여러 알이 같은 tick 에 맞아도 처치는 한 번
         if e.health <= 0 && e.died_at.is_none() {
@@ -460,8 +527,8 @@ impl World {
             if boss {
                 self.cores += 1;
             }
-            if !matches!(hit.source, Source::Turret | Source::Helper) {
-                self.breathe();
+            if mine {
+                self.felled();
             }
             self.drop_loot(i);
             self.drop_parts(i);
@@ -469,12 +536,12 @@ impl World {
         if let Some(g) = trigger.filter(|_| hit.head && !blocked) {
             self.on_headshot(&g, i);
         }
-        if hit.source != Source::Link {
+        if !matches!(hit.source, Source::Link | Source::Assist | Source::Smolder) {
             self.share_damage(i, damage);
         }
         if let Some((r, s)) = reaction {
             self.reacted();
-            self.react(r, i, (1.0 + s.power.0, 1.0 + s.power.1));
+            self.react(r, i, (1.0 + s.power.0, 1.0 + s.power.1), Some(s.hops), true);
             self.warmed();
             if trigger.is_some() {
                 self.chain(i, gear.map_or((0.0, 0, 0.0), |g| g.chain));
@@ -491,7 +558,7 @@ impl World {
 
     /// 무기와 상관없는 피해.
     #[cfg(test)]
-    pub(super) fn hurt_enemy(&mut self, i: usize, damage: i32, from: Vec3) -> ImpactKind {
+    pub(crate) fn hurt_enemy(&mut self, i: usize, damage: i32, from: Vec3) -> ImpactKind {
         self.strike(
             i,
             Hit {
@@ -535,19 +602,34 @@ impl World {
             let r = Element::ALL.iter().find_map(|b| Reaction::of(element, *b));
             if let Some(r) = r {
                 left -= 1;
-                self.react(r, i, (scale, 1.0));
+                self.react(r, i, (scale, 1.0), None, true);
             }
         }
     }
 
-    /// `i` 번 적의 자리에서 반응이 일어난다. `scale` 은 피해와 범위 (배).
-    fn react(&mut self, r: Reaction, i: usize, (scale, wide): (f32, f32)) {
+    /// `i` 번 적의 자리에서 반응이 일어난다. `scale` 은 피해와 범위 (배), `hops` 는 반응한 화상이 옮아온 횟수
+    /// (`None` 이면 더 옮지 않는다). `mine` 이 아니면 비서가 일으킨 것 — 다른 특전을 일으키지 않는다.
+    pub(super) fn react(
+        &mut self,
+        r: Reaction,
+        i: usize,
+        (scale, wide): (f32, f32),
+        hops: Option<u8>,
+        mine: bool,
+    ) {
         let now = self.time;
         let at = self.enemies[i].bounds().center();
         let (radius, power) = r.power();
         let might = self.might();
         let stun = self.perks.stun;
-        let radius = radius * wide * self.reaction_width();
+        let blast = r == Reaction::Explosion;
+        let grow = if blast { 1.0 + self.perks.blast } else { 1.0 };
+        let combo = if mine { self.reaction_width() } else { 1.0 };
+        let radius = radius * wide * combo * (1.0 + self.perks.wide) * grow;
+        let blast = blast && mine;
+        if blast {
+            self.blasted(at, radius);
+        }
         self.reacted = Some((r, now));
         self.sound_at(super::SoundEvent::Reaction(r), at);
         self.add_impact(
@@ -596,9 +678,19 @@ impl World {
                     damage: power * scale * organic * (1.0 - 0.5 * d / radius),
                     from: at,
                     head: false,
-                    source: Source::Reaction,
+                    source: if mine {
+                        Source::Reaction
+                    } else {
+                        Source::Assist
+                    },
                 },
             );
+            if blast {
+                self.blast_hit(k);
+                if let Some(hops) = hops.filter(|_| k != i) {
+                    self.spread_burn(k, hops);
+                }
+            }
         }
     }
 
@@ -624,10 +716,15 @@ impl World {
                 }
                 g.1 > 0.0
             });
-            if !a.has(Element::Fire) {
+            let Some(fire) = a.statuses.iter().find(|s| s.element == Element::Fire) else {
                 a.burn = 0.0;
                 continue;
-            }
+            };
+            let source = if fire.helped {
+                Source::Smolder
+            } else {
+                Source::Burn
+            };
             a.burn += dt;
             if a.burn >= BURN_TICK {
                 a.burn -= BURN_TICK;
@@ -638,7 +735,7 @@ impl World {
                         damage: BURN * BURN_TICK,
                         from,
                         head: false,
-                        source: Source::Burn,
+                        source,
                     },
                 );
             }

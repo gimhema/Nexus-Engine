@@ -1,14 +1,24 @@
-//! 특성 — 레벨마다 받는 포인트로 찍는다. 설계는 `TRAIT_DESIGN.md`.
+//! 특성 — 레벨마다 받는 포인트로 찍는다. 설계와 특전 목록은 `TRAIT_DESIGN.md`.
 //!
 //! | | |
 //! |---|---|
 //! | 표 | `<프로젝트>/tables/traits.json`. 없으면 특성이 없는 게임이다 |
 //! | 포인트 | `레벨 - 1`. 저장하는 것은 찍은 단계뿐이다 ([`Arsenal::traits`]) |
-//! | 줄 | 같은 계열의 윗줄에 쓴 포인트로 열린다. 맨 아랫줄(핵심)은 계열마다 하나만 |
+//! | 티어 | 같은 계열의 아래 티어에 쓴 포인트로 열린다. 복합 특전은 두 계열에 쓴 포인트로 |
+//! | 준비 중 | `effect` 가 없는 특전. 화면에 보이지만 찍을 수 없다 |
 //! | 장비 칸 | 기본 3 + 찍은 칸, 최대 5. 줄면 넘친 무기는 보관함으로 — 가득 차 있어도 잃지 않는다 |
 //!
-//! 효과의 규칙은 `sim/perks.rs`. `effect` 가 없는 특성은 화면에 「준비 중」으로 나온다.
+//! **문턱은 찍을 수 있는 만큼까지만 요구한다** ([`TraitTable::reach`]). 만들어진 특전이 적은 동안 2티어가 영영
+//! 닫혀 있지 않게 하기 위해서다. 특전이 늘면 저절로 표의 값(5 · 12 · 8)이 된다.
+//!
+//! ## 특전 더하기
+//!
+//! 1. 있는 효과를 쓰면 표에 한 줄. 같은 효과를 둘이 쓰면 값이 더해진다.
+//! 2. 새 효과는 [`EFFECTS`] 에 한 줄(이름 · 값의 이름 · 넣을 곳)과 `sim/perks.rs` 의 값 하나, 그리고 하는 일.
+//!
+//! 모르는 효과나 빠진 값은 표를 읽을 때 알린다.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use nexus_ui::{Row, Value, ValueMap};
@@ -16,43 +26,106 @@ use serde::Deserialize;
 
 use crate::loot::{Arsenal, BASE_SLOTS};
 use crate::sim::perks::Perks;
+use crate::sim::rig::ShieldSpec;
 
 const TABLE: &str = "tables/traits.json";
 /// 장비 칸의 상한.
 pub const SLOTS_MAX: usize = 5;
-const ROWS: usize = 4;
+pub const TIERS: usize = 3;
 
 /// 코드가 아는 효과.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Effect {
-    /// 장비 칸 +N.
-    Slots,
-    Switch,
-    Holster,
-    Embers,
-    Warm,
-    Steady,
-    Cross,
-    Sprint,
-    Dodge,
-    Ghost,
-    AirAim,
-    Rope,
-    AirMoves,
-    Leech,
-    Venom,
-    Quiet,
-    Wounds,
-    Scrap,
-    Stun,
-    Combo,
-    Frenzy,
-    Pulse,
-    Meteor,
-    Defy,
-    Decoy,
+struct Effect {
+    id: &'static str,
+    /// 표에 적을 값의 이름.
+    values: &'static [&'static str],
+    /// 찍은 단계의 값을 `values` 차례로 받아 넣는다.
+    put: fn(&mut Perks, &[f32]),
 }
+
+const fn effect(
+    id: &'static str,
+    values: &'static [&'static str],
+    put: fn(&mut Perks, &[f32]),
+) -> Effect {
+    Effect { id, values, put }
+}
+
+const EFFECTS: &[Effect] = &[
+    effect("slots", &["count"], |p, v| p.slots += v[0]),
+    effect("switch", &["share"], |p, v| p.switch += v[0]),
+    effect("holster", &["seconds"], |p, v| p.holster = v[0]),
+    effect("embers", &["share"], |p, v| p.embers += v[0]),
+    effect("warm", &["share"], |p, v| p.warm += v[0]),
+    effect("steady", &["times"], |p, v| p.steady = v[0]),
+    effect("cross", &["share"], |p, v| p.cross += v[0]),
+    effect("blast", &["share"], |p, v| p.blast += v[0]),
+    effect("ward_boost", &["share"], |p, v| p.ward_boost += v[0]),
+    effect("health", &["share"], |p, v| p.health += v[0]),
+    effect("warm_up", &["share"], |p, v| p.warm_up += v[0]),
+    effect("chain_blast", &["chance"], |p, v| p.chain_blast += v[0]),
+    effect("reactive", &["over"], |p, v| p.reactive = v[0]),
+    effect("adapt", &["seconds"], |p, v| p.adapt += v[0]),
+    effect("unyielding", &["seconds"], |p, v| p.unyielding += v[0]),
+    effect("blast_proof", &["share"], |p, v| p.blast_proof += v[0]),
+    effect("crack", &["seconds"], |p, v| p.crack += v[0]),
+    effect("intercept", &["times"], |p, v| p.intercept = v[0]),
+    effect("siphon", &["chance", "share"], |p, v| {
+        p.siphon = (v[0], v[1])
+    }),
+    effect("mending", &["share"], |p, v| p.mending += v[0]),
+    effect("nova", &["damage", "radius"], |p, v| p.nova = (v[0], v[1])),
+    effect("sprint", &["share"], |p, v| p.sprint += v[0]),
+    effect("dodge", &["share"], |p, v| p.dodge += v[0]),
+    effect("ghost", &["share"], |p, v| p.ghost += v[0]),
+    effect("air_aim", &["share"], |p, v| p.air_aim += v[0]),
+    effect("rope", &["range"], |p, v| p.rope += v[0]),
+    effect("air_moves", &["jumps", "hover"], |p, v| {
+        p.air_jumps += v[0];
+        p.hover += v[1];
+    }),
+    effect("pace", &["share"], |p, v| p.pace += v[0]),
+    effect("jump_pack", &["hover", "refill"], |p, v| {
+        p.hover += v[0];
+        p.refuel += v[1];
+    }),
+    effect("grapple", &["speed", "range"], |p, v| {
+        p.reel += v[0];
+        p.rope += v[1];
+    }),
+    effect("dodges", &["count", "seconds"], |p, v| {
+        p.dodges += v[0];
+        p.evade += v[1];
+    }),
+    effect("crit", &["chance"], |p, v| p.crit += v[0]),
+    effect("inertia", &["share"], |p, v| p.inertia += v[0]),
+    effect("run_reload", &["share"], |p, v| p.run_reload += v[0]),
+    effect("grip", &["share", "seconds"], |p, v| p.grip = (v[0], v[1])),
+    effect("paper", &["count"], |p, v| p.paper += v[0]),
+    effect("cull", &["share", "cap"], |p, v| p.cull = (v[0], v[1])),
+    effect("heavy_blow", &["share"], |p, v| p.heavy_blow += v[0]),
+    effect("hook", &["daze", "open"], |p, v| p.hook = (v[0], v[1])),
+    effect("linger", &["time", "range"], |p, v| {
+        p.linger += v[0];
+        p.wide += v[1];
+    }),
+    effect("rounds", &["times"], |p, v| p.rounds = v[0]),
+    effect("assist", &["wait"], |p, v| p.assist = v[0]),
+    effect("first_aid", &["radius", "share"], |p, v| {
+        p.aid = (v[0], v[1])
+    }),
+    effect("leech", &["share"], |p, v| p.leech += v[0]),
+    effect("venom", &["seconds"], |p, v| p.venom += v[0]),
+    effect("quiet", &["share"], |p, v| p.quiet += v[0]),
+    effect("wounds", &["share"], |p, v| p.wounds += v[0]),
+    effect("scrap", &["share"], |p, v| p.scrap += v[0]),
+    effect("stun", &["share"], |p, v| p.stun += v[0]),
+    effect("combo", &["share"], |p, v| p.combo += v[0]),
+    effect("frenzy", &["seconds"], |p, v| p.frenzy += v[0]),
+    effect("pulse", &["share"], |p, v| p.pulse += v[0]),
+    effect("meteor", &["seconds"], |p, v| p.meteor += v[0]),
+    effect("defy", &["share"], |p, v| p.defy += v[0]),
+    effect("decoy", &["seconds"], |p, v| p.decoy += v[0]),
+];
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,30 +133,44 @@ pub struct Line {
     pub id: String,
     pub name: String,
     pub text: String,
+    /// 첫 포인트를 쓰면 생기는 기본 실드. 만들어 입은 실드가 있으면 그쪽을 쓴다.
+    #[serde(default)]
+    pub shield: Option<ShieldSpec>,
 }
 
-/// 특성 하나.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Passive,
+    Active,
+    Tool,
+}
+
+/// 특전 하나.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Trait {
     pub id: String,
     pub name: String,
     pub line: String,
-    /// 1~4. 4 는 핵심 특성.
-    pub row: usize,
+    /// 1~3. 복합 특전은 적지 않는다.
+    #[serde(default)]
+    pub tier: usize,
+    /// 복합 특전의 다른 계열.
+    #[serde(default)]
+    pub with: Option<String>,
+    #[serde(default)]
+    pub kind: Kind,
     #[serde(default = "one")]
     pub cost: u32,
-    /// 단계마다의 값.
-    pub by: Vec<f32>,
-    /// `{%}` 는 값을 백분율로, `{n}` 은 그대로 넣는다.
+    /// `{이름}` 은 값을 그대로, `{이름%}` 는 백분율로 넣는다.
     pub text: String,
-    /// 마지막 단계에 더 붙는 글과 그 값.
     #[serde(default)]
-    pub top: String,
+    pub effect: Option<String>,
+    /// 값의 이름 → 단계마다의 값.
     #[serde(default)]
-    pub top_by: f32,
-    #[serde(default)]
-    pub effect: Option<Effect>,
+    pub values: BTreeMap<String, Vec<f32>>,
 }
 
 fn one() -> u32 {
@@ -91,24 +178,85 @@ fn one() -> u32 {
 }
 
 impl Trait {
+    /// 단계 수.
     #[must_use]
     pub fn max(&self) -> u32 {
-        self.by.len() as u32
+        self.values.values().next().map_or(1, Vec::len) as u32
+    }
+
+    /// 게임에 하는 일이 있는가.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        self.effect.is_some()
+    }
+
+    fn effect(&self) -> Option<&'static Effect> {
+        let id = self.effect.as_deref()?;
+        EFFECTS.iter().find(|e| e.id == id)
+    }
+
+    fn in_line(&self, line: &str) -> bool {
+        self.line == line || self.with.as_deref() == Some(line)
     }
 
     /// `rank` 단계(1 부터)의 설명.
     #[must_use]
     pub fn describe(&self, rank: u32) -> String {
-        let put = |text: &str, v: f32| {
-            text.replace("{%}", &format!("{}%", (v * 100.0).round()))
-                .replace("{n}", &format!("{v}"))
-        };
-        let v = self.by.get(rank as usize - 1).copied().unwrap_or(0.0);
-        let mut text = put(&self.text, v);
-        if rank == self.max() {
-            text += &put(&self.top, self.top_by);
+        let mut text = self.text.clone();
+        for (name, by) in &self.values {
+            let v = by.get(rank as usize - 1).copied().unwrap_or(0.0);
+            text = text
+                .replace(
+                    &format!("{{{name}%}}"),
+                    &format!("{}%", (v * 100.0).round()),
+                )
+                .replace(&format!("{{{name}}}"), &format!("{v}"));
         }
         text
+    }
+
+    fn check(&self, table: &TraitTable) -> Result<(), String> {
+        let line = |id: &str| table.lines.iter().any(|l| l.id == id);
+        if !line(&self.line) || !self.with.as_deref().is_none_or(line) {
+            return Err(String::from("없는 계열"));
+        }
+        match &self.with {
+            Some(with) if *with == self.line || self.tier != 0 => {
+                return Err(String::from("복합은 서로 다른 두 계열, 티어 없음"));
+            }
+            None if !(1..=TIERS).contains(&self.tier) => {
+                return Err(format!("티어는 1~{TIERS}"));
+            }
+            _ => {}
+        }
+        if self.cost == 0 {
+            return Err(String::from("포인트는 1 이상"));
+        }
+        let Some(id) = &self.effect else {
+            return Ok(());
+        };
+        let Some(effect) = self.effect() else {
+            return Err(format!("모르는 효과 {id}"));
+        };
+        if let Some(name) = effect
+            .values
+            .iter()
+            .find(|v| !self.values.contains_key(**v))
+        {
+            return Err(format!("값 {name} 이 없음"));
+        }
+        if let Some(name) = self
+            .values
+            .keys()
+            .find(|v| !effect.values.contains(&v.as_str()))
+        {
+            return Err(format!("효과 {id} 에 없는 값 {name}"));
+        }
+        let ranks = self.max() as usize;
+        if ranks == 0 || self.values.values().any(|v| v.len() != ranks) {
+            return Err(String::from("단계 수는 1 이상이고 값마다 같아야 함"));
+        }
+        Ok(())
     }
 }
 
@@ -116,8 +264,10 @@ impl Trait {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TraitTable {
-    /// 줄마다 여는 데 필요한 포인트.
-    pub need: [u32; ROWS],
+    /// 티어마다 여는 데 필요한 포인트.
+    pub need: [u32; TIERS],
+    /// 복합 특전을 여는 데 두 계열에 각각 필요한 포인트.
+    pub blend: u32,
     pub lines: Vec<Line>,
     pub traits: Vec<Trait>,
 }
@@ -125,11 +275,15 @@ pub struct TraitTable {
 /// 찍을 수 없는 까닭.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
+    /// 아직 만들지 않은 특전.
+    Soon,
     Full,
-    /// 같은 계열의 다른 핵심 특성을 찍었다.
-    Taken,
-    /// 윗줄에 포인트가 이만큼 모자란다.
-    Row(u32),
+    /// 장비 칸이 이미 상한이다.
+    Slots,
+    /// 아래 티어에 포인트가 이만큼 모자란다.
+    Tier(u32),
+    /// 복합 — 표의 몇째 계열에 이만큼 모자란다.
+    Blend(usize, u32),
     Points,
 }
 
@@ -149,18 +303,9 @@ impl TraitTable {
 
     fn check(&self) -> Result<(), String> {
         for (i, t) in self.traits.iter().enumerate() {
-            let bad = |why: &str| Err(format!("{} — {why}", t.name));
-            if !self.lines.iter().any(|l| l.id == t.line) {
-                return bad("없는 계열");
-            }
-            if !(1..=ROWS).contains(&t.row) {
-                return bad("줄은 1~4");
-            }
-            if t.by.is_empty() || t.cost == 0 {
-                return bad("단계와 포인트는 1 이상");
-            }
+            t.check(self).map_err(|e| format!("{} — {e}", t.name))?;
             if self.traits[..i].iter().any(|o| o.id == t.id) {
-                return bad("같은 id 가 둘");
+                return Err(format!("{} — 같은 id 가 둘", t.name));
             }
         }
         Ok(())
@@ -169,6 +314,24 @@ impl TraitTable {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.traits.is_empty()
+    }
+
+    /// 이 계열의 `below` 아래 티어에 지금 쓸 수 있는 포인트. 다른 계열에서 상한이 찰 수 있는 장비 칸은 뺀다.
+    fn reach(&self, line: &str, below: usize) -> u32 {
+        let open = self.traits.iter().filter(|t| {
+            t.with.is_none()
+                && t.line == line
+                && t.tier < below
+                && t.ready()
+                && t.effect.as_deref() != Some("slots")
+        });
+        open.map(|t| t.cost * t.max()).sum()
+    }
+
+    /// 이 계열의 `tier` 를 여는 데 필요한 포인트.
+    #[must_use]
+    pub fn need(&self, line: &str, tier: usize) -> u32 {
+        self.need[tier - 1].min(self.reach(line, tier))
     }
 }
 
@@ -183,23 +346,41 @@ impl Arsenal {
         rows.map(|t| t.cost * self.trait_rank(&t.id)).sum()
     }
 
+    /// 이 계열의 `below` 아래 티어에 쓴 포인트. 복합 특전은 어느 계열에도 치지 않는다.
+    fn spent_in(&self, table: &TraitTable, line: &str, below: usize) -> u32 {
+        self.spent(table, |t| {
+            t.with.is_none() && t.line == line && t.tier < below
+        })
+    }
+
     /// 아직 쓰지 않은 포인트.
     #[must_use]
     pub fn trait_points(&self, table: &TraitTable) -> u32 {
         (self.rank.level - 1).saturating_sub(self.spent(table, |_| true))
     }
 
-    /// 윗줄들에 모자라는 포인트.
-    fn short(&self, table: &TraitTable, t: &Trait) -> u32 {
-        let above = self.spent(table, |o| o.line == t.line && o.row < t.row);
-        table.need[t.row - 1].saturating_sub(above)
-    }
-
-    fn rival(&self, table: &TraitTable, t: &Trait) -> bool {
-        t.row == ROWS
-            && table.traits.iter().any(|o| {
-                o.row == ROWS && o.line == t.line && o.id != t.id && self.trait_rank(&o.id) > 0
-            })
+    /// 이 특전의 문턱을 넘었나.
+    fn unlocked(&self, table: &TraitTable, t: &Trait) -> Result<(), Refusal> {
+        let Some(with) = &t.with else {
+            let need = table.need(&t.line, t.tier);
+            let short = need.saturating_sub(self.spent_in(table, &t.line, t.tier));
+            return if short > 0 {
+                Err(Refusal::Tier(short))
+            } else {
+                Ok(())
+            };
+        };
+        for (i, line) in table.lines.iter().enumerate() {
+            if line.id != t.line && line.id != *with {
+                continue;
+            }
+            let need = table.blend.min(table.reach(&line.id, usize::MAX));
+            let short = need.saturating_sub(self.spent_in(table, &line.id, usize::MAX));
+            if short > 0 {
+                return Err(Refusal::Blend(i, short));
+            }
+        }
+        Ok(())
     }
 
     /// 한 단계 더 찍을 수 있나.
@@ -207,21 +388,23 @@ impl Arsenal {
     /// # Errors
     /// 찍을 수 없는 까닭.
     pub fn can_invest(&self, table: &TraitTable, t: &Trait) -> Result<(), Refusal> {
-        let short = self.short(table, t);
-        if self.trait_rank(&t.id) >= t.max() {
-            Err(Refusal::Full)
-        } else if self.rival(table, t) {
-            Err(Refusal::Taken)
-        } else if short > 0 {
-            Err(Refusal::Row(short))
-        } else if self.trait_points(table) < t.cost {
-            Err(Refusal::Points)
-        } else {
-            Ok(())
+        if !t.ready() {
+            return Err(Refusal::Soon);
         }
+        if self.trait_rank(&t.id) >= t.max() {
+            return Err(Refusal::Full);
+        }
+        if t.effect.as_deref() == Some("slots") && self.capacity >= SLOTS_MAX {
+            return Err(Refusal::Slots);
+        }
+        self.unlocked(table, t)?;
+        if self.trait_points(table) < t.cost {
+            return Err(Refusal::Points);
+        }
+        Ok(())
     }
 
-    /// 표의 `i` 번 특성을 한 단계 찍는다.
+    /// 표의 `i` 번 특전을 한 단계 찍는다.
     pub fn invest(&mut self, table: &TraitTable, i: usize) -> bool {
         let Some(t) = table.traits.get(i) else {
             return false;
@@ -242,80 +425,61 @@ impl Arsenal {
         any
     }
 
-    /// 표나 저장 파일이 바뀌어 규칙에 맞지 않으면 모두 되돌려 준다. 표를 못 읽었으면 찍은 것을 건드리지 않는다.
+    /// 표나 저장 파일이 바뀌어 맞지 않게 된 것만 되돌려 준다 — 없어진 특전, 줄어든 단계, 문턱이 닫힌 것.
+    /// 레벨보다 많이 썼으면 무엇을 뺄지 알 수 없으므로 모두 되돌린다. 표를 못 읽었으면 건드리지 않는다.
     pub fn settle_traits(&mut self, table: &TraitTable) {
         if !table.is_empty() {
-            let known = |id: &String| table.traits.iter().any(|t| t.id == *id);
-            let fits = |t: &Trait| {
-                let rank = self.trait_rank(&t.id);
-                rank == 0 || (rank <= t.max() && self.short(table, t) == 0 && !self.rival(table, t))
-            };
-            let legal = self.traits.keys().all(known)
-                && table.traits.iter().all(fits)
-                && self.spent(table, |_| true) < self.rank.level;
-            if !legal {
+            let find = |id: &str| table.traits.iter().find(|t| t.id == id && t.ready());
+            self.traits.retain(|id, rank| {
+                *rank = (*rank).min(find(id).map_or(0, Trait::max));
+                *rank > 0
+            });
+            // 하나를 빼면 그것으로 열렸던 것도 닫힌다
+            while let Some(id) = table
+                .traits
+                .iter()
+                .filter(|t| self.trait_rank(&t.id) > 0 && self.unlocked(table, t).is_err())
+                .map(|t| t.id.clone())
+                .next()
+            {
+                self.traits.remove(&id);
+            }
+            if self.spent(table, |_| true) >= self.rank.level {
                 self.traits.clear();
             }
         }
         self.fit_slots(table);
     }
 
-    /// 찍은 특성의 값 — 월드가 쓴다.
+    /// 찍은 특전의 값 — 월드가 쓴다.
     #[must_use]
     pub fn perks(&self, table: &TraitTable) -> Perks {
-        let mut p = Perks::default();
+        let mut p = Perks {
+            helper_element: self.helper_element,
+            ..Perks::default()
+        };
         for t in &table.traits {
-            let rank = self.trait_rank(&t.id);
-            let (Some(effect), Some(v)) = (t.effect, self.value(t)) else {
+            let Some(i) = (self.trait_rank(&t.id) as usize).checked_sub(1) else {
                 continue;
             };
-            let top = if rank == t.max() { t.top_by } else { 0.0 };
-            match effect {
-                Effect::Slots => {}
-                Effect::Switch => p.switch = v,
-                Effect::Holster => p.holster = v,
-                Effect::Embers => p.embers = v,
-                Effect::Warm => p.warm = v,
-                Effect::Steady => p.steady = v.max(top),
-                Effect::Cross => p.cross = v,
-                Effect::Sprint => p.sprint = v,
-                Effect::Dodge => p.dodge = v,
-                Effect::Ghost => p.ghost = v,
-                Effect::AirAim => p.air_aim = v,
-                Effect::Rope => p.rope = v,
-                Effect::AirMoves => (p.air_jumps, p.hover) = (v, top),
-                Effect::Leech => p.leech = v,
-                Effect::Venom => p.venom = v,
-                Effect::Quiet => p.quiet = v,
-                Effect::Wounds => p.wounds = v,
-                Effect::Scrap => p.scrap = v,
-                Effect::Stun => p.stun = v,
-                Effect::Combo => p.combo = v,
-                Effect::Frenzy => p.frenzy = v,
-                Effect::Pulse => p.pulse = v,
-                Effect::Meteor => p.meteor = v,
-                Effect::Defy => p.defy = v,
-                Effect::Decoy => p.decoy = v,
+            let Some(effect) = t.effect() else { continue };
+            let value = |name: &&str| t.values.get(*name)?.get(i).copied();
+            if let Some(v) = effect.values.iter().map(value).collect::<Option<Vec<_>>>() {
+                (effect.put)(&mut p, &v);
+            }
+        }
+        for line in &table.lines {
+            if line.shield.is_some() && self.spent_in(table, &line.id, usize::MAX) > 0 {
+                p.ward = line.shield;
             }
         }
         p
     }
 
-    /// 찍은 단계의 값.
-    fn value(&self, t: &Trait) -> Option<f32> {
-        let i = (self.trait_rank(&t.id) as usize).checked_sub(1)?;
-        t.by.get(i).copied()
-    }
-
-    /// 장비 칸을 찍은 특성에 맞춘다.
+    /// 장비 칸을 찍은 특전에 맞춘다.
     fn fit_slots(&mut self, table: &TraitTable) {
-        let more: f32 = table
-            .traits
-            .iter()
-            .filter(|t| t.effect == Some(Effect::Slots))
-            .filter_map(|t| self.value(t))
-            .sum();
-        self.capacity = (BASE_SLOTS + more as usize).min(SLOTS_MAX);
+        let more = self.perks(table).slots as usize;
+        self.capacity = (BASE_SLOTS + more).min(SLOTS_MAX);
         let extra = self
             .equipped
             .split_off(self.equipped.len().min(self.capacity));
@@ -323,8 +487,8 @@ impl Arsenal {
     }
 }
 
-/// 특성 화면의 값. `home` 은 되돌릴 수 있는 곳(대기실)인가.
-pub fn fill(m: &mut ValueMap, a: &Arsenal, table: &TraitTable, home: bool) {
+/// 특성 화면의 값. `at` 은 펼친 계열, `home` 은 되돌릴 수 있는 곳(대기실)인가.
+pub fn fill(m: &mut ValueMap, a: &Arsenal, table: &TraitTable, at: usize, home: bool) {
     let int = |v: u32| Value::Int(i64::from(v));
     let left = a.trait_points(table);
     m.set("trait_points", int(left));
@@ -341,56 +505,92 @@ pub fn fill(m: &mut ValueMap, a: &Arsenal, table: &TraitTable, home: bool) {
     };
     m.set("trait_note", Value::Text(note.to_owned()));
     for (n, line) in table.lines.iter().enumerate() {
-        let spent = a.spent(table, |t| t.line == line.id);
-        let head = format!("{} · {spent}", line.name);
-        m.set(format!("trait_line_{}", n + 1).as_str(), Value::Text(head));
+        let spent = a.spent_in(table, &line.id, usize::MAX);
+        let n = n + 1;
         m.set(
-            format!("trait_line_text_{}", n + 1).as_str(),
-            Value::Text(line.text.clone()),
+            format!("trait_line_{n}").as_str(),
+            Value::Text(format!("{} · {spent}", line.name)),
         );
-        let mut rows: Vec<(usize, &Trait)> = table
+        m.set(
+            format!("trait_line_on_{n}").as_str(),
+            Value::Bool(n == at + 1),
+        );
+    }
+    let Some(line) = table.lines.get(at) else {
+        return;
+    };
+    m.set("trait_line_text", Value::Text(line.text.clone()));
+    for tier in 1..=TIERS {
+        let need = table.need(&line.id, tier);
+        let head = if need == 0 {
+            format!("{tier}티어")
+        } else {
+            let spent = a.spent_in(table, &line.id, tier).min(need);
+            format!("{tier}티어 · {spent}/{need}")
+        };
+        m.set(format!("trait_tier_{tier}").as_str(), Value::Text(head));
+        // 복합 특전은 두 계열 모두의 마지막 열 끝에
+        let own = table
             .traits
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.line == line.id)
-            .collect();
-        rows.sort_by_key(|(_, t)| t.row);
-        let rows = rows.into_iter().map(|(i, t)| {
-            let rank = a.trait_rank(&t.id);
-            let state = a.can_invest(table, t);
-            let note = match state {
-                Ok(()) => format!("{}포인트", t.cost),
-                Err(Refusal::Full) => String::from("완료"),
-                Err(Refusal::Taken) => String::from("하나만 선택"),
-                Err(Refusal::Row(n)) => format!("윗줄에 {n} 더"),
-                Err(Refusal::Points) => String::from("포인트 부족"),
-            };
-            let ready = if t.effect.is_some() {
-                ""
-            } else {
-                "준비 중 · "
-            };
-            let text = t.describe((rank + 1).min(t.max()));
-            Row::from([
-                (String::from("id"), Value::Int(i as i64)),
-                (String::from("name"), Value::Text(t.name.clone())),
-                (
-                    String::from("rank"),
-                    Value::Text(format!("{rank}/{}", t.max())),
-                ),
-                (String::from("text"), Value::Text(format!("{ready}{text}"))),
-                (String::from("note"), Value::Text(note)),
-                (String::from("open"), Value::Bool(state.is_ok())),
-                (String::from("taken"), Value::Bool(rank > 0)),
-                (
-                    String::from("locked"),
-                    Value::Bool(matches!(state, Err(Refusal::Taken | Refusal::Row(_)))),
-                ),
-                (String::from("core"), Value::Bool(t.row == ROWS)),
-            ])
-        });
-        m.set_list(format!("traits_{}", n + 1).as_str(), rows.collect());
+            .filter(|(_, t)| t.with.is_none() && t.line == line.id && t.tier == tier);
+        let blends = table
+            .traits
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| tier == TIERS && t.with.is_some() && t.in_line(&line.id));
+        let rows = own.chain(blends).map(|(i, t)| row(a, table, i, t));
+        m.set_list(format!("traits_{tier}").as_str(), rows.collect());
     }
+}
+
+fn row(a: &Arsenal, table: &TraitTable, i: usize, t: &Trait) -> Row {
+    let rank = a.trait_rank(&t.id);
+    let state = a.can_invest(table, t);
+    let note = match state {
+        Ok(()) => format!("{}포인트", t.cost),
+        Err(Refusal::Soon) => String::from("준비 중"),
+        Err(Refusal::Full) => String::from("완료"),
+        Err(Refusal::Slots) => format!("최대 {SLOTS_MAX}칸"),
+        Err(Refusal::Tier(n)) => format!("아래 티어에 {n} 더"),
+        Err(Refusal::Blend(line, n)) => format!("{}에 {n} 더", table.lines[line].name),
+        Err(Refusal::Points) => String::from("포인트 부족"),
+    };
+    let name = match (t.kind, &t.with) {
+        (_, Some(_)) => format!("복합 · {}", t.name),
+        (Kind::Active, _) => format!("액티브 · {}", t.name),
+        (Kind::Tool, _) => format!("도구 · {}", t.name),
+        (Kind::Passive, _) => t.name.clone(),
+    };
+    let steps = if t.ready() {
+        format!("{rank}/{}", t.max())
+    } else {
+        String::new()
+    };
+    Row::from([
+        (String::from("id"), Value::Int(i as i64)),
+        (String::from("name"), Value::Text(name)),
+        (String::from("rank"), Value::Text(steps)),
+        (
+            String::from("text"),
+            Value::Text(t.describe((rank + 1).min(t.max()))),
+        ),
+        (String::from("note"), Value::Text(note)),
+        (String::from("open"), Value::Bool(state.is_ok())),
+        (String::from("taken"), Value::Bool(rank > 0)),
+        (
+            String::from("locked"),
+            Value::Bool(matches!(
+                state,
+                Err(Refusal::Soon | Refusal::Slots | Refusal::Tier(_) | Refusal::Blend(..))
+            )),
+        ),
+        (
+            String::from("special"),
+            Value::Bool(t.kind != Kind::Passive || t.with.is_some()),
+        ),
+    ])
 }
 
 #[cfg(test)]
@@ -409,36 +609,66 @@ mod tests {
         (loot, a)
     }
 
-    /// 한 계열의 세 줄을 다 찍는다 (장비 칸까지 16포인트).
-    fn fill_line(a: &mut Arsenal, t: &TraitTable, line: &str) {
-        for row in 1..ROWS {
-            for (i, x) in t.traits.iter().enumerate() {
-                if x.line == line && x.row == row {
-                    while a.trait_rank(&x.id) < x.max() {
-                        assert!(a.invest(t, i), "{}", x.name);
-                    }
+    fn take(a: &mut Arsenal, t: &TraitTable, id: &str, ranks: u32) {
+        for _ in 0..ranks {
+            assert!(a.invest(t, at(t, id)), "{id}");
+        }
+    }
+
+    /// 특전이 넉넉한 표 — 다 만들어졌을 때의 문턱을 본다.
+    fn full() -> TraitTable {
+        let mut traits = Vec::new();
+        for line in ["a", "b", "c"] {
+            for (tier, n) in [(1, 3), (2, 5), (3, 2)] {
+                for i in 0..n {
+                    let ranks = ["[1,2,3]", "[1,2]", "[1]"][tier - 1];
+                    traits.push(format!(
+                        r#"{{"id":"{line}{tier}{i}","name":"","line":"{line}","tier":{tier},"text":"","effect":"leech","values":{{"share":{ranks}}}}}"#
+                    ));
                 }
             }
         }
+        traits.push(String::from(
+            r#"{"id":"ab","name":"","line":"a","with":"b","text":"","effect":"leech","values":{"share":[1]}}"#,
+        ));
+        let line = |id| format!(r#"{{"id":"{id}","name":"","text":""}}"#);
+        let table: TraitTable = serde_json::from_str(&format!(
+            r#"{{"need":[0,5,12],"blend":8,"lines":[{},{},{}],"traits":[{}]}}"#,
+            line("a"),
+            line("b"),
+            line("c"),
+            traits.join(",")
+        ))
+        .unwrap();
+        table.check().unwrap();
+        table
     }
 
     #[test]
     fn the_table_matches_the_design() {
         let t = table().traits;
-        assert_eq!((t.lines.len(), t.traits.len()), (3, 27));
+        assert_eq!((t.need, t.blend, t.lines.len()), ([0, 5, 12], 8, 3));
         for line in &t.lines {
-            let cost = |row: usize| -> u32 {
-                let rows = t
-                    .traits
-                    .iter()
-                    .filter(|x| x.line == line.id && x.row == row);
-                rows.map(|x| x.cost * x.max()).sum()
-            };
-            assert_eq!([cost(1), cost(2), cost(3), cost(4)], [6, 6, 4, 2]);
-            let slots = |x: &&Trait| x.line == line.id && x.effect == Some(Effect::Slots);
-            assert_eq!(t.traits.iter().filter(slots).count(), 1);
+            let own = |x: &&Trait| x.line == line.id && x.with.is_none();
+            let slots: Vec<_> = t
+                .traits
+                .iter()
+                .filter(own)
+                .filter(|x| x.effect.as_deref() == Some("slots"))
+                .map(|x| (x.tier, x.cost))
+                .collect();
+            assert_eq!(slots, [(2, 2)], "{}", line.name);
+            for tier in 1..=TIERS {
+                assert!(t.traits.iter().filter(own).any(|x| x.tier == tier));
+            }
         }
         for x in &t.traits {
+            let most = if x.kind == Kind::Passive {
+                [1, 3, 2, 1][x.tier]
+            } else {
+                1
+            };
+            assert!((1..=most).contains(&x.max()), "{}", x.name);
             for rank in 1..=x.max() {
                 assert!(!x.describe(rank).contains('{'), "{}", x.name);
             }
@@ -446,44 +676,87 @@ mod tests {
     }
 
     #[test]
-    fn rows_open_with_points_and_only_one_core_is_taken() {
-        let (loot, mut a) = hero(1);
-        let t = &loot.traits;
-        assert!(!a.invest(t, at(t, "quick_hands")), "1레벨은 포인트가 없다");
-        a.rank.level = 30;
-        let slot = &t.traits[at(t, "extra_belt")];
-        assert_eq!(a.can_invest(t, slot), Err(Refusal::Row(8)));
-        fill_line(&mut a, t, "firepower");
-        assert_eq!(a.trait_points(t), 13);
-        assert!(a.invest(t, at(t, "fire_play")));
-        let other = &t.traits[at(t, "while_hot")];
-        assert_eq!(a.can_invest(t, other), Err(Refusal::Taken));
-        // 남은 12 로 둘째 장비 칸까지는 닿고 핵심은 못 찍는다
-        for id in ["light_feet", "once_more"] {
-            for _ in 0..3 {
-                assert!(a.invest(t, at(t, id)));
-            }
-        }
-        assert!(a.invest(t, at(t, "afterimage")) && a.invest(t, at(t, "afterimage")));
-        assert!(a.invest(t, at(t, "light_load")));
-        assert_eq!((a.capacity, a.trait_points(t)), (5, 2));
-        assert_eq!(
-            a.can_invest(t, &t.traits[at(t, "keep_moving")]),
-            Err(Refusal::Row(3))
+    fn mistakes_in_the_table_are_reported() {
+        let base = || full();
+        let broken = |f: fn(&mut Trait)| {
+            let mut t = base();
+            f(&mut t.traits[0]);
+            t.check().unwrap_err()
+        };
+        assert!(broken(|t| t.effect = Some(String::from("gone"))).contains("모르는 효과"));
+        assert!(broken(|t| t.values.clear()).contains("share"));
+        assert!(
+            broken(|t| {
+                t.values.insert(String::from("radius"), vec![1.0; 3]);
+            })
+            .contains("radius")
         );
+        assert!(broken(|t| t.tier = 4).contains("티어"));
+        assert!(broken(|t| t.with = Some(String::from("b"))).contains("복합"));
+        assert!(broken(|t| t.line = String::from("z")).contains("계열"));
+        assert!(broken(|t| t.id = String::from("a11")).contains("같은 id"));
     }
 
-    /// 표의 값이 단계마다 그대로 효과가 된다. 효과가 없는 특성은 없다.
+    #[test]
+    fn tiers_open_at_five_and_twelve_and_blends_at_eight_and_eight() {
+        let t = full();
+        let (_, mut a) = hero(1);
+        let state = |a: &Arsenal, id: &str| a.can_invest(&t, &t.traits[at(&t, id)]);
+        assert_eq!(state(&a, "a10"), Err(Refusal::Points), "1레벨");
+        a.rank.level = 30;
+        assert_eq!(state(&a, "a20"), Err(Refusal::Tier(5)));
+        take(&mut a, &t, "a10", 3);
+        take(&mut a, &t, "a11", 2);
+        assert_eq!(state(&a, "a20"), Ok(()));
+        assert_eq!(state(&a, "a30"), Err(Refusal::Tier(7)));
+        assert_eq!(state(&a, "b20"), Err(Refusal::Tier(5)), "계열마다 따로");
+        assert_eq!(state(&a, "ab"), Err(Refusal::Blend(0, 3)));
+        take(&mut a, &t, "a20", 2);
+        take(&mut a, &t, "a21", 1);
+        assert_eq!(state(&a, "ab"), Err(Refusal::Blend(1, 8)));
+        for id in ["b10", "b11"] {
+            take(&mut a, &t, id, 3);
+        }
+        take(&mut a, &t, "b20", 2);
+        take(&mut a, &t, "ab", 1);
+        assert_eq!(state(&a, "ab"), Err(Refusal::Full));
+        // 복합에 쓴 포인트는 계열을 열지 않는다
+        assert_eq!(state(&a, "a30"), Err(Refusal::Tier(4)));
+        take(&mut a, &t, "a21", 1);
+        take(&mut a, &t, "a22", 2);
+        take(&mut a, &t, "a23", 1);
+        take(&mut a, &t, "a30", 1);
+        assert_eq!(a.perks(&t).leech, 22.0, "같은 효과는 더해진다");
+    }
+
+    /// 만들어진 특전이 적은 동안에는 찍을 수 있는 만큼만 요구한다 — 막힌 특전이 없어야 한다.
+    #[test]
+    fn everything_that_works_can_be_reached() {
+        let (loot, _) = hero(30);
+        let t = &loot.traits;
+        for x in t.traits.iter().filter(|x| x.ready()) {
+            let mut a = hero(30).1;
+            while !a.invest(t, at(t, &x.id)) {
+                let lower = t.traits.iter().position(|o| {
+                    (o.line == x.line || x.with.as_deref() == Some(&o.line))
+                        && (x.with.is_some() || o.tier < x.tier)
+                        && o.effect.as_deref() != Some("slots")
+                        && a.can_invest(t, o).is_ok()
+                });
+                assert!(a.invest(t, lower.unwrap_or(usize::MAX)), "{}", x.name);
+            }
+        }
+        let soon = t.traits.iter().find(|x| !x.ready()).unwrap();
+        assert_eq!(hero(30).1.can_invest(t, soon), Err(Refusal::Soon));
+    }
+
+    /// 표의 값이 단계마다 그대로 효과가 된다.
     #[test]
     fn ranks_turn_into_perks() {
         let (loot, mut a) = hero(30);
         let t = &loot.traits;
         assert_eq!(a.perks(t), Perks::default());
-        for x in &t.traits {
-            assert!(x.effect.is_some(), "{}", x.name);
-            if x.effect == Some(Effect::Slots) {
-                continue;
-            }
+        for x in t.traits.iter().filter(|x| x.ready()) {
             let mut last = Perks::default();
             for rank in 1..=x.max() {
                 a.traits = [(x.id.clone(), rank)].into();
@@ -492,22 +765,50 @@ mod tests {
                 last = p;
             }
         }
-        a.traits = [("quick_hands", 3), ("steady_breath", 2), ("hot_floor", 2)]
+        a.traits = [("holster_reload", 3), ("afterimage", 2), ("not_yet", 1)]
             .map(|(id, n)| (id.to_owned(), n))
             .into();
         let p = a.perks(t);
-        assert_eq!(
-            (p.switch, p.steady, p.air_jumps, p.hover),
-            (0.36, 2.0, 1.0, 0.5)
-        );
-        // 고물상 — 분해하면 재료가 절반 더
+        assert_eq!((p.holster, p.ghost, p.defy), (4.0, 0.3, 0.3));
+        // 기본 실드는 화력전에 쓴 동안만
+        assert!(p.ward.is_some_and(|s| s.amount < 0.2));
+        a.traits.remove("holster_reload");
+        assert_eq!(a.perks(t).ward, None);
+        // 분해하면 재료가 더
+        let mut scrap = loot.clone();
+        scrap.traits = serde_json::from_str(
+            r#"{"need":[0,5,12],"blend":8,"lines":[{"id":"a","name":"","text":""}],"traits":[
+            {"id":"s","name":"","line":"a","tier":1,"text":"","effect":"scrap","values":{"share":[0.5]}}]}"#,
+        )
+        .unwrap();
         let item = loot.roll(crate::spec::Rarity::Epic, &mut || 0.5);
         let plain = a.salvage(&item, &loot).0;
-        a.traits = [(String::from("scrapper"), 2)].into();
+        a.traits = [(String::from("s"), 1)].into();
         assert_eq!(
-            a.salvage(&item, &loot).0,
+            a.salvage(&item, &scrap).0,
             (plain as f32 * 1.5).round() as u32
         );
+    }
+
+    #[test]
+    fn two_lines_fill_the_slots_and_the_third_is_refused() {
+        let (loot, mut a) = hero(30);
+        let t = &loot.traits;
+        for id in ["extra_belt", "light_load", "hidden_holster"] {
+            let line = t.traits[at(t, id)].line.clone();
+            // 문턱을 열 만큼만
+            while a.can_invest(t, &t.traits[at(t, id)]).is_err()
+                && let Some(i) = (t.traits.iter())
+                    .position(|x| x.line == line && x.tier == 1 && a.can_invest(t, x).is_ok())
+            {
+                assert!(a.invest(t, i));
+            }
+            let done = a.invest(t, at(t, id));
+            assert_eq!(done, id != "hidden_holster");
+        }
+        assert_eq!(a.capacity, SLOTS_MAX);
+        let last = &t.traits[at(t, "hidden_holster")];
+        assert_eq!(a.can_invest(t, last), Err(Refusal::Slots));
     }
 
     /// 칸이 줄 때 무기도 끼운 부품도 잃지 않는다 — 보관함이 가득 차 있어도.
@@ -515,7 +816,9 @@ mod tests {
     fn respec_moves_extra_weapons_to_the_stash() {
         let (loot, mut a) = hero(30);
         let t = &loot.traits;
-        fill_line(&mut a, t, "firepower");
+        take(&mut a, t, "holster_reload", 3);
+        take(&mut a, t, "shield_boost", 2);
+        take(&mut a, t, "extra_belt", 1);
         assert_eq!(a.capacity, 4);
         let mut seed = 5;
         while !a.stash_full() {
@@ -538,31 +841,39 @@ mod tests {
     }
 
     #[test]
-    fn a_save_that_breaks_the_rules_gives_the_points_back() {
-        let (loot, mut a) = hero(12);
-        let t = &loot.traits;
-        for id in ["quick_hands", "holster_reload"] {
-            for _ in 0..3 {
-                assert!(a.invest(t, at(t, id)));
-            }
-        }
+    fn only_what_no_longer_fits_is_given_back() {
+        let t = full();
+        let (_, mut a) = hero(30);
+        take(&mut a, &t, "a10", 3);
+        take(&mut a, &t, "a11", 2);
+        take(&mut a, &t, "a20", 2);
+        take(&mut a, &t, "b10", 2);
         let good = a.clone();
-        a.settle_traits(t);
+        a.settle_traits(&t);
         assert_eq!(a, good);
         // 표를 못 읽은 동안에는 그대로 둔다
         a.settle_traits(&TraitTable::default());
         assert_eq!(a.traits, good.traits);
-        // 레벨이 모자라거나, 윗줄 없이 아랫줄을 찍었거나, 없는 특성이면
-        let mut low = good.clone();
+        // 없어진 특전 — 그것으로 열린 2티어까지만 돌려받는다
+        let mut less = t.clone();
+        less.traits.retain(|x| x.id != "a11");
+        a.settle_traits(&less);
+        assert_eq!(
+            a.traits,
+            [(String::from("a10"), 3), (String::from("b10"), 2)].into()
+        );
+        // 단계가 줄거나 아직 만들지 않은 것이 되어도
+        less.traits[0]
+            .values
+            .insert(String::from("share"), vec![1.0]);
+        let b = less.traits.iter_mut().find(|x| x.id == "b10").unwrap();
+        b.effect = None;
+        a.settle_traits(&less);
+        assert_eq!(a.traits, [(String::from("a10"), 1)].into());
+        // 레벨보다 많이 썼으면 모두
+        let mut low = good;
         low.rank.level = 3;
-        low.settle_traits(t);
+        low.settle_traits(&t);
         assert!(low.traits.is_empty());
-        for id in ["fire_play", "gone"] {
-            let mut bad = good.clone();
-            bad.traits.clear();
-            bad.traits.insert(id.to_owned(), 1);
-            bad.settle_traits(t);
-            assert!(bad.traits.is_empty(), "{id}");
-        }
     }
 }

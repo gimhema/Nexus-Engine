@@ -137,8 +137,8 @@ pub struct Raids {
 pub(super) struct RaidState {
     /// 다음 습격까지 남은 시간. 노릴 모듈이 있을 때만 준다.
     left: Option<f32>,
-    /// 습격대가 쓰는 `enemies` 의 첫 자리 — 쓰러진 자리는 다음 습격대가 다시 쓴다.
-    base: Option<usize>,
+    /// 습격대의 `enemies` 자리들.
+    members: Vec<usize>,
     pub on: bool,
 }
 
@@ -393,15 +393,17 @@ impl World {
             .filter(|k| !self.posts[*k].broken)
             .collect();
         if self.raid.on {
-            let base = self.raid.base.unwrap_or(self.enemies.len());
             let far = |e: &Enemy| e.pos.distance(self.player.pos) > place::SLEEP_RANGE;
-            let raiders = &self.enemies[base.min(self.enemies.len())..];
-            let left = raiders.iter().filter(|e| e.alive()).count();
+            let raiders: Vec<&Enemy> = (self.raid.members.iter())
+                .filter_map(|i| self.enemies.get(*i))
+                .filter(|e| e.alive())
+                .collect();
+            let left = raiders.len();
             // 노릴 것도 없고 플레이어도 멀면 물러간다
-            let gone =
-                left > 0 && targets.is_empty() && raiders.iter().filter(|e| e.alive()).all(far);
+            let gone = left > 0 && targets.is_empty() && raiders.into_iter().all(far);
             if gone {
-                for e in &mut self.enemies[base..] {
+                for i in self.raid.members.clone() {
+                    let e = &mut self.enemies[i];
                     e.health = 0;
                     e.died_at.get_or_insert(f32::NEG_INFINITY);
                 }
@@ -419,6 +421,10 @@ impl World {
             return;
         }
         if targets.is_empty() {
+            return;
+        }
+        // 지역 이벤트와 겹치지 않게 기다린다
+        if self.incident.is_some() {
             return;
         }
         let first = plan.first;
@@ -451,7 +457,7 @@ impl World {
             .iter()
             .min_by(|a, b| nearest(a).total_cmp(&nearest(b)))
             .map_or(1, |c| c.level.saturating_sub(1).max(1));
-        let base = *self.raid.base.get_or_insert(self.enemies.len());
+        self.raid.members.clear();
         let now = self.time;
         for (n, spec) in wave.iter().enumerate() {
             let side = Vec2::from_angle(n as f32 * 2.4) * (1.6 * (n as f32).sqrt());
@@ -459,7 +465,7 @@ impl World {
                 let z = self.open_floor(center).map_or(goal.z, |p| p.z);
                 center.extend(z)
             });
-            let mut e = Enemy::new(spec, base + n);
+            let mut e = Enemy::new(spec, self.fresh.len() + n);
             e.set_level(level);
             e.pos = at;
             e.prev_pos = at;
@@ -467,10 +473,8 @@ impl World {
             e.alerted_at = now;
             e.raider = true;
             e.mark = Some(id.clone());
-            match self.enemies.get_mut(base + n) {
-                Some(slot) => *slot = e,
-                None => self.enemies.push(e),
-            }
+            let slot = self.guest_slot(e);
+            self.raid.members.push(slot);
         }
         self.raid.on = true;
         self.say(format!("습격 · {name} 쪽으로 적 {}", wave.len()));
@@ -508,7 +512,7 @@ impl World {
     }
 
     /// 서 있을 수 있는 평평한 땅.
-    fn open_floor(&self, at: Vec2) -> Option<Vec3> {
+    pub(super) fn open_floor(&self, at: Vec2) -> Option<Vec3> {
         let half = self.place.half? - Vec2::splat(4.0);
         if at.abs().cmpgt(half).any() {
             return None;

@@ -45,6 +45,37 @@ pub struct Level {
     pub spec: GameSpec,
     pub place: Place,
     pub terrain: Option<TerrainSpec>,
+    pub music: Music,
+}
+
+/// 맵의 배경음악 — 맵 목록의 `"music": {"explore": …, "combat": …, "boss": …}`.
+/// 적지 않으면 `bgm_<맵 id>_explore`·`bgm_<맵 id>_combat`·`bgm_boss`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Music {
+    pub explore: String,
+    pub combat: String,
+    pub boss: String,
+}
+
+impl Music {
+    fn of(id: &str, given: Option<&serde_json::Value>) -> Self {
+        let pick = |key: &str, or: String| {
+            let v = given.and_then(|g| g.get(key)?.as_str());
+            v.map_or(or, str::to_owned)
+        };
+        Self {
+            explore: pick("explore", format!("bgm_{id}_explore")),
+            combat: pick("combat", format!("bgm_{id}_combat")),
+            boss: pick("boss", String::from("bgm_boss")),
+        }
+    }
+}
+
+/// 맵 목록에 덧붙인 이름들 (`free_when`·`needs`).
+fn names(entry: &nexus_world::WorldMapEntry, key: &str) -> Vec<String> {
+    let list = entry.extra.get(key).and_then(serde_json::Value::as_array);
+    let texts = list.into_iter().flatten().filter_map(|v| v.as_str());
+    texts.map(str::to_owned).collect()
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -110,6 +141,8 @@ impl WorldSet {
     pub fn load(&self, id: &str, spawn: &str, base: &GameSpec) -> Result<Level, String> {
         let map = self.read_map(id)?;
         let mut level = build(id, &map, spawn, base)?;
+        let own = self.manifest.maps.iter().find(|m| m.id == id);
+        level.music = Music::of(id, own.and_then(|m| m.extra.get("music")));
         level.place.missions = self
             .manifest
             .maps
@@ -133,7 +166,7 @@ impl WorldSet {
                 camps.sort_by_key(|c| c.level);
                 let level = |c: Option<&MissionCamp>| c.map_or(1, |c| c.level);
                 let (lo, hi) = (level(camps.first()), level(camps.last()));
-                let about = m.extra.get("about").and_then(serde_json::Value::as_str);
+                let given = |key: &str| m.extra.get(key).and_then(serde_json::Value::as_str);
                 Mission {
                     map: m.id.clone(),
                     name: m.name.clone(),
@@ -146,7 +179,12 @@ impl WorldSet {
                         ),
                         Err(_) => String::from("열 수 없음"),
                     },
-                    about: about.unwrap_or("").to_owned(),
+                    about: given("about").unwrap_or("").to_owned(),
+                    art: given("art").map_or_else(|| format!("region_{}", m.id), str::to_owned),
+                    free_when: names(m, "free_when"),
+                    needs: names(m, "needs"),
+                    readable: to.is_ok(),
+                    freed: false,
                     levels: (lo, hi),
                     camps,
                     open: to.is_ok(),
@@ -500,6 +538,7 @@ fn build(id: &str, map: &Map, spawn: &str, base: &GameSpec) -> Result<Level, Str
         missions: Vec::new(),
         pads: Vec::new(),
         raids: None,
+        incidents: None,
         objective: String::from(if peaceful {
             "출격 콘솔에서 지역을 고른다"
         } else {
@@ -510,6 +549,7 @@ fn build(id: &str, map: &Map, spawn: &str, base: &GameSpec) -> Result<Level, Str
         id: id.to_owned(),
         name: map.name.clone(),
         spawn: start.id.clone(),
+        music: Music::of(id, None),
         spec,
         place,
         terrain: map.terrain.clone(),

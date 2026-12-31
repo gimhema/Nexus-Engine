@@ -10,9 +10,7 @@
 
 use super::element::{Hit, Source};
 use super::gear::Gun;
-use super::{
-    Aabb, GRAVITY, PLAYER_HALF, PLAYER_HEIGHT, State, TRACER_LIFE, Tracer, World, next_u64,
-};
+use super::{Aabb, GRAVITY, PLAYER_HALF, State, TRACER_LIFE, Tracer, World, next_u64};
 use crate::spec::{ShotSpec, WeaponSpec};
 use nexus_core::Vec3;
 
@@ -304,6 +302,7 @@ impl World {
     pub(super) fn step_projectiles(&mut self, dt: f32) {
         let mut flying = std::mem::take(&mut self.projectiles);
         flying.retain_mut(|p| self.state == State::Playing && self.fly(p, dt));
+        self.sweep(&mut flying);
         self.projectiles = flying;
     }
 
@@ -343,11 +342,12 @@ impl World {
                 }
                 return false;
             }
-        } else if self.player.dodge <= 0.0
-            && let Some(t) = body(self.player.bounds())
-        {
-            self.land(p, p.pos + dir * t, -dir, Some(usize::MAX));
-            return false;
+        } else if let Some(t) = body(self.player.bounds()) {
+            if !self.evading() {
+                self.land(p, p.pos + dir * t, -dir, Some(usize::MAX));
+                return false;
+            }
+            self.slipped();
         }
         p.left -= reach;
         if let Some((t, normal)) = wall {
@@ -445,7 +445,12 @@ impl World {
     }
 
     fn explode(&mut self, p: &Projectile, at: Vec3, normal: Vec3, direct: Option<usize>) {
-        let radius = p.shot.blast_radius;
+        let mine = p.owner.is_none();
+        let grow = if mine { 1.0 + self.perks.blast } else { 1.0 };
+        let radius = p.shot.blast_radius * grow;
+        if mine {
+            self.blasted(at, radius);
+        }
         self.add_impact(at, normal, ImpactKind::Blast(radius));
         self.sound_at(super::SoundEvent::ExplosionHeavy, at);
         if let Some((t, n)) = self.wall_on(at, -normal, 0.2) {
@@ -460,13 +465,14 @@ impl World {
             let open = w.clear_line(at, body.center()) || w.clear_line(at, body.nearest(at));
             (d <= radius && open).then(|| 1.0 - (1.0 - EDGE_DAMAGE) * d / radius)
         };
-        if p.owner.is_none() {
+        if mine {
             for i in 0..self.enemies.len() {
                 if !self.enemies[i].alive() {
                     continue;
                 }
                 if let Some(k) = power(self, self.enemies[i].bounds(), direct == Some(i)) {
                     self.strike(i, p.hit((p.damage as f32 * k).round(), at, false));
+                    self.blast_hit(i);
                     self.player.hit_marker = 0.12;
                 }
             }
@@ -482,11 +488,13 @@ impl World {
             }
         }
         // 플레이어 — 자기 폭발은 덜 아프다. 회피 중에는 적의 폭발도 피한다
-        let mine = p.owner.is_none();
-        if !mine && self.player.dodge > 0.0 {
+        let body = self.player.bounds();
+        if !mine && self.evading() {
+            if power(self, body, direct.is_some()).is_some() {
+                self.slipped();
+            }
             return;
         }
-        let body = self.player.bounds();
         if let Some(k) = power(self, body, !mine && direct.is_some()) {
             let away = (body.center() - at).normalize_or(Vec3::Z);
             let push = away * (PUSH * k * if mine { 1.0 } else { 0.5 });
@@ -495,9 +503,25 @@ impl World {
             if push.z > 1.0 {
                 pl.on_ground = false; // 땅에서는 걸음이 속도를 덮어쓴다 — 떠야 밀려난다
             }
-            let scale = if mine { SELF_DAMAGE } else { 1.0 };
+            let scale = if mine {
+                SELF_DAMAGE * (1.0 - self.perks.blast_proof)
+            } else {
+                1.0
+            };
+            if scale <= 0.0 {
+                return; // 밀려나기만 한다
+            }
             self.hurt_player((p.damage as f32 * k * scale).round() as i32, p.owner, at);
         }
+    }
+
+    /// 쓰러졌다 — 판이 끝난다.
+    pub(super) fn fall(&mut self, line: String) {
+        self.player.health = 0;
+        self.state = State::Lost;
+        self.say(line);
+        self.sound(super::SoundEvent::PlayerDeath);
+        self.sound(super::SoundEvent::Defeat);
     }
 
     /// 플레이어가 다쳤다 — `by` 는 쏜 적 (`None` = 자기 폭발), `at` 은 쏜 적을 모를 때의 방향.
@@ -510,8 +534,10 @@ impl World {
             return;
         }
         let damage = (damage as f32 * self.frailty() * self.sheltered()).round() as i32;
+        let whole = damage;
+        let damage = self.absorb(damage);
         let p = &mut self.player;
-        let weight = damage.max(0) as f32 / p.max_health.max(1) as f32;
+        let weight = whole.max(0) as f32 / p.max_health.max(1) as f32;
         let old = p.threats.iter().position(|t| t.by == by);
         let before = old.map_or(0.0, |i| {
             let t = p.threats.remove(i);
@@ -531,16 +557,12 @@ impl World {
         let fatal = p.health <= 0 && self.state == State::Playing;
         let died = fatal && !self.defy();
         if died {
-            self.player.health = 0;
-            self.state = State::Lost;
             let line = match by.and_then(|i| self.enemies.get(i)) {
                 Some(e) => format!("{} 에게 쓰러졌다", e.name),
                 None => String::from("자기 폭발에 쓰러졌다"),
             };
-            self.say(line);
-            self.sound(super::SoundEvent::PlayerDeath);
-            self.sound(super::SoundEvent::Defeat);
-        } else {
+            self.fall(line);
+        } else if damage > 0 || whole <= 0 {
             self.sound(super::SoundEvent::PlayerHurt);
         }
     }
@@ -562,7 +584,7 @@ impl Projectile {
 
 impl super::Player {
     pub(super) fn bounds(&self) -> Aabb {
-        Aabb::body(self.pos, PLAYER_HALF, PLAYER_HEIGHT)
+        Aabb::body(self.pos, PLAYER_HALF, self.height())
     }
 }
 

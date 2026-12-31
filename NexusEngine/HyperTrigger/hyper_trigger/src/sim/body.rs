@@ -97,6 +97,10 @@ impl World {
         let speed = p.speed;
         p.speed = speed.min(WALK_SPEED);
         p.air_jumps = 0;
+        let c = &Controls {
+            crouch: false,
+            ..*c
+        };
         self.step_player(dt, c);
         let p = &mut self.player;
         p.moves = moves;

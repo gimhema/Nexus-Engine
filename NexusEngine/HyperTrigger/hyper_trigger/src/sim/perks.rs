@@ -1,11 +1,29 @@
-//! 특성이 싸움에 하는 일 — 찍는 규칙과 표는 `traits.rs`, 설계는 `TRAIT_DESIGN.md` 3장.
+//! 특성이 싸움에 하는 일 — 찍는 규칙과 표는 `traits.rs`, 설계는 `TRAIT_DESIGN.md`.
 //!
 //! [`Perks`] 는 찍은 특성의 값(없으면 0), [`Edge`] 는 싸우는 동안 변하는 것이다.
 //! 이동 능력은 [`World::set_perks`] 가 더한 사본을 플레이어에게 주고, 나머지는 쓰는 자리에서 읽는다.
+//!
+//! 새 특전의 일은 정해진 때에 불리는 자리에 붙인다 — 총이나 이동 코드에 특전 이름이 흩어지지 않게:
+//!
+//! | 때 | 자리 |
+//! |---|---|
+//! | 처치 (보스는 체력 10%마다) | [`World::felled`] |
+//! | 반응 | [`World::reacted`] · [`World::warmed`] |
+//! | 무기 바꾸기 | [`World::stowed`] |
+//! | 회피 | [`World::dodged`] |
+//! | 움직임 · 착지 | [`World::step_momentum`] |
+//! | 쓰러질 피해 | [`World::defy`] |
+//! | 폭발 · 실드 | `sim/firepower.rs` |
+//! | 치명타 · 흘린 공격 · 그래플 | `sim/agility.rs` |
+//! | 상태 · 전투 비서 | `sim/tactics.rs` |
+//! | 매 tick | [`World::step_perks`] |
+//!
+//! 「빠른 손」 「불놀이」 처럼 지금 표에 없는 특전의 효과도 남겨 둔다 — 표에 한 줄 적으면 다시 돈다.
 
+use super::rig::ShieldSpec;
 use super::shots::ImpactKind;
 use super::{SWITCH_TIME, World};
-use crate::spec::MoveSpec;
+use crate::spec::{Element, MoveSpec};
 use nexus_core::Vec3;
 
 /// 무기 교체는 아무리 줄여도 이보다 빠르지 않다 (초).
@@ -49,6 +67,32 @@ pub struct Perks {
     pub steady: f32,
     /// 교체 직후 상태가 더 쌓이는 비율.
     pub cross: f32,
+    /// 폭발의 반경 · 실드의 최대량 · 최대 체력이 느는 비율.
+    pub blast: f32,
+    pub ward_boost: f32,
+    pub health: f32,
+    /// 이어 쏠 때 줄어드는 반동 비율.
+    pub warm_up: f32,
+    /// 폭발 반응에 맞은 적에게 화상이 옮을 확률.
+    pub chain_blast: f32,
+    /// 최대 체력의 이 비율을 넘는 피해를 실드가 절반만 받는다.
+    pub reactive: f32,
+    /// 실드가 깨진 뒤의 무적 (초).
+    pub adapt: f32,
+    /// 쓰러지는 대신 버티는 시간 (초).
+    pub unyielding: f32,
+    /// 덜 받는 자기 폭발 피해 비율.
+    pub blast_proof: f32,
+    /// 폭발에 맞은 방패가 열려 있는 시간 (초).
+    pub crack: f32,
+    /// 투사체를 지우는 범위 (폭발 반경의 배수, 0 = 없음).
+    pub intercept: f32,
+    /// 처치하면 실드를 회복할 확률과 양 (최대량의 비율).
+    pub siphon: (f32, f32),
+    /// 실드가 있는 동안 1초마다 회복하는 체력 비율.
+    pub mending: f32,
+    /// 실드가 깨질 때의 폭발 — 피해와 반경 (m).
+    pub nova: (f32, f32),
     // ── 기동전 ──
     pub sprint: f32,
     /// 회피 대기를 줄이는 비율.
@@ -61,6 +105,31 @@ pub struct Perks {
     pub rope: f32,
     pub air_jumps: f32,
     pub hover: f32,
+    /// 걷기와 달리기가 빨라지는 비율.
+    pub pace: f32,
+    /// 호버 연료가 빨리 차는 비율.
+    pub refuel: f32,
+    /// 그래플이 빨라지는 비율.
+    pub reel: f32,
+    /// 더 할 수 있는 회피 횟수와 늘어난 무적 (초).
+    pub dodges: f32,
+    pub evade: f32,
+    /// 몸에 맞은 탄이 약점 명중이 될 확률.
+    pub crit: f32,
+    /// 그래플을 놓은 뒤 지키는 속도의 비율.
+    pub inertia: f32,
+    /// 달리는 동안 장전이 빨라지는 비율.
+    pub run_reload: f32,
+    /// 벽 오르기 · 달리기가 길어지는 비율과, 다 오른 뒤 매달리는 시간 (초).
+    pub grip: (f32, f32),
+    /// 공격을 흘리면 돌아오는 회피 횟수.
+    pub paper: f32,
+    /// 잃은 체력에 비례하는 피해와 보스에게의 상한.
+    pub cull: (f32, f32),
+    /// 땅을 밟지 않을 때 더 아픈 치명타 비율.
+    pub heavy_blow: f32,
+    /// 갈고리에 끌려온 적의 기절과 큰 적의 약점이 열리는 시간 (초).
+    pub hook: (f32, f32),
     // ── 특수전 ──
     /// 처치하면 회복하는 체력 비율.
     pub leech: f32,
@@ -74,7 +143,21 @@ pub struct Perks {
     pub scrap: f32,
     /// 전자전의 기절 확률에 더하는 값.
     pub stun: f32,
-    // ── 핵심 ──
+    /// 상태가 더 오래 남는 비율과 반응이 넓어지는 비율.
+    pub linger: f32,
+    pub wide: f32,
+    /// 비서의 사격이 상태를 쌓는 배수 (0 = 없음)와 고른 속성.
+    pub rounds: f32,
+    pub helper_element: Option<Element>,
+    /// 비서가 다시 반응을 일으키기까지 (초, 0 = 없음).
+    pub assist: f32,
+    /// 비서가 도울 때 상태를 쌓는 반경 (m)과 게이지의 비율.
+    pub aid: (f32, f32),
+    /// 늘어나는 장비 칸.
+    pub slots: f32,
+    /// 화력전의 기본 실드.
+    pub ward: Option<ShieldSpec>,
+    // ── 크게 바꾸는 것 ──
     /// 「불놀이」 — 잇단 반응마다 넓어지는 비율.
     pub combo: f32,
     /// 「식기 전에」 — 탄이 줄지 않는 시간 (초).
@@ -93,7 +176,9 @@ impl Perks {
     /// 이동 능력에 더한다.
     fn moves(&self, base: &MoveSpec) -> MoveSpec {
         let mut m = base.clone();
-        m.sprint_speed *= 1.0 + self.sprint;
+        m.sprint_speed *= 1.0 + self.sprint + self.pace;
+        m.climb_height *= 1.0 + self.grip.0;
+        m.wall_run_seconds *= 1.0 + self.grip.0;
         m.dodge_cooldown *= 1.0 - self.dodge;
         if m.grapple_range > 0.0 {
             m.grapple_range += self.rope;
@@ -140,10 +225,19 @@ pub struct Decoy {
 impl World {
     /// 찍은 특성을 입힌다. 찍거나 되돌릴 때마다.
     pub fn set_perks(&mut self, perks: Perks) {
+        let (ward, health) = (self.ward(), self.perks.health);
         self.perks = perks;
+        if health != perks.health {
+            self.refit_health();
+        }
+        self.change_ward(ward);
         let p = &mut self.player;
-        p.moves = perks.moves(&self.base_moves);
+        p.moves = self.rig.fit(perks.moves(&self.base_moves));
+        p.speed = p.base_speed * (1.0 + perks.pace);
         p.air_jumps = p.air_jumps.min(p.moves.air_jumps);
+        // 횟수가 줄면 그만큼의 대기도 잊는다
+        let most = p.moves.dodge_cooldown * (1.0 + perks.dodges);
+        p.dodge_cooldown = p.dodge_cooldown.min(most);
         p.hover_fuel = p.hover_fuel.min(p.moves.hover_seconds);
     }
 
@@ -170,6 +264,7 @@ impl World {
 
     /// 회피를 시작했다 — 「잔상」 과 「허수아비」.
     pub(super) fn dodged(&mut self, seconds: f32) {
+        self.begin_evade();
         let now = self.time;
         self.edge.ghost_until = now + seconds + GHOST_TIME;
         if self.perks.decoy > 0.0 && now >= self.edge.decoy_ready {
@@ -214,14 +309,24 @@ impl World {
 
     /// 다치지 않는 동안인가.
     pub(super) fn untouchable(&self) -> bool {
-        self.time < self.edge.defy.0
+        self.time < self.edge.defy.0 || self.armored()
     }
 
     /// 쓰러질 피해를 버틴다 — 버텼으면 `true`.
+    ///
+    /// 「아직이다」 와 「불굴의 의지」 는 대기 시간을 나눠 쓴다. 둘 다 찍었으면 확실히 사는 「아직이다」 가 먼저다.
     pub(super) fn defy(&mut self) -> bool {
         let now = self.time;
-        if self.perks.defy <= 0.0 || now < self.edge.defy.1 {
+        if now < self.edge.defy.1 {
             return false;
+        }
+        if self.perks.defy <= 0.0 {
+            if self.perks.unyielding <= 0.0 {
+                return false;
+            }
+            self.edge.defy.1 = now + DEFY_WAIT;
+            self.make_stand();
+            return true;
         }
         self.edge.defy = (now + DEFY_TIME, now + DEFY_WAIT);
         let p = &mut self.player;
@@ -233,6 +338,7 @@ impl World {
 
     /// 움직인 뒤 — 빠르게 움직인 시간과 떨어진 높이를 잰다. `was_grounded` 는 움직이기 전.
     pub(super) fn step_momentum(&mut self, dt: f32, was_grounded: bool) {
+        self.step_coast(dt);
         let p = &self.player;
         let moved = p.pos - p.prev_pos;
         // 떨어지는 빠르기는 치지 않는다 — 그래플만 위아래도
@@ -250,13 +356,14 @@ impl World {
         }
         // 매달리거나 떠 있던 만큼은 떨어진 것이 아니다
         let p = &self.player;
+        let hung = self.time - p.parkour.let_go_at < 0.05;
         let z = p.pos.z;
         if p.on_ground {
             let drop = self.edge.peak.take().map_or(0.0, |top| top - z);
             if !was_grounded && drop > METEOR_DROP {
                 self.meteor();
             }
-        } else if p.hovering || p.grapple.is_some() || p.parkour.hold.is_some() {
+        } else if p.hovering || p.grapple.is_some() || p.parkour.hold.is_some() || hung {
             self.edge.peak = Some(z);
         } else {
             self.edge.peak = Some(self.edge.peak.map_or(z, |top| top.max(z)));
@@ -292,11 +399,17 @@ impl World {
 
     /// 장전이 흐르는 빠르기 (배).
     pub(super) fn reload_pace(&self) -> f32 {
-        if self.time < self.edge.warm_until {
-            1.0 + self.perks.warm
+        let warm = if self.time < self.edge.warm_until {
+            self.perks.warm
         } else {
-            1.0
-        }
+            0.0
+        };
+        let run = if self.rushing() {
+            self.perks.run_reload
+        } else {
+            0.0
+        };
+        1.0 + warm + run
     }
 
     /// 상태가 쌓이는 양 (배).
@@ -356,8 +469,12 @@ impl World {
         }
     }
 
-    /// 적을 쓰러뜨렸다 — 「뺏은 숨」 과 「식기 전에」. 탄을 돌려주는 옵션 다음에 부른다.
-    pub(super) fn breathe(&mut self) {
+    /// 적을 쓰러뜨렸다. 탄을 돌려주는 옵션 다음에 부른다.
+    ///
+    /// 졸개가 없는 보스전에서도 처치가 조건인 특전이 멈추지 않게, 보스의 체력이 10% 깎일 때마다 한 번씩 더 불린다.
+    /// 비서와 포탑이 한 것은 치지 않는다.
+    pub(super) fn felled(&mut self) {
+        self.rally();
         self.heal(self.perks.leech);
         let now = self.time;
         if self.perks.frenzy > 0.0 && now >= self.edge.frenzy.1 {
@@ -653,8 +770,35 @@ mod tests {
             full / 2 + (full as f32 * 0.09).round() as i32
         );
         w.player.health = full - 1;
-        w.breathe();
+        w.felled();
         assert_eq!(w.player.health, full);
+    }
+
+    /// 보스는 체력이 10% 깎일 때마다 처치 한 번 — 비서가 깎은 것은 치지 않는다.
+    #[test]
+    fn each_tenth_of_a_boss_counts_as_a_kill() {
+        use crate::sim::element::Source;
+        let mut w = world(Perks {
+            leech: 0.01,
+            ..Perks::default()
+        });
+        w.enemies[0].grow_for_test(1500);
+        w.player.max_health = 1000;
+        w.player.health = 100;
+        let mut healed = |damage: f32, source: Option<Source>| {
+            let before = w.player.health;
+            let gun = Gun::new(1, Element::Physical, 1, &w.gear[1]);
+            let mut h: Hit = gun.hit(damage, Vec3::ZERO, false);
+            h.source = source.unwrap_or(h.source);
+            w.strike(0, h);
+            (w.player.health - before) / 10
+        };
+        assert_eq!(healed(140.0, None), 0, "아직 10%가 아니다");
+        assert_eq!(healed(20.0, None), 1);
+        assert_eq!(healed(20.0, None), 0);
+        assert_eq!(healed(300.0, None), 2, "한 번에 두 칸");
+        assert_eq!(healed(300.0, Some(Source::Helper)), 0);
+        assert_eq!(healed(9999.0, None), 1, "쓰러뜨리면 한 번");
     }
 
     #[test]
@@ -770,11 +914,11 @@ mod tests {
         assert_eq!(w.player.ammo[0], 9);
         run(&mut w, 130, Controls::default());
         // 끝난 뒤 바로 또 쓰러뜨려도 10초가 지나기 전에는 일어나지 않는다
-        w.breathe();
+        w.felled();
         run(&mut w, 10, fire);
         assert!(w.player.ammo[0] < 9);
         run(&mut w, 420, Controls::default());
-        w.breathe();
+        w.felled();
         assert!(w.frenzied());
     }
 

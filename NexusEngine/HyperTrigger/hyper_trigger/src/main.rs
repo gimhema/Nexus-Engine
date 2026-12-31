@@ -21,6 +21,7 @@ mod nest;
 mod options;
 mod parts;
 mod perf;
+mod progress;
 mod project;
 mod render;
 mod settings;

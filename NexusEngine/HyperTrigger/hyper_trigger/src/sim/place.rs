@@ -79,7 +79,17 @@ pub struct Mission {
     pub levels: (u32, u32),
     /// 레벨 순.
     pub camps: Vec<MissionCamp>,
-    /// 맵을 읽을 수 있다.
+    /// 출격 화면의 그림 이름.
+    pub art: String,
+    /// 이 거점들을 한 번씩 제압하면 해방된다. 비었으면 해방이 없는 곳.
+    pub free_when: Vec<String>,
+    /// 먼저 해방해야 하는 맵들.
+    pub needs: Vec<String>,
+    /// 맵 파일을 읽을 수 있다.
+    pub readable: bool,
+    /// 해방했다 — `progress.rs` 가 채운다.
+    pub freed: bool,
+    /// 지금 떠날 수 있다.
     pub open: bool,
 }
 
@@ -120,6 +130,8 @@ pub struct Place {
     pub pads: Vec<PadMark>,
     /// 모듈을 노리는 습격.
     pub raids: Option<super::posts::Raids>,
+    /// 지역 이벤트.
+    pub incidents: Option<super::incidents::Plan>,
     /// 목표 문구의 앞부분.
     pub objective: String,
 }
@@ -389,6 +401,17 @@ impl World {
         self.place.camps[c].cleared_at = None;
     }
 
+    /// 이미 정리한 거점으로 만든다 — `passed` 초 전에 정리한 것으로 친다.
+    pub fn clear_camp(&mut self, c: usize, passed: f32) {
+        for i in self.place.camps[c].members.clone() {
+            let e = &mut self.enemies[i];
+            e.health = 0;
+            e.died_at = Some(f32::NEG_INFINITY);
+        }
+        self.place.camps[c].cleared_at = Some(self.time - passed);
+        self.update_objective();
+    }
+
     /// 맵에 없던 소품과 상호작용을 통째로 바꿔 세운다 — `event` 가 이 앞머리인 상호작용이 그 대상이다.
     pub fn set_fixtures(
         &mut self,
@@ -422,6 +445,7 @@ impl World {
         p.reload = 0.0;
         p.reload_shells = 0;
         p.ammo = self.weapons.iter().map(|w| w.magazine).collect();
+        self.fill_shield();
         self.projectiles.clear();
         for c in 0..self.place.camps.len() {
             self.refill(c);

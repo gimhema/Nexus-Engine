@@ -476,6 +476,7 @@ impl World {
         };
         let at = at + normal * 0.05;
         self.add_impact(at, normal, ImpactKind::Blast(radius));
+        self.blasted(at, radius);
         for k in 0..self.enemies.len() {
             if self.state != State::Playing || !self.enemies[k].alive() {
                 continue;
@@ -493,6 +494,7 @@ impl World {
                         source: Source::Reaction,
                     },
                 );
+                self.blast_hit(k);
             }
         }
     }

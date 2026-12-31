@@ -309,6 +309,8 @@ fn event_key(event: &SoundEvent) -> Option<&'static str> {
         SoundEvent::GrappleFire => "grapple_fire",
         SoundEvent::GrappleHook => "grapple_hook",
         SoundEvent::GrappleRelease => "grapple_release",
+        // 전용 파일이 올 때까지 회피 소리로
+        SoundEvent::Slide => "move_dodge",
         SoundEvent::ParkourVault => "parkour_vault",
         SoundEvent::ParkourMantle => "parkour_mantle",
         SoundEvent::ParkourWallClimb => "parkour_wall_climb",

@@ -6,6 +6,8 @@
 //! | 보호 | 여럿이나 보스에게 맞으면 한동안 받는 피해를 줄인다 |
 //! | 사격 | 약하다. **이미 깨어 있는 적만** 쏜다 — 몰래 다가가는 것을 망치지 않게. 적의 화를 돋우지도 않는다 |
 //!
+//! 상태를 쌓고 반응을 일으키는 것은 특수전 특전이다 (`sim/tactics.rs`).
+//!
 //! 적은 비서를 노리지 않고, 비서는 다치지 않는다. 대기실에는 나오지 않는다.
 
 use nexus_core::Vec3;
@@ -13,6 +15,7 @@ use serde::Deserialize;
 
 use super::element::{Hit, Source};
 use super::{SoundEvent, State, TRACER_LIFE, Tracer, World, next_f32};
+use crate::spec::Element;
 
 /// 이보다 멀어지면 (다시 시작·쉼터) 날아오지 않고 곁에 나타난다 (m).
 const SNAP: f32 = 14.0;
@@ -215,6 +218,7 @@ impl World {
             h.heal_ready = now + heal.wait;
             h.rest = 0.0;
             self.sound(SoundEvent::Nest("companion_heal"));
+            self.first_aid();
         }
 
         let from = h.pos;
@@ -230,6 +234,7 @@ impl World {
             h.guard_until = now + guard.seconds;
             h.guard_ready = now + guard.wait;
             self.sound(SoundEvent::Nest("companion_buff"));
+            self.first_aid();
         }
 
         if h.cooldown <= 0.0 {
@@ -243,14 +248,23 @@ impl World {
                 let one = foes.remove(k);
                 foes.insert(0, one);
             }
-            let seen = foes.into_iter().map(|f| f.1).find(|i| {
+            let seen = |i: &usize| {
                 let to = self.enemies[*i].bounds().center();
                 to.distance(from) <= gun.range && self.clear_line(from, to)
+            };
+            // 반응을 일으킬 수 있는 적이 먼저
+            let ready = (foes.iter())
+                .filter_map(|(_, i)| Some((*i, self.partner(*i)?)))
+                .find(|(i, _)| seen(i))
+                .map(|(i, with)| (i, Some(with)));
+            let target = ready.or_else(|| {
+                let any = foes.iter().map(|f| f.1).find(seen)?;
+                Some((any, None))
             });
-            if let Some(i) = seen {
+            if let Some((i, with)) = target {
                 h.cooldown = 1.0 / gun.rate;
                 h.fired_at = now;
-                self.helper_shot(i, from, gun.damage);
+                self.helper_shot(i, from, gun.damage, with);
             } else {
                 // 볼 것이 없으면 잠시 쉰다 — 매 tick 훑지 않게
                 h.cooldown = 0.2;
@@ -259,10 +273,13 @@ impl World {
         self.helper = Some(h);
     }
 
-    fn helper_shot(&mut self, i: usize, from: Vec3, damage: f32) {
+    /// `with` 는 「드론 어시스트」 의 속성 — 그 탄은 빗나가지 않는다.
+    fn helper_shot(&mut self, i: usize, from: Vec3, damage: f32, with: Option<Element>) {
         let to = self.enemies[i].bounds().center();
         let dir = (to - from).normalize_or(Vec3::X);
-        let hit = next_f32(&mut self.rng) < HIT_CHANCE;
+        let hit = next_f32(&mut self.rng) < HIT_CHANCE || with.is_some();
+        let rounds = self.perks.rounds;
+        let element = with.or_else(|| (rounds > 0.0).then(|| self.helper_element()));
         let mut wide = || (next_f32(&mut self.rng) - 0.5) * 1.6;
         let miss = Vec3::new(wide(), wide(), wide());
         let end = if hit { to } else { to + miss };
@@ -271,7 +288,7 @@ impl World {
             to: end,
             life: TRACER_LIFE,
             mine: false,
-            color: [0.6, 1.0, 0.8],
+            color: element.map_or([0.6, 1.0, 0.8], Element::color),
             shooter: None,
         });
         self.sound_at(SoundEvent::Nest("companion_fire"), from);
@@ -286,6 +303,11 @@ impl World {
             };
             let kind = self.strike(i, hit);
             self.add_impact(end, -dir, kind);
+            if let Some(with) = with {
+                self.assist(i, with);
+            } else if rounds > 0.0 {
+                self.seed(i, |_| damage * grown * rounds);
+            }
         }
     }
 }

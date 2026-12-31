@@ -14,10 +14,14 @@
 //! 물리 엔진(Rapier 등)을 쓰지 않은 이유: 지금 지형이 상자뿐이라 축별 밀어내기로 충분하고, 결정적이다.
 //! 경사면·메쉬 지형이 들어오면 그때 바꾼다.
 
+mod agility;
 pub mod body;
 pub mod element;
+mod firepower;
 pub mod gear;
+pub mod hang;
 pub mod helper;
+pub mod incidents;
 pub mod items;
 pub mod parkour;
 mod paths;
@@ -25,8 +29,11 @@ pub mod perks;
 pub mod place;
 pub mod posts;
 pub mod rank;
+pub mod rig;
 mod shots;
 pub mod sound;
+pub mod stance;
+pub mod tactics;
 
 pub use shots::{Impact, ImpactKind, JOIN_TIME, MARK_LIFE, Mark, Projectile};
 pub use sound::{EnemyFireKind, SoundEvent};
@@ -231,6 +238,8 @@ pub struct Controls {
     pub dodge: bool,
     /// 그래플 걸기/풀기 (눌린 tick 에 true).
     pub grapple: bool,
+    /// 앉기 (누르고 있는 동안) — 달리다 누르면 슬라이딩, 매달려 있으면 놓기.
+    pub crouch: bool,
 }
 
 /// 플레이어를 다치게 한 것 — 화면에 어느 쪽에서 맞았는지 알린다.
@@ -276,6 +285,8 @@ pub struct Player {
     pub weapon: usize,
     cooldown: f32,
     speed: f32,
+    /// 특전을 뺀 걷는 속도.
+    base_speed: f32,
     jump: f32,
     /// 맞은 직후 화면을 붉게 (초).
     pub hurt: f32,
@@ -339,6 +350,8 @@ pub struct Player {
     pub prev_dip: f32,
     /// 난간·벽 타기 (`sim/parkour.rs`).
     pub parkour: parkour::Parkour,
+    /// 앉기와 슬라이딩 (`sim/stance.rs`).
+    pub stance: stance::Stance,
     /// 3인칭 몸과 카메라 (`sim/body.rs`).
     pub body: body::Body,
     /// 바꾸기 전 무기 — 넣기 동작 동안 그 총을 그린다 (`equip_at` = 바꾼 시각).
@@ -386,7 +399,7 @@ impl Player {
     /// 눈 위치.
     #[must_use]
     pub fn eye(&self) -> Vec3 {
-        self.pos + Vec3::Z * (EYE_HEIGHT - self.dip)
+        self.pos + Vec3::Z * (EYE_HEIGHT - self.dip - stance::LOW_DROP * self.stance.crouch)
     }
 
     /// 착지 세기 (0..1) — 평지 점프는 0 에 가깝고, 높은 곳에서 떨어질수록 1.
@@ -708,6 +721,12 @@ pub struct World {
     /// 찍은 특성 (`sim/perks.rs`) 과 싸우는 동안 변하는 것, 특성을 더하기 전의 이동 능력.
     pub perks: perks::Perks,
     edge: perks::Edge,
+    /// 화력전 특전의 것 (`sim/firepower.rs`).
+    forge: firepower::Forge,
+    /// 기동전 특전의 것 (`sim/agility.rs`).
+    agility: agility::Agility,
+    /// 「드론 어시스트」 를 다시 할 수 있는 시각 (`sim/tactics.rs`).
+    assist_ready: f32,
     /// 소모품 — `items.rs`.
     aid: items::Aid,
     /// 전투 비서 — `helper.rs`.
@@ -732,6 +751,14 @@ pub struct World {
     pub broke: Vec<String>,
     /// 보스가 떨어뜨린 코어 — 앱이 꺼내 창고에 넣는다.
     pub cores: u32,
+    /// 지역 이벤트의 보상 자원 — 앱이 창고에 넣는다.
+    pub spoils: Vec<(String, u32)>,
+    /// 일어나고 있는 지역 이벤트와 다음 것까지.
+    pub incident: Option<incidents::Live>,
+    calendar: incidents::Calendar,
+    /// 만들어 입은 장비와 실드 (`sim/rig.rs`).
+    rig: rig::Rig,
+    pub shield: rig::Shield,
     raid: posts::RaidState,
     /// 적의 길 (`sim/paths.rs`).
     paths: paths::Paths,
@@ -760,6 +787,7 @@ impl World {
             weapon: 0,
             cooldown: 0.0,
             speed: p.move_speed,
+            base_speed: p.move_speed,
             jump: p.jump_speed,
             hurt: 0.0,
             threats: Vec::new(),
@@ -798,6 +826,7 @@ impl World {
             dip: 0.0,
             prev_dip: 0.0,
             parkour: parkour::Parkour::new(p.moves.climb_height),
+            stance: stance::Stance::default(),
             body: body::Body::default(),
             prev_weapon: 0,
         };
@@ -860,10 +889,18 @@ impl World {
             packing: Vec::new(),
             broke: Vec::new(),
             cores: 0,
+            spoils: Vec::new(),
+            incident: None,
+            calendar: incidents::Calendar::default(),
+            rig: rig::Rig::default(),
+            shield: rig::Shield::default(),
             raid: posts::RaidState::default(),
             paths: paths::Paths::default(),
             perks: perks::Perks::default(),
             edge: perks::Edge::default(),
+            forge: firepower::Forge::default(),
+            agility: agility::Agility::default(),
+            assist_ready: 0.0,
             aid: items::Aid::default(),
             helper: None,
             base_moves: spec.player.moves.clone(),
@@ -992,6 +1029,7 @@ impl World {
             controls.reload = false;
             controls.grapple = false;
         }
+        self.hold_ground(&mut controls);
         if self.third_person() {
             self.step_calm(dt, &controls);
         } else {
@@ -1001,8 +1039,14 @@ impl World {
         self.step_body(dt);
         self.step_afflictions(dt);
         self.step_items(dt);
+        self.step_shield(dt);
+        self.step_firepower(dt);
+        if self.state != State::Playing {
+            return;
+        }
         if !self.place.peaceful {
             self.step_posts(dt);
+            self.step_incidents(dt);
             self.step_helper(dt);
         }
         self.step_enemies(dt);
@@ -1024,10 +1068,12 @@ impl World {
                 self.sound(SoundEvent::GrappleRelease);
             } else if p.moves.grapple_range > 0.0 && p.health > 0 {
                 let (eye, dir, range) = (p.eye(), p.forward(), p.moves.grapple_range);
-                let (t, _) = self.trace(eye, dir, range, &[]);
+                let (t, who) = self.trace(eye, dir, range, &[]);
                 if t < range - 1e-3 {
+                    let anchor = eye + dir * (t - 0.05);
+                    self.hooked(who, anchor);
                     let p = &mut self.player;
-                    p.grapple = Some(eye + dir * (t - 0.05));
+                    p.grapple = Some(anchor);
                     p.grapple_time = 0.0;
                     p.grapple_fly = (t / HOOK_SPEED).max(0.05);
                     p.grapple_fired_at = now;
@@ -1056,7 +1102,8 @@ impl World {
             self.sound(SoundEvent::WeaponEquip);
         }
 
-        if !self.step_mantle(dt, c) {
+        self.step_hook(dt);
+        if !self.step_mantle(dt, c) && !self.step_hang(dt, c) {
             self.step_movement(dt, c);
         }
         self.step_lean(dt);
@@ -1075,6 +1122,8 @@ impl World {
             c.jump = false;
             c.jump_pressed = false;
         }
+        self.step_stance(dt, &c);
+        let reeling = self.reeling();
         let p = &mut self.player;
         // 걷기 — 땅에서는 바로 그 속도, 공중에서는 조금씩만 바꾼다
         let (sy, cy) = p.yaw.sin_cos();
@@ -1085,12 +1134,15 @@ impl World {
         // 땅에 닿으면 공중 점프·호버 연료가 다시 찬다 (연료는 1초에 가득)
         if p.on_ground {
             p.air_jumps = m.air_jumps;
-            p.hover_fuel = (p.hover_fuel + m.hover_seconds * dt).min(m.hover_seconds);
+            let fill = m.hover_seconds * (1.0 + self.perks.refuel) * dt;
+            p.hover_fuel = (p.hover_fuel + fill).min(m.hover_seconds);
+            self.agility.coast.0 = false;
         }
         p.dodge_cooldown = (p.dodge_cooldown - dt).max(0.0);
         // 달리기 — 앞으로 갈 때만, 그래플·회피 중이 아닐 때. 달리면 정조준이 풀린다
         let sprint_target = if c.sprint
             && walk.x > 0.1
+            && !p.stance.low
             && m.sprint_speed > p.speed
             && p.grapple.is_none()
             && p.dodge <= 0.0
@@ -1122,20 +1174,20 @@ impl World {
             self.sounds.push((SoundEvent::AimIn, None));
         }
         let speed = p.speed + (m.sprint_speed.max(p.speed) - p.speed) * p.sprint;
-        let wish = (fwd * walk.x + left * walk.y) * speed * (1.0 - 0.45 * p.aim);
+        let wish = (fwd * walk.x + left * walk.y) * speed * (1.0 - 0.45 * p.aim) * p.low_pace();
 
         // 회피 — 누르는 방향(없으면 뒤로)으로 짧게 미끄러진다. 그동안 적 탄을 피한다
         let mut dodged = false;
         if c.dodge
             && p.dodge <= 0.0
-            && p.dodge_cooldown <= 0.0
+            && p.dodge_cooldown <= m.dodge_cooldown * self.perks.dodges + 1e-3
             && m.dodge_distance > 0.0
             && p.grapple.is_none()
         {
             let dir = (fwd * walk.x + left * walk.y).normalize_or(-fwd);
             p.dodge = DODGE_TIME;
             p.dodge_dir = dir;
-            p.dodge_cooldown = m.dodge_cooldown;
+            p.dodge_cooldown += m.dodge_cooldown;
             p.sprint = 0.0;
             dodged = true;
         }
@@ -1146,7 +1198,11 @@ impl World {
             p.vel.y = v.y;
         } else {
             // 땅에서는 바로 그 속도, 공중에서는 조금씩, 그래플에 끌려가는 동안은 거의 안 바뀐다
-            let blend = if p.grapple.is_some() {
+            let towed = p.grapple.is_some() && !reeling;
+            if towed && p.grapple_fly <= 0.0 && !p.on_ground {
+                self.agility.coast.0 = true;
+            }
+            let blend = if towed {
                 (dt * 1.5).min(1.0)
             } else if p.on_ground {
                 1.0
@@ -1155,9 +1211,18 @@ impl World {
             } else {
                 (dt * 4.0).min(1.0)
             };
-            p.vel.x += (wish.x - p.vel.x) * blend;
-            p.vel.y += (wish.y - p.vel.y) * blend;
+            let (before, wish) = (p.vel.truncate(), wish.truncate());
+            let mut flat = before + (wish - before) * blend;
+            if !p.on_ground && p.grapple.is_none() && !p.hovering {
+                let coast = self.agility.coast;
+                flat = coast.keep(before, flat, wish, self.perks.inertia);
+            }
+            p.vel = flat.extend(p.vel.z);
         }
+
+        self.step_slide(dt);
+        let pull = self.pull();
+        let p = &mut self.player;
 
         // 점프 — 땅에서는 누르고 있어도, 공중 점프는 새로 누를 때만. 그래플 중에 누르면 놓고 뛰어오른다
         let mut jump_sfx: Option<SoundEvent> = None;
@@ -1195,13 +1260,13 @@ impl World {
 
         // 그래플 — 갈고리 쪽으로 끌어당긴다. 가까워지거나 오래되면 놓는다
         // 갈고리가 날아가는 동안은 당기지 않는다 (박혀야 당긴다)
-        let pulling = p.grapple.is_some() && p.grapple_fly <= 0.0;
+        let pulling = p.grapple.is_some() && p.grapple_fly <= 0.0 && !reeling;
         if p.grapple.is_some() && p.grapple_fly > 0.0 {
             p.grapple_fly = (p.grapple_fly - dt).max(0.0);
             if p.grapple_fly <= 0.0 {
                 grapple_sfx = Some(SoundEvent::GrappleHook);
             }
-        } else if let Some(anchor) = p.grapple {
+        } else if let Some(anchor) = p.grapple.filter(|_| !reeling) {
             p.grapple_time += dt;
             let to = anchor - p.eye();
             let d = to.length();
@@ -1210,8 +1275,8 @@ impl World {
                 p.grapple_released_at = now;
                 grapple_sfx = Some(SoundEvent::GrappleRelease);
             } else {
-                p.vel += to / d * (GRAPPLE_PULL * dt);
-                p.vel = p.vel.clamp_length_max(GRAPPLE_SPEED);
+                p.vel += to / d * (GRAPPLE_PULL * pull * dt);
+                p.vel = p.vel.clamp_length_max(GRAPPLE_SPEED * pull.sqrt());
             }
         }
         if p.hovering {
@@ -1245,7 +1310,7 @@ impl World {
             &mut self.scratch,
             p.pos,
             PLAYER_HALF,
-            PLAYER_HEIGHT,
+            p.height(),
             delta,
             was_grounded,
         );
@@ -1289,6 +1354,12 @@ impl World {
         if busy || p.parkour.hands_busy() {
             c.fire = false;
             c.reload = false;
+        }
+        // 한 손으로 매달려 있으면 쏘기만 한다
+        if p.parkour.hang.is_some() {
+            c.reload = false;
+            let empty = p.ammo.get(p.weapon) == Some(&0);
+            c.fire &= !empty || self.weapons.get(p.weapon).is_none_or(|w| w.magazine == 0);
         }
         // 재장전 — 탄창이 있는 무기만. 끝나면 가득
         let magazine = self.weapons.get(p.weapon).map_or(0, |w| w.magazine);
@@ -1388,9 +1459,9 @@ impl World {
             w.spread_deg *= sway;
             self.fire_player(&w, last, breath.unwrap_or(1.0));
             // 반동은 쏜 다음에 — 첫 발은 조준한 곳으로 간다
+            let kick = recoil_kick(&w) * w.tune.recoil * sway * self.heat(w.fire_rate);
             let p = &mut self.player;
-            p.kick =
-                (p.kick + recoil_kick(&w) * w.tune.recoil * (1.0 - 0.5 * p.aim) * sway).min(0.2);
+            p.kick = (p.kick + kick * (1.0 - 0.5 * p.aim)).min(0.2);
         }
     }
 
@@ -1665,7 +1736,7 @@ impl World {
                     let mid = Vec3::new(eye.x, eye.y, b.center().z);
                     mid.clamp(b.min, b.max)
                 }
-                None => prey + Vec3::Z * (PLAYER_HEIGHT * 0.6),
+                None => prey + Vec3::Z * (self.player.height() * 0.6),
             };
             let dist = match shell {
                 Some(b) => b.nearest(e.pos + Vec3::Z * 0.5).distance(e.pos),
@@ -1859,7 +1930,9 @@ impl World {
                     self.sound_at(SoundEvent::EnemyFire(fire_kind), eye);
                     if let Some(k) = post {
                         self.hurt_post(k, damage as f32);
-                    } else if self.player.dodge <= 0.0 && fooled.is_none() {
+                    } else if fooled.is_none() && self.evading() {
+                        self.slipped();
+                    } else if fooled.is_none() {
                         self.hurt_player(damage, Some(i), eye);
                         if self.state != State::Playing {
                             return;
@@ -1890,8 +1963,11 @@ impl World {
                 let roll = next_f32(&mut self.rng);
                 self.sound_at(SoundEvent::EnemyFire(fire_kind), eye);
                 // 회피 중에는 맞지 않는다
-                let hit = roll < chance
-                    && (fooled.is_some() || post.is_some() || self.player.dodge <= 0.0);
+                let aimed = roll < chance;
+                let hit = aimed && (fooled.is_some() || post.is_some() || !self.evading());
+                if aimed && !hit {
+                    self.slipped();
+                }
                 let to = if hit {
                     target
                 } else {

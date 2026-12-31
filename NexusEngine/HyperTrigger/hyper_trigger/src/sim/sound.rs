@@ -93,6 +93,8 @@ pub enum SoundEvent {
     GrappleHook,
     /// 그래플 해제.
     GrappleRelease,
+    /// 슬라이딩.
+    Slide,
     /// 파쿠르 뛰어넘기.
     ParkourVault,
     /// 파쿠르 난간 오르기.

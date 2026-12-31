@@ -127,11 +127,23 @@ impl World {
         self.fit_health();
     }
 
+    /// 최대 체력을 레벨과 특전에 맞추고 가득 채운다.
     fn fit_health(&mut self) {
-        let might = self.might();
+        let grow = self.might() * (1.0 + self.perks.health);
         let p = &mut self.player;
-        p.max_health = (p.base_health as f32 * might).round() as i32;
+        p.max_health = (p.base_health as f32 * grow).round() as i32;
         p.health = p.max_health;
+    }
+
+    /// 최대 체력만 다시 맞춘다 — 남은 비율은 그대로라, 특전을 찍어 싸움 중에 회복할 수는 없다.
+    pub(super) fn refit_health(&mut self) {
+        let left = self.player.health as f32 / self.player.max_health.max(1) as f32;
+        self.fit_health();
+        let p = &mut self.player;
+        p.health = (p.max_health as f32 * left).round() as i32;
+        if left > 0.0 {
+            p.health = p.health.max(1);
+        }
     }
 
     /// 경험치를 얻는다. 레벨이 오르면 체력이 가득 찬다.

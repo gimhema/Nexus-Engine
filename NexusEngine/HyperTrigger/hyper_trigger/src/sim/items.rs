@@ -40,9 +40,12 @@ impl World {
         let p = &self.player;
         if self.place.peaceful || self.state != super::State::Playing || p.health <= 0 {
             Some("지금은 쓸 수 없다")
+        } else if self.last_stand().is_some() {
+            Some("처치해야 살아난다")
         } else if self.time < self.aid.busy_until
             || p.reload > 0.0
             || p.parkour.hands_busy()
+            || p.parkour.hang.is_some()
             || p.grapple.is_some()
         {
             Some("손이 바쁘다")

@@ -220,6 +220,8 @@ pub struct MoveSpec {
     pub climb_height: f32,
     /// 벽 달리기 시간 (초, 달리며 뛰어 옆 벽에 붙으면 벽을 따라 달린다, 보통 1.2). 0 이면 없음.
     pub wall_run_seconds: f32,
+    /// 슬라이딩 거리 (m, 달리다 C — 낮게 미끄러진다, 보통 6). 0 이면 없음. 앉기(C)는 늘 있다.
+    pub slide_distance: f32,
 }
 
 impl MoveSpec {
@@ -236,6 +238,7 @@ impl MoveSpec {
             mantle_height: 2.0,
             climb_height: 0.0,
             wall_run_seconds: 0.0,
+            slide_distance: 6.0,
         }
     }
 
@@ -1030,6 +1033,7 @@ impl GameSpec {
         m.mantle_height = finite(m.mantle_height, 0.0).clamp(0.0, 4.0);
         m.climb_height = finite(m.climb_height, 0.0).clamp(0.0, 30.0);
         m.wall_run_seconds = finite(m.wall_run_seconds, 0.0).clamp(0.0, 10.0);
+        m.slide_distance = finite(m.slide_distance, 0.0).clamp(0.0, 30.0);
         for w in &mut self.weapons {
             w.fire_rate = finite(w.fire_rate, 2.0).clamp(0.1, 30.0);
             w.range = finite(w.range, 50.0).clamp(1.0, 2.0 * WORLD_LIMIT);
@@ -1151,6 +1155,7 @@ fn upgrade(value: &mut serde_json::Value) {
             ("mantle_height", from.mantle_height),
             ("climb_height", from.climb_height),
             ("wall_run_seconds", from.wall_run_seconds),
+            ("slide_distance", from.slide_distance),
         ] {
             moves.entry(key).or_insert_with(|| serde_json::json!(v));
         }

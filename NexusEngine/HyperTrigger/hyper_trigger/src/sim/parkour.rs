@@ -4,6 +4,7 @@
 //! |---|---|---|
 //! | 난간 | 공중에서 앞으로 가며 벽을 볼 때, 윗면이 `mantle_height` 안 | 정해진 길로 올라선다 ([`Mantle`]). 그동안 다른 이동은 없다 |
 //! | 벽 오르기 | 공중에서 앞 + 점프를 누르고 벽을 볼 때 | `climb_height` 만큼 오른다. 땅을 밟아야 다시 찬다 |
+//! | 벽에 매달리기 | 다 오른 뒤에도 그대로 누르고 있을 때 (「벽 붙기」) | 그 높이에서 버티며 옆으로 움직인다 |
 //! | 벽 달리기 | 공중에서 달리며 옆에 벽이 있을 때 | `wall_run_seconds` 동안 벽을 따라간다. 같은 벽은 땅을 밟기 전까지 한 번 |
 //! | 벽 차기 | 벽에 붙어 있거나 막 떨어졌을 때 점프를 새로 누름 | 벽 반대쪽 위로. 공중 점프를 쓰지 않는다 |
 //!
@@ -15,6 +16,9 @@ use super::{Aabb, Controls, EPS, PLAYER_HALF, PLAYER_HEIGHT, STEP_HEIGHT, World}
 
 /// 벽을 오르는 속도 (m/s).
 const CLIMB_SPEED: f32 = 4.2;
+/// 벽을 타며 옆으로 가는 속도와 「벽 붙기」 의 것 (m/s).
+const CLIMB_SIDE: f32 = 1.5;
+const GRIP_SIDE: f32 = 3.0;
 /// 벽에서 이만큼 안이면 닿은 것으로 본다 (m, 몸 가장자리에서).
 const REACH: f32 = 0.35;
 /// 이보다 낮은 턱은 뛰어넘기 — 짧고 빠르다 (m).
@@ -22,15 +26,17 @@ pub const VAULT_HEIGHT: f32 = 1.1;
 /// 벽을 타는 중에 난간으로 더 닿는 높이 (m).
 const CLIMB_REACH: f32 = 0.45;
 /// 벽을 찬 뒤 다시 붙지 못하는 시간 (초).
-const KICK_LOCK: f32 = 0.3;
+pub(super) const KICK_LOCK: f32 = 0.3;
 /// 벽에서 떨어지고도 찰 수 있는 시간 (초).
 const KICK_GRACE: f32 = 0.2;
 /// 벽 차기로 벽에서 멀어지는 속도 (m/s).
-const KICK_AWAY: f32 = 5.5;
+pub(super) const KICK_AWAY: f32 = 5.5;
 /// 벽 달리기를 시작할 수 있는 최소 속도 (m/s).
 const RUN_MIN_SPEED: f32 = 4.0;
 /// 벽 달리기 중 고개 기울기 (라디안).
 const LEAN: f32 = 0.2;
+/// 미끄러지는 동안의 고개 기울기 (라디안).
+const SLIDE_LEAN: f32 = 0.05;
 
 /// 난간을 오르는 중.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,6 +79,9 @@ pub enum Hold {
 pub struct Parkour {
     pub mantle: Option<Mantle>,
     pub hold: Option<Hold>,
+    /// 난간에 매달린 것 (`sim/hang.rs`)과 마지막으로 놓은 시각.
+    pub hang: Option<super::hang::Hang>,
+    pub(super) let_go_at: f32,
     /// 지금 붙은(또는 마지막으로 붙었던) 벽의 바깥쪽과 떨어진 시각.
     normal: Vec3,
     left_at: f32,
@@ -82,6 +91,8 @@ pub struct Parkour {
     /// 남은 벽 오르기 (m)와 벽 달리기 (초).
     climb_left: f32,
     run_left: f32,
+    /// 다 오른 뒤 매달려 있을 수 있는 시간 (초, 「벽 붙기」).
+    grip_left: f32,
     /// 이번에 땅을 떠난 뒤 마지막으로 달린 벽 — `(바깥쪽, 면의 자리)`.
     last_run: Option<(Vec3, f32)>,
     /// 고개 기울기 (라디안, + 가 오른쪽)와 앞 tick 의 값.
@@ -94,12 +105,15 @@ impl Default for Parkour {
         Self {
             mantle: None,
             hold: None,
+            hang: None,
+            let_go_at: f32::NEG_INFINITY,
             normal: Vec3::ZERO,
             left_at: f32::NEG_INFINITY,
             held_at: f32::NEG_INFINITY,
             kicked_at: f32::NEG_INFINITY,
             climb_left: 0.0,
             run_left: 0.0,
+            grip_left: 0.0,
             last_run: None,
             roll: 0.0,
             prev_roll: 0.0,
@@ -172,8 +186,14 @@ impl World {
             .collect()
     }
 
-    /// 그 자리에 몸이 들어가나.
-    fn fits(&mut self, feet: Vec3) -> bool {
+    /// `dir` 쪽으로 손이 닿는 벽 — `(상자, 바깥쪽)`.
+    pub(super) fn faces(&mut self, dir: Vec3) -> Vec<(Aabb, Vec3)> {
+        let walls = self.walls(dir);
+        walls.into_iter().map(|w| (w.block, w.normal)).collect()
+    }
+
+    /// 그 자리에 (선) 몸이 들어가나.
+    pub(super) fn fits(&mut self, feet: Vec3) -> bool {
         let body = Aabb::body(feet, PLAYER_HALF, PLAYER_HEIGHT);
         self.grid.near(&body, &mut self.scratch);
         let blocks = &self.blocks;
@@ -187,15 +207,8 @@ impl World {
     }
 
     /// 앞쪽에서 올라설 수 있는 난간 — 낮은 것부터.
-    fn find_ledge(&mut self, ahead: Vec3) -> Option<(Vec3, Vec3)> {
+    pub(super) fn find_ledge(&mut self, ahead: Vec3, limit: f32) -> Option<(Vec3, Vec3)> {
         let feet = self.player.pos;
-        // 벽을 타는 중에는 튀어나온 갓돌에 머리가 걸려도 손이 닿게
-        let limit = self.player.moves.mantle_height
-            + if self.player.parkour.hold == Some(Hold::Climb) {
-                CLIMB_REACH
-            } else {
-                0.0
-            };
         let mut walls = self.walls(ahead);
         walls.sort_by(|a, b| a.block.max.z.total_cmp(&b.block.max.z));
         for w in walls {
@@ -244,6 +257,7 @@ impl World {
             return true;
         }
         if p.on_ground
+            || p.parkour.hang.is_some()
             || p.health <= 0
             || p.grapple.is_some()
             || p.dodge > 0.0
@@ -254,9 +268,22 @@ impl World {
             return false;
         }
         let (sy, cy) = p.yaw.sin_cos();
-        let Some((to, normal)) = self.find_ledge(Vec3::new(cy, sy, 0.0)) else {
+        // 벽을 타는 중에는 튀어나온 갓돌에 머리가 걸려도 손이 닿게
+        let limit = p.moves.mantle_height
+            + if p.parkour.hold == Some(Hold::Climb) {
+                CLIMB_REACH
+            } else {
+                0.0
+            };
+        let Some((to, normal)) = self.find_ledge(Vec3::new(cy, sy, 0.0), limit) else {
             return false;
         };
+        self.begin_mantle(to, normal);
+        true
+    }
+
+    /// `to` 로 올라서기 시작한다.
+    pub(super) fn begin_mantle(&mut self, to: Vec3, normal: Vec3) {
         let p = &mut self.player;
         let rise = to.z - p.pos.z;
         p.vel = Vec3::ZERO;
@@ -278,7 +305,6 @@ impl World {
         } else {
             super::SoundEvent::ParkourMantle
         });
-        true
     }
 
     /// 벽 차기 — 찼으면 `true` (그 점프 입력은 다 쓴 것).
@@ -307,9 +333,11 @@ impl World {
         let fwd = Vec3::new(cy, sy, 0.0);
         let left = Vec3::new(-sy, cy, 0.0);
 
+        let grip = self.perks.grip.1;
         let p = &mut self.player;
         if p.on_ground {
             p.parkour.climb_left = p.moves.climb_height;
+            p.parkour.grip_left = grip;
             p.parkour.last_run = None;
         }
         let was = p.parkour.hold;
@@ -325,7 +353,7 @@ impl World {
         let can_climb = free
             && c.jump
             && p.moves.climb_height > 0.0
-            && p.parkour.climb_left > 0.0
+            && (p.parkour.climb_left > 0.0 || p.parkour.grip_left > 0.0)
             // 뛰어오르는 힘이 남아 있으면 그대로, 많이 떨어지고 있으면 잡지 못한다
             && (-5.0..=CLIMB_SPEED).contains(&vel.z);
         let running = matches!(was, Some(Hold::Run { .. }));
@@ -393,7 +421,11 @@ impl World {
                 Hold::Climb => {
                     let step = (CLIMB_SPEED * dt).min(k.climb_left);
                     k.climb_left -= step;
-                    p.vel = left * (c.walk.y * 1.5) - w.normal * 0.5;
+                    if step <= 0.0 {
+                        k.grip_left -= dt;
+                    }
+                    let side = if grip > 0.0 { GRIP_SIDE } else { CLIMB_SIDE };
+                    p.vel = left * (c.walk.y * side) - w.normal * 0.5;
                     p.vel.z = step / dt;
                 }
                 Hold::Run { .. } => {
@@ -418,13 +450,14 @@ impl World {
 
     /// 고개 기울기 — 벽 달리기 중 벽 반대쪽으로.
     pub(super) fn step_lean(&mut self, dt: f32) {
-        let k = &mut self.player.parkour;
-        k.prev_roll = k.roll;
-        let target = match k.hold {
+        self.player.parkour.prev_roll = self.player.parkour.roll;
+        let target = match self.player.parkour.hold {
             Some(Hold::Run { left: true }) => LEAN,
             Some(Hold::Run { left: false }) => -LEAN,
+            _ if self.player.stance.slide > 0.0 => SLIDE_LEAN,
             _ => 0.0,
         };
+        let k = &mut self.player.parkour;
         k.roll += (target - k.roll) * (dt * 10.0).min(1.0);
     }
 }
@@ -475,6 +508,7 @@ mod tests {
         sprint: true,
         dodge: false,
         grapple: false,
+        crouch: false,
     };
 
     /// 앞으로 가며 점프를 누르고 있을 때 닿는 가장 높은 발 높이와 끝난 자리.

@@ -31,6 +31,7 @@
 //! | `HT_LEVEL=8` | 전리품이 있는 게임을 그 레벨로 시작한다 (저장되니 시험용 설정 폴더로) |
 //! | `HT_LOOT=1` | 전리품이 있는 게임에서 플레이를 시작하면 앞에 전설 무기를 하나 놓는다 |
 //! | `HT_SPRINT=1` · `HT_JUMP=1` · `HT_GRAPPLE=1` | 계속 앞으로 달린다 · 점프를 누르고 있는다 · 플레이 시작에 그래플을 한 번 건다 (`HT_DODGE=1` 은 뒤로 한 번 회피) |
+//! | `HT_CROUCH=1` · `HT_JUMP=tap` | 앉아 있는다(`HT_SPRINT` 와 함께면 달리다가 미끄러진다) · 한 번만 짧게 뛴다(난간 앞이면 매달린다) |
 //! | `HT_MAP=<맵>` · `HT_SPAWN=<스폰>` · `HT_AT=x,y,방향` | 월드맵 프로젝트에서 여는 맵 · 스폰 · 세울 자리(도) |
 //! | `HT_SCREENSHOT=out.png` · `HT_SCREENSHOT_FRAME=30` | 그 프레임을 PNG 로 저장하고 끝낸다 |
 //! | `HT_PERF=1` · `HT_PERF_LOG=perf.csv` | 성능 표시를 켜고 시작 · 1초마다 CSV 한 줄 (저사양 기계 측정용) |
@@ -68,6 +69,7 @@ use crate::nest::{self, NestTable};
 use crate::options::OptionTable;
 use crate::parts::PartTable;
 use crate::perf::{self, DynamicResolution, FrameMeter, FrameStats, Quality};
+use crate::progress::EventTable;
 use crate::project::{self, Project, Turn};
 use crate::render::{self, Meshes};
 use crate::settings::Settings;
@@ -235,8 +237,14 @@ pub struct HyperApp {
     auto_dodge: bool,
     /// `HT_JUMP` — 플레이 중 점프를 누르고 있는다 (창 없이 벽 타기 확인용).
     auto_jump: bool,
+    /// `HT_JUMP=tap` — 한 번만 짧게 뛴다 (난간 매달리기 확인용).
+    auto_tap: bool,
+    /// `HT_CROUCH` — 플레이 중 앉아 있는다 (창 없이 확인용).
+    auto_crouch: bool,
     /// 가진 무기 (전리품이 있는 게임만)와 저장 파일. 보관함은 화면에 보일 모양으로도 들고 있는다.
     arsenal: Option<Arsenal>,
+    /// 지역 이벤트 표 — 해방하면 그 자리에서 바꾼다.
+    events: Option<EventTable>,
     arsenal_path: Option<PathBuf>,
     /// 월드의 무기 칸마다 든 무기의 이름표.
     held: Vec<u64>,
@@ -290,8 +298,19 @@ pub struct HyperApp {
     surfaces: HashMap<PathBuf, (TextureId, f32)>,
     /// 표면 텍스처를 그린다 (보기 메뉴 — 끄면 비교용 단색, `HT_TEXTURE=0`).
     texture_off: bool,
+    /// 전체 지도의 땅 그림과 그 맵.
+    map_art: Option<(String, MapArt)>,
     /// 오디오 재생기 (`nexus-audio` + 디스크 덮어쓰기 + 내장 합성).
     sound: SoundBank,
+}
+
+/// 전체 지도의 땅 그림.
+struct MapArt(egui::TextureHandle);
+
+impl std::fmt::Debug for MapArt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MapArt")
+    }
 }
 
 /// 올려 둔 구운 맵 하나.
@@ -349,6 +368,8 @@ impl HyperApp {
         app.auto_grapple = std::env::var_os("HT_GRAPPLE").is_some();
         app.auto_dodge = std::env::var_os("HT_DODGE").is_some();
         app.auto_jump = std::env::var_os("HT_JUMP").is_some();
+        app.auto_tap = std::env::var("HT_JUMP").is_ok_and(|v| v == "tap");
+        app.auto_crouch = std::env::var_os("HT_CROUCH").is_some();
         if let Some(saved) = Settings::load() {
             app.settings = saved;
             app.settings_saved = true;
@@ -388,6 +409,10 @@ impl HyperApp {
                     self.load_level(&id, &spawn);
                 }
                 self.rebuild_world();
+                let missions = self.level.iter().flat_map(|l| &l.place.missions);
+                for e in crate::progress::check(&missions.cloned().collect::<Vec<_>>()) {
+                    self.notify(e, true);
+                }
                 self.reset_view();
                 self.mode = Some(Mode::Observe);
                 if !notes.is_empty() {
@@ -471,6 +496,10 @@ impl HyperApp {
                         notes.push(e);
                         TraitTable::default()
                     });
+                    self.events = EventTable::load(&p.dir).unwrap_or_else(|e| {
+                        notes.push(e);
+                        None
+                    });
                     self.armory.nest.table = NestTable::load(&p.dir)
                         .unwrap_or_else(|e| {
                             notes.push(e);
@@ -515,6 +544,11 @@ impl HyperApp {
                         world.loot = Some(table);
                         world.set_weapons(held);
                         world.set_rank(arsenal.rank);
+                        // 조건이 이미 찬 예전 저장은 여기서 조용히 해방된다
+                        arsenal.progress.liberate(&mut world.place.missions);
+                        if let Some(l) = &self.level {
+                            arsenal.progress.restore(&l.id, &mut world);
+                        }
                         if let Some(t) = &world.loot {
                             world.set_perks(arsenal.perks(&t.traits));
                         }
@@ -529,13 +563,113 @@ impl HyperApp {
                 }
                 Err(e) => notes.push(e),
             }
+            if let Some(ui) = &self.game_ui {
+                for m in &mut world.place.missions {
+                    if !ui.has_picture(&m.art) {
+                        m.art.clear();
+                    }
+                }
+            }
             self.world = Some(world);
+            self.stage_events();
             for n in notes {
                 self.notify(n, true);
             }
         }
         self.land();
+        self.refit();
+        if let Some(w) = self.world.as_mut() {
+            w.fill_shield();
+        }
         self.ensure_bake();
+    }
+
+    /// 이 맵에서 일어날 지역 이벤트를 정한다 — 해방하기 전과 뒤가 다르다.
+    fn stage_events(&mut self) {
+        let (Some(w), Some(a), Some(l), Some(p), Some(t)) = (
+            self.world.as_mut(),
+            &self.arsenal,
+            &self.level,
+            &self.project,
+            &self.events,
+        ) else {
+            return;
+        };
+        w.place.incidents = t.plan(&l.id, a.progress.is_free(&l.id), &p.spec);
+        if let Some(ui) = self.game_ui.as_mut() {
+            ui.note_place(&w.place);
+        }
+    }
+
+    /// 해방 조건을 살핀다. 새로 해방한 곳을 알리고, 지금 맵이면 이벤트와 습격을 바꾼다.
+    fn liberate(&mut self) {
+        let (Some(w), Some(a), Some(l)) = (&mut self.world, &mut self.arsenal, &self.level) else {
+            return;
+        };
+        let new = a.progress.liberate(&mut w.place.missions);
+        for map in &new {
+            if let Some(m) = w.place.missions.iter().find(|m| m.map == *map) {
+                let line = format!("{} 해방", m.name);
+                w.say(line);
+            }
+        }
+        if new.contains(&l.id) {
+            w.place.raids = None;
+            self.stage_events();
+            self.deploy_nest();
+            self.ensure_models();
+        }
+    }
+
+    /// 아직 열리지 않은 곳이면 알리고 `false`. 대기실처럼 출격 목록에 없는 맵은 늘 갈 수 있다.
+    fn may_enter(&mut self, map: &str) -> bool {
+        let Some(w) = self.world.as_mut() else {
+            return true;
+        };
+        let shut = (w.place.missions.iter()).find(|m| m.map == map && !m.open);
+        let Some(line) = shut.map(|m| format!("{} — 아직 열리지 않은 구역", m.name))
+        else {
+            return true;
+        };
+        w.say(line);
+        self.sound.play("ui_error");
+        false
+    }
+
+    /// 새 게임 — 예전 저장은 옆에 남기고, 고른 무기로 처음 맵에서 시작한다.
+    fn begin_game(&mut self) {
+        let table = self.world.as_ref().and_then(|w| w.loot.clone());
+        let (Some(table), Some(set), Some(p)) = (table, &self.worlds, &self.project) else {
+            return self.show_hud();
+        };
+        if self.armory.starters.len() != table.picks() {
+            return self.sound.play("ui_error");
+        }
+        let level = match set.load(&set.manifest.start_map, "", &p.spec) {
+            Ok(level) => level,
+            Err(e) => return self.notify(e, true),
+        };
+        self.keep_rank(true);
+        if let Some(path) = &self.arsenal_path {
+            match crate::loot::set_aside(path) {
+                Ok(Some(old)) => println!("예전 저장 — {}", old.display()),
+                Ok(None) => {}
+                Err(e) => {
+                    let line = format!("예전 저장을 옮기지 못해 새로 시작하지 않음 — {e}");
+                    return self.notify(line, true);
+                }
+            }
+        }
+        self.arsenal = Some(Arsenal::chosen(&table, &self.armory.starters));
+        self.armory = Armory::default();
+        // 예전 월드의 경험치가 새 저장에 섞이지 않게 먼저 치운다
+        self.world = None;
+        self.saved_at = None;
+        self.pick_weapon = None;
+        self.level = Some(level);
+        self.rebuild_world();
+        self.save_arsenal();
+        self.show_hud();
     }
 
     /// 맵을 읽어 지금 맵으로 삼는다. 못 읽으면 알리고 있던 맵에 머문다.
@@ -749,14 +883,15 @@ impl HyperApp {
         if w.place.raids.is_none()
             && let Some(plan) = t.sites.get(&level.id).and_then(|s| s.raids.as_ref())
         {
+            let stage = plan.stage(a.progress.is_free(&level.id));
             let team = |kinds: &Vec<String>| {
                 let one = |k: &String| WorldSet::raider(k, &p.spec);
                 kinds.iter().map(one).collect()
             };
             w.place.raids = Some(crate::sim::posts::Raids {
-                first: plan.first,
-                every: plan.every,
-                waves: plan.waves.iter().map(team).collect(),
+                first: stage.first,
+                every: stage.every,
+                waves: stage.waves.iter().map(team).collect(),
             });
         }
     }
@@ -795,6 +930,7 @@ impl HyperApp {
         }
         if made.finished.is_some() {
             self.armory.nest.order = None;
+            w.set_rig(a.nest.shop.rig(t));
         }
         if made.started || made.finished.is_some() {
             self.saved_at.get_or_insert_with(Instant::now);
@@ -835,6 +971,64 @@ impl HyperApp {
         if found || changed {
             self.deploy_nest();
         }
+    }
+
+    /// 거점 진행을 받아 적고, 지역 이벤트의 보상을 창고에 넣는다.
+    fn step_progress(&mut self, dt: f32) {
+        let (Some(w), Some(a), Some(l)) = (&mut self.world, &mut self.arsenal, &self.level) else {
+            return;
+        };
+        let mut changed = a.progress.follow(&l.id, w);
+        a.progress.pass(&l.id, dt);
+        let spoils = std::mem::take(&mut w.spoils);
+        if let Some(t) = self.armory.nest.table.clone() {
+            for (id, n) in &spoils {
+                let got = a.nest.receive(&t, id, *n);
+                if got > 0 {
+                    self.armory.nest.gain(&t, id, got);
+                }
+            }
+        }
+        let progressed = changed;
+        changed |= !spoils.is_empty();
+        if changed {
+            self.saved_at.get_or_insert_with(Instant::now);
+        }
+        if progressed {
+            self.liberate();
+        }
+    }
+
+    /// 전체 지도 — 대기실에서는 볼 땅이 없다.
+    fn toggle_map(&mut self) {
+        match self.game_ui.as_ref().and_then(GameUi::top) {
+            Some("map") => self.close_screen(),
+            Some("hud") if self.world.as_ref().is_some_and(crate::field::has_compass) => {
+                self.open_screen("map");
+            }
+            Some("hud") => self.sound.play("ui_error"),
+            _ => {}
+        }
+    }
+
+    /// 지도를 눌렀다 — 그 자리에 길잡이를 세우거나 지운다.
+    fn click_map(&mut self, cursor: Vec2) {
+        let view = (self.viewport[2] as f32, self.viewport[3] as f32);
+        let rect = (self.game_ui.as_ref()).and_then(|u| u.widget_rect("map", "map_view", view));
+        let half = self.world.as_ref().and_then(|w| w.place.half);
+        let (Some([x, y, wide, tall]), Some(half), Some(a), Some(l)) =
+            (rect, half, self.arsenal.as_mut(), &self.level)
+        else {
+            return;
+        };
+        let uv = (cursor - Vec2::new(x, y)) / Vec2::new(wide, tall);
+        if uv.cmplt(Vec2::ZERO).any() || uv.cmpgt(Vec2::ONE).any() {
+            return;
+        }
+        let at = crate::progress::from_map(half, uv);
+        a.progress.set_way(&l.id, at, half.x * 0.05);
+        self.sound.play("ui_click");
+        self.save_arsenal();
     }
 
     /// 함선 쪽 소리 — 파일이 아직 없으면 비슷한 것으로.
@@ -896,8 +1090,12 @@ impl HyperApp {
             }
             Act::MakeItem => item.is_some_and(|i| a.nest.make(i)).then_some("craft_done"),
             Act::Queue | Act::QueueRepeat => item
-                .is_some_and(|i| shop.order(&i.id, *act == Act::QueueRepeat))
+                .is_some_and(|i| match i.effect.slot() {
+                    Some(_) => *act == Act::Queue && shop.order_gear(i),
+                    None => shop.order(&i.id, *act == Act::QueueRepeat),
+                })
                 .then_some("ui_click"),
+            Act::Wear => item.is_some_and(|i| shop.wear(i)).then_some("mod_attach"),
             Act::OrderUp => view
                 .order
                 .filter(|&n| n > 0 && n < shop.orders.len())
@@ -922,10 +1120,22 @@ impl HyperApp {
             _ => return false,
         };
         self.sound.play(sfx.unwrap_or("ui_error"));
+        if matches!(act, Act::MakeItem | Act::Wear) {
+            self.refit();
+        }
         if sfx.is_some() && !matches!(act, Act::Recipe(_) | Act::Order(_) | Act::Upgrade(_)) {
             self.save_arsenal();
         }
         true
+    }
+
+    /// 입은 장비를 월드에 입힌다.
+    fn refit(&mut self) {
+        if let (Some(w), Some(a), Some(t)) =
+            (&mut self.world, &self.arsenal, &self.armory.nest.table)
+        {
+            w.set_rig(a.nest.shop.rig(t));
+        }
     }
 
     /// 소모품을 쓴다 — 표의 차례. 쓰지 못하면 까닭을 알리고 줄지 않는다.
@@ -948,6 +1158,7 @@ impl HyperApp {
                 Use::Ammo { radius, seconds } => {
                     w.resupply(radius, seconds).map(|()| "use_ammo_box")
                 }
+                _ => return,
             }
         };
         match used {
@@ -1186,6 +1397,10 @@ impl HyperApp {
                 }
                 done
             }
+            Act::HelperElement => {
+                a.helper_element = Some(crate::sim::tactics::next(a.helper_element));
+                true
+            }
             // 화면의 단추는 대기실에서만 보인다
             Act::Respec => w.place.peaceful && a.respec(&table.traits),
             Act::ApplyPreset => match v.preset.and_then(|i| a.apply_preset(i)) {
@@ -1293,6 +1508,12 @@ impl HyperApp {
         }
         if let Some(id) = event.strip_prefix(nest::PAD_EVENT) {
             self.use_pad(id);
+            return;
+        }
+        if event == crate::sim::incidents::OPEN_EVENT {
+            if let Some(w) = self.world.as_mut() {
+                w.open_incident();
+            }
             return;
         }
         match event.as_str() {
@@ -1517,6 +1738,12 @@ impl HyperApp {
                     .flat_map(|r| r.waves.iter().flatten())
                     .map(|e| e.model.as_str()),
             )
+            .chain(
+                (world.place.incidents.iter())
+                    .flat_map(|p| p.events.iter().flat_map(|e| &e.squad))
+                    .map(|e| e.model.as_str()),
+            )
+            .chain((world.place.incidents.is_some()).then_some(render::EVENT_CHEST))
             .chain(spec.weapons.iter().map(|w| w.model.as_str()))
             .chain(spec.weapons.iter().map(|w| w.shot.model.as_str()))
             .chain(spec.enemies.iter().map(|e| e.shot.model.as_str()))
@@ -1764,8 +1991,9 @@ impl HyperApp {
     }
 
     /// `HT_PICK` — 보관함 화면에서 차례로 누른 셈 친다: `w50`(무기) · `s1`(부품 칸) · `p2`(부품) · `c1`(조합) ·
-    /// `x30`(0 번 모듈로 3 번 습격대) · `t6`(특성, 0 부터) · `r0`(특성 되돌리기) · `d1`(배치 자리) · `m2`(모듈) · `g0`(놓기) ·
-    /// `n1`(만들 것) · `h0`(직접) · `a0`(맡기기) · `l0`(계속) · `o1`(주문) · `i1`(소모품 쓰기) · `q30`(체력) · `z50`(자원).
+    /// `x30`(0 번 모듈로 3 번 습격대) · `t6`(특성, 0 부터) · `r0`(특성 되돌리기) · `T2`(특성 계열) · `E0`(비서 속성) · `d1`(배치 자리) · `m2`(모듈) · `g0`(놓기) ·
+    /// `n1`(만들 것) · `h0`(직접) · `a0`(맡기기) · `l0`(계속) · `o1`(주문) · `i1`(소모품 쓰기) · `q30`(체력) · `z50`(자원) ·
+    /// `v4`(시작 무기).
     fn pick_for_check(&mut self, picks: &str) {
         for pick in picks.split(',') {
             let Some((kind, n)) = pick.split_at_checked(1) else {
@@ -1780,6 +2008,8 @@ impl HyperApp {
                 "c" => self.armory_act(Act::Preset(index)),
                 "t" => self.armory_act(Act::Invest(n as usize)),
                 "r" => self.armory_act(Act::Respec),
+                "T" => self.armory_act(Act::TraitLine(index)),
+                "E" => self.armory_act(Act::HelperElement),
                 "d" => self.armory_act(Act::Pad(index)),
                 "m" => self.armory_act(Act::Module(index)),
                 "g" => self.armory_act(Act::PlaceModule),
@@ -1788,11 +2018,18 @@ impl HyperApp {
                 "n" => self.armory_act(Act::Recipe(index)),
                 "h" => self.armory_act(Act::MakeItem),
                 "a" => self.armory_act(Act::Queue),
+                "f" => self.armory_act(Act::Wear),
                 "l" => self.armory_act(Act::QueueRepeat),
                 "o" => self.armory_act(Act::Order(index)),
                 "u" => self.armory_act(Act::Upgrade(index)),
                 "b" => self.armory_act(Act::BuyUpgrade),
+                "v" => self.handle(Command::PickStarter(index)),
                 "i" => self.auto_item = Some(index),
+                "j" => {
+                    if let Some(w) = self.world.as_mut() {
+                        w.shield.now = (n as f32).min(w.shield.max);
+                    }
+                }
                 "q" => {
                     if let Some(w) = self.world.as_mut() {
                         w.player.health = n as i32;
@@ -1801,6 +2038,11 @@ impl HyperApp {
                 "z" => {
                     if let (Some(a), Some(t)) = (self.arsenal.as_mut(), &self.armory.nest.table) {
                         a.nest.grant(t, n);
+                    }
+                }
+                "e" => {
+                    if let Some(w) = self.world.as_mut() {
+                        w.start_incident(index);
                     }
                 }
                 "x" => {
@@ -1846,6 +2088,11 @@ impl HyperApp {
         }
         if name == "mission" {
             self.armory.mission.get_or_insert(0);
+        }
+        if name == "new_game" {
+            let table = self.world.as_ref().and_then(|w| w.loot.as_ref());
+            self.armory.starters = (0..table.map_or(0, |t| t.picks())).collect();
+            self.armory.saved = self.arsenal_path.as_ref().is_some_and(|p| p.is_file());
         }
         if !self
             .game_ui
@@ -1905,7 +2152,18 @@ impl HyperApp {
             _ => self.sound.play("ui_click"),
         }
         match cmd {
+            // 가진 무기가 이어지는 게임만 고를 것이 있다
+            Command::StartGame if self.world.as_ref().is_some_and(|w| w.loot.is_some()) => {
+                self.open_screen("new_game");
+            }
             Command::StartGame => self.show_hud(),
+            Command::PickStarter(i) => {
+                let table = self.world.as_ref().and_then(|w| w.loot.clone());
+                if table.is_some_and(|t| !self.armory.pick_starter(i, &t)) {
+                    self.sound.play("ui_error");
+                }
+            }
+            Command::BeginGame => self.begin_game(),
             Command::LoadGame => {
                 // 무기는 늘 저장된 것을 든다 — 그 밖의 진행 저장은 아직 없다
                 let line = if self.arsenal_path.as_ref().is_some_and(|p| p.is_file()) {
@@ -1952,7 +2210,7 @@ impl HyperApp {
                     .as_ref()
                     .and_then(|w| w.place.missions.get(i))
                     .map(|m| m.map.clone());
-                if let Some(map) = to {
+                if let Some(map) = to.filter(|m| self.may_enter(m)) {
                     self.show_hud();
                     self.enter_map(&map, "");
                 }
@@ -2012,6 +2270,13 @@ impl HyperApp {
     fn run_game_ui(&mut self, dt: f32) {
         let playing = self.mode == Some(Mode::Play);
         let input = self.pointer.take(self.viewport);
+        if playing
+            && input.left_pressed
+            && self.game_ui.as_ref().and_then(GameUi::top) == Some("map")
+            && let Some(at) = input.cursor
+        {
+            self.click_map(at);
+        }
         if playing
             && let (Some(ui), Some(world), Some(renderer)) = (
                 self.game_ui.as_mut(),
@@ -2257,7 +2522,8 @@ impl HyperApp {
                 pos: w.player.prev_pos.lerp(w.player.pos, alpha)
                     + Vec3::Z
                         * (EYE_HEIGHT
-                            - (w.player.prev_dip + (w.player.dip - w.player.prev_dip) * alpha)),
+                            - (w.player.prev_dip + (w.player.dip - w.player.prev_dip) * alpha)
+                            - w.player.stance.drop(alpha)),
                 yaw: w.player.yaw,
                 pitch: w.player.view_pitch(),
                 // 정조준 — 시야를 당긴다 (저격은 크게)
@@ -2294,7 +2560,26 @@ impl HyperApp {
                 let own = self.arsenal.as_ref().map(|a| (a, &self.armory));
                 Some((strip, crate::field::marks(w, own)))
             });
+        let map = (self.world.as_ref().zip(self.game_ui.as_ref()))
+            .filter(|(_, ui)| self.mode == Some(Mode::Play) && ui.top() == Some("map"))
+            .and_then(|(w, ui)| {
+                let own = self.arsenal.as_ref().map(|a| (a, &self.armory));
+                let rect = ui.widget_rect("map", "map_view", size)?;
+                Some((rect, crate::field::marks(w, own)))
+            });
         let (ui, target) = (self.ui.as_mut()?, self.target.as_ref()?);
+        // 땅 그림은 맵마다 한 번만 만든다
+        if map.is_some()
+            && let (Some(l), Some(w)) = (&self.level, &self.world)
+            && self.map_art.as_ref().is_none_or(|(id, _)| *id != l.id)
+            && let Some((side, rgba)) = crate::progress::draw(l, w)
+        {
+            let art = egui::ColorImage::from_rgba_unmultiplied([side, side], &rgba);
+            let art = ui
+                .ctx
+                .load_texture("map", art, egui::TextureOptions::LINEAR);
+            self.map_art = Some((l.id.clone(), MapArt(art)));
+        }
         let raw = ui.state.take_egui_input(target.window());
         let mut actions = Actions::default();
         let mut chosen = None;
@@ -2314,6 +2599,9 @@ impl HyperApp {
                 up as f32 * down
             }),
             compass,
+            map: map
+                .zip(self.map_art.as_ref())
+                .map(|(m, art)| (m.0, m.1, art.1.0.id())),
             threats: self.mode == Some(Mode::Play)
                 && matches!(
                     self.game_ui.as_ref().and_then(GameUi::top),
@@ -2392,17 +2680,18 @@ impl HyperApp {
     fn sync_music(&mut self) {
         let track = if self.mode != Some(Mode::Play) {
             None
-        } else if self.game_ui.as_ref().and_then(GameUi::top) == Some("main_menu") {
+        } else if (self.game_ui.as_ref()).is_some_and(|ui| ui.is_open("main_menu")) {
             Some("bgm_main_menu")
         } else if let Some(w) = &self.world {
-            if w.place.peaceful {
-                Some("bgm_lobby")
-            } else if w.enemies.iter().any(|e| e.alive() && e.alert && e.boss()) {
-                Some("bgm_boss")
-            } else if w.enemies.iter().any(|e| e.alive() && e.alert) {
-                Some("bgm_wasteland_combat")
-            } else {
-                Some("bgm_wasteland_explore")
+            let foe = |boss: bool| {
+                (w.enemies.iter()).any(|e| e.alive() && e.alert && (!boss || e.boss()))
+            };
+            match self.level.as_ref().map(|l| &l.music) {
+                _ if w.place.peaceful => Some("bgm_lobby"),
+                Some(m) if foe(true) => Some(m.boss.as_str()),
+                Some(m) if foe(false) => Some(m.combat.as_str()),
+                Some(m) => Some(m.explore.as_str()),
+                None => None,
             }
         } else {
             None
@@ -2485,6 +2774,8 @@ struct UiView<'a> {
     threats: bool,
     /// 나침반 띠의 자리(물리 픽셀, 뷰 안)와 표시들.
     compass: Option<([f32; 4], Vec<crate::field::Mark>)>,
+    /// 전체 지도 — 자리(물리 픽셀, 뷰 안), 표시들, 땅 그림.
+    map: Option<([f32; 4], Vec<Mark>, egui::TextureId)>,
     /// 성능 표시 — 켜져 있으면 줄들.
     perf: Option<Vec<String>>,
 }
@@ -2843,9 +3134,6 @@ fn draw_compass(ui: &egui::Ui, view: egui::Rect, strip: [f32; 4], marks: &[Mark]
         }
     }
     for m in marks.iter().filter(|m| m.turn.abs() < REACH) {
-        let Some(art) = small_picture(ui.ctx(), m.picture) else {
-            continue;
-        };
         let mut alpha = fade(m.turn) * if m.faded { 0.35 } else { 1.0 };
         if m.urgent {
             alpha *= 0.55 + 0.45 * (w.time * 9.0).sin();
@@ -2857,13 +3145,127 @@ fn draw_compass(ui: &egui::Ui, view: egui::Rect, strip: [f32; 4], marks: &[Mark]
             snap(at(m.turn) - size * 0.5),
             snap(rect.center().y - size * 0.5),
         );
+        let place = egui::Rect::from_min_size(corner, egui::Vec2::splat(size));
+        draw_mark(ui.ctx(), &painter, place, m.picture, alpha);
+    }
+    let corner = egui::pos2(rect.right() + 10.0 * k, rect.center().y);
+    ui.painter_at(view).text(
+        corner,
+        egui::Align2::LEFT_CENTER,
+        "[M] 지도",
+        egui::FontId::proportional(12.0 * k),
+        egui::Color32::from_white_alpha(235),
+    );
+}
+
+/// 나침반·지도의 표시 하나 — 그림이 없는 것(이벤트·길잡이)은 도형으로.
+fn draw_mark(ctx: &egui::Context, painter: &egui::Painter, at: egui::Rect, name: &str, alpha: f32) {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
+    if let Some(art) = small_picture(ctx, name) {
         painter.image(
             art.id(),
-            egui::Rect::from_min_size(corner, egui::Vec2::splat(size)),
+            at,
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            egui::Color32::from_white_alpha((alpha * 255.0) as u8),
+            egui::Color32::from_white_alpha(a),
         );
+        return;
     }
+    let (c, r) = (at.center(), at.width() * 0.42);
+    let edge = egui::Stroke::new(1.5, egui::Color32::from_black_alpha(a));
+    if name == crate::field::EVENT {
+        let fill = egui::Color32::from_rgba_unmultiplied(255, 150, 40, a);
+        painter.circle(c, r, fill, edge);
+        painter.text(
+            c,
+            egui::Align2::CENTER_CENTER,
+            "!",
+            egui::FontId::proportional(r * 1.8),
+            egui::Color32::from_black_alpha(a),
+        );
+    } else {
+        let tips = [(0.0, -r), (r * 0.75, 0.0), (0.0, r), (-r * 0.75, 0.0)];
+        let tips = tips.map(|(x, y)| c + egui::vec2(x, y)).to_vec();
+        let fill = egui::Color32::from_rgba_unmultiplied(110, 235, 255, a);
+        painter.add(egui::Shape::convex_polygon(tips, fill, edge));
+    }
+}
+
+/// 전체 지도 — 땅 그림, 표시와 거점 이름, 플레이어.
+fn draw_map(
+    ui: &egui::Ui,
+    view: egui::Rect,
+    at: [f32; 4],
+    marks: &[Mark],
+    art: egui::TextureId,
+    w: &World,
+) {
+    let Some(half) = w.place.half else { return };
+    let ppp = ui.ctx().pixels_per_point();
+    let [x, y, wide, tall] = at.map(|v| v / ppp);
+    let rect = egui::Rect::from_min_size(view.min + egui::vec2(x, y), egui::vec2(wide, tall));
+    let painter = ui.painter_at(rect.intersect(view));
+    let whole = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+    painter.image(art, rect, whole, egui::Color32::WHITE);
+    let spot = |p: Vec3| {
+        let uv = crate::progress::on_map(half, p.truncate());
+        rect.min + egui::vec2(uv.x * wide, uv.y * tall)
+    };
+    let k = wide / 600.0;
+    for m in marks {
+        let c = spot(m.pos);
+        let place = egui::Rect::from_center_size(c, egui::Vec2::splat(22.0 * k));
+        let blink = if m.urgent {
+            0.55 + 0.45 * (w.time * 9.0).sin()
+        } else {
+            1.0
+        };
+        // 밝은 땅에서도 보이게 바탕을 깐다
+        painter.circle_filled(c, 14.0 * k, egui::Color32::from_black_alpha(120));
+        draw_mark(
+            ui.ctx(),
+            &painter,
+            place,
+            m.picture,
+            if m.faded { 0.45 } else { blink },
+        );
+        if matches!(m.picture, "cmp_camp" | "cmp_boss" | crate::field::EVENT) {
+            let font = egui::FontId::proportional(12.5 * k);
+            let under = c + egui::vec2(0.0, 15.0 * k);
+            let tint = if m.faded { 150 } else { 245 };
+            for (dx, dy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                painter.text(
+                    under + egui::vec2(dx, dy),
+                    egui::Align2::CENTER_TOP,
+                    &m.name,
+                    font.clone(),
+                    egui::Color32::from_black_alpha(200),
+                );
+            }
+            painter.text(
+                under,
+                egui::Align2::CENTER_TOP,
+                &m.name,
+                font,
+                egui::Color32::from_gray(tint),
+            );
+        }
+    }
+    // 플레이어 — 보는 쪽을 가리키는 화살
+    let c = spot(w.player.pos);
+    let (s, co) = w.player.yaw.sin_cos();
+    let turn = |f: f32, l: f32| c + egui::vec2(f * co - l * s, -(f * s + l * co)) * k;
+    let tips = vec![
+        turn(13.0, 0.0),
+        turn(-8.0, 8.0),
+        turn(-4.0, 0.0),
+        turn(-8.0, -8.0),
+    ];
+    painter.add(egui::Shape::Path(egui::epaint::PathShape {
+        points: tips,
+        closed: true,
+        fill: egui::Color32::from_rgb(255, 240, 120),
+        stroke: egui::Stroke::new(2.0, egui::Color32::BLACK).into(),
+    }));
 }
 
 /// 게임 UI 의 내장 그림을 egui 에 한 번만 올린다.
@@ -2955,6 +3357,19 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
     if v.threats {
         draw_threats(&painter, rect, w);
     }
+    if let Some(left) = w.last_stand() {
+        label(
+            rect.center() + egui::vec2(0.0, 70.0 * px.max(1.0)),
+            egui::Align2::CENTER_CENTER,
+            &format!("불굴의 의지 — 처치하면 살아난다  {left:.1}"),
+            20.0 * px.max(1.0),
+            egui::Color32::from_rgb(255, 170, 70),
+        );
+    }
+
+    if let Some((at, marks, art)) = &v.map {
+        draw_map(ui, rect, *at, marks, *art, w);
+    }
 
     // ── 플레이 — 전투 화면이 맨 위일 때만 ──
     if v.hud.is_none() {
@@ -2989,6 +3404,15 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
             egui::Color32::from_rgb(170, 210, 240),
         );
     }
+    if w.player.parkour.hang.is_some() {
+        label(
+            c + egui::vec2(0.0, 60.0) * px,
+            egui::Align2::CENTER_CENTER,
+            "W  올라서기    A · D  옆으로    C  놓기",
+            15.0 * px,
+            egui::Color32::from_rgb(170, 210, 240),
+        );
+    }
     // 그래플 — 사거리 안에 걸 곳이 있으면 조준점 둘레에 고리
     if w.grapple_target().is_some() {
         painter.circle_stroke(
@@ -3004,7 +3428,10 @@ fn overlay(ui: &egui::Ui, rect: egui::Rect, v: &UiView<'_>) {
         let m = &w.player.moves;
         let mut parts = Vec::new();
         if m.dodge_distance > 0.0 {
-            parts.push(if w.player.dodge_cooldown <= 0.0 {
+            let (ready, most) = w.dodges();
+            parts.push(if most > 1 {
+                format!("회피 {ready}")
+            } else if w.player.dodge_cooldown <= 0.0 {
                 String::from("회피 ●")
             } else {
                 format!("회피 {:.1}", w.player.dodge_cooldown)
@@ -3342,6 +3769,10 @@ impl App for HyperApp {
                         _ => {}
                     }
                 }
+                // M — 전체 지도
+                if pressed(KeyCode::KeyM) {
+                    self.toggle_map();
+                }
                 // K — 특성
                 if pressed(KeyCode::KeyK)
                     && self
@@ -3396,6 +3827,7 @@ impl App for HyperApp {
                     (n, Some(w)) => Some(self.weapon_cycle[(w.time / 1.5) as usize % n])
                         .filter(|&i| i != w.player.weapon),
                 };
+                let played = self.world.as_ref().map_or(0.0, |w| w.time);
                 let controls = Controls {
                     walk: Vec2::new(
                         if self.auto_sprint {
@@ -3405,12 +3837,13 @@ impl App for HyperApp {
                         },
                         axis(KeyCode::KeyA, KeyCode::KeyD),
                     ),
-                    jump: key(KeyCode::Space) || self.auto_jump,
+                    jump: key(KeyCode::Space)
+                        || (self.auto_jump && (!self.auto_tap || (0.8..0.95).contains(&played))),
                     jump_pressed: pressed(KeyCode::Space),
                     sprint: key(KeyCode::ShiftLeft) || key(KeyCode::ShiftRight) || self.auto_sprint,
-                    dodge: pressed(KeyCode::ControlLeft)
-                        || pressed(KeyCode::KeyC)
-                        || std::mem::take(&mut self.auto_dodge),
+                    crouch: key(KeyCode::KeyC)
+                        || (self.auto_crouch && (!self.auto_sprint || played > 1.2)),
+                    dodge: pressed(KeyCode::ControlLeft) || std::mem::take(&mut self.auto_dodge),
                     grapple: pressed(KeyCode::KeyE) || grapple_once,
                     fire: (self.cursor_locked && input.button_held(MouseButton::Left))
                         || self.auto_fire,
@@ -3444,9 +3877,10 @@ impl App for HyperApp {
                     self.sound.play_event(ev, eye, yaw);
                 }
                 self.step_nest(dt);
+                self.step_progress(dt);
                 self.keep_rank(false);
                 self.keep_parts();
-                if let Some((map, spawn)) = travel {
+                if let Some((map, spawn)) = travel.filter(|(m, _)| self.may_enter(m)) {
                     self.enter_map(&map, &spawn);
                 }
             }
@@ -3620,6 +4054,92 @@ mod tests {
         app
     }
 
+    /// 새 게임은 고른 무기로 처음부터 — 예전 저장은 옆에 남는다.
+    #[test]
+    fn a_new_game_resets_everything_but_keeps_the_old_save() {
+        let dir = std::env::temp_dir().join(format!("ht_new_game_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("save.json");
+        let mut app = frontier("wasteland");
+        app.arsenal_path = Some(path.clone());
+        app.world.as_mut().unwrap().earn_for_test(150);
+        app.arsenal.as_mut().unwrap().materials = 77;
+        app.keep_rank(true);
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(before.contains("77"));
+
+        app.handle(Command::StartGame);
+        app.open_screen("new_game");
+        assert!(app.armory.saved && app.armory.starters == [0, 1, 2]);
+        app.handle(Command::PickStarter(7));
+        assert_eq!(app.armory.starters, [0, 1, 2], "이미 셋을 골랐다");
+        app.handle(Command::PickStarter(0));
+        app.handle(Command::BeginGame);
+        assert_eq!(app.arsenal.as_ref().unwrap().materials, 77, "하나 모자란다");
+        app.handle(Command::PickStarter(7));
+        app.handle(Command::BeginGame);
+
+        let a = app.arsenal.as_ref().unwrap();
+        let held: Vec<_> = a.equipped.iter().map(|i| i.base.as_str()).collect();
+        assert_eq!(held, ["산탄총", "플라즈마 소총", "저격총"]);
+        assert_eq!((a.materials, a.rank.level, a.rank.xp), (0, 1, 0));
+        assert_eq!(app.level.as_ref().unwrap().id, "lobby");
+        assert_eq!(app.world.as_ref().unwrap().weapons.len(), 3);
+        let kept = std::fs::read_to_string(dir.join("save.old1.json")).unwrap();
+        assert_eq!(kept, before);
+        let table = app.world.as_ref().unwrap().loot.clone().unwrap();
+        let saved = Arsenal::load(&path, &table).unwrap().unwrap();
+        assert_eq!(&saved, app.arsenal.as_ref().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 지휘 요새를 제압하면 황무지가 해방되고, 그 자리에서 이벤트와 습격이 바뀐다. 맵을 옮겨도 남는다.
+    #[test]
+    fn taking_the_fortress_frees_the_wasteland_and_changes_what_comes() {
+        let mut app = frontier("wasteland");
+        let missions = &app.level.as_ref().unwrap().place.missions;
+        assert_eq!(crate::progress::check(missions), Vec::<String>::new());
+        let events = |a: &HyperApp| -> Vec<String> {
+            let p = &a.world.as_ref().unwrap().place;
+            let plan = p.incidents.as_ref().unwrap();
+            plan.events.iter().map(|e| e.name.clone()).collect()
+        };
+        let waves = |a: &HyperApp| {
+            let r = a.world.as_ref().unwrap().place.raids.clone();
+            r.unwrap().waves
+        };
+        let (old, calm) = (events(&app), waves(&app));
+        let clear = |a: &mut HyperApp, name: &str| {
+            let w = a.world.as_mut().unwrap();
+            let c = w.place.camps.iter().position(|c| c.name == name).unwrap();
+            w.clear_camp(c, 0.0);
+            a.step_progress(1.0 / 60.0);
+        };
+        clear(&mut app, "검문소");
+        assert_eq!(events(&app), old);
+        clear(&mut app, "지휘 요새");
+        let new = events(&app);
+        assert!(new != old && waves(&app) != calm, "{new:?}");
+        assert!(app.world.as_ref().unwrap().place.missions[0].freed);
+        app.enter_map("lobby", "");
+        assert!(app.world.as_ref().unwrap().place.missions[0].freed);
+        app.enter_map("wasteland", "");
+        assert_eq!(events(&app), new);
+    }
+
+    /// 잠긴 곳으로는 출격 화면으로도 문으로도 갈 수 없다.
+    #[test]
+    fn locked_regions_cannot_be_entered() {
+        let mut app = frontier("lobby");
+        app.world.as_mut().unwrap().place.missions[0].open = false;
+        app.handle(Command::PickMission(0));
+        app.handle(Command::Depart);
+        app.handle(Command::Travel(0));
+        assert_eq!(app.level.as_ref().unwrap().id, "lobby");
+        assert!(!app.may_enter("wasteland") && app.may_enter("lobby"));
+    }
+
     /// 전투 비서는 밖에서만 함께 있고, 모듈을 놓아 월드를 다시 세워도 그대로다.
     #[test]
     fn the_companion_comes_along_only_outside() {
@@ -3668,6 +4188,76 @@ mod tests {
             .nest
             .break_down("wasteland", "base_west");
         assert_eq!((count(&app, "cmp_warp"), count(&app, "cmp_broken")), (0, 1));
+    }
+
+    /// 정리한 거점은 쓰러지거나 다른 맵에 다녀와도 남고, 시간이 지나거나 쉬면 돌아온다.
+    #[test]
+    fn cleared_camps_stay_cleared_until_time_passes_or_the_player_rests() {
+        let mut app = frontier("wasteland");
+        let foes = |a: &HyperApp, c: usize| {
+            let w = a.world.as_ref().unwrap();
+            let m = w.place.camps[c].members.clone();
+            w.enemies[m].iter().filter(|e| e.alive()).count()
+        };
+        let clear = |a: &mut HyperApp, c: usize| {
+            let w = a.world.as_mut().unwrap();
+            for i in w.place.camps[c].members.clone() {
+                w.hurt_enemy(i, 1_000_000, Vec3::ZERO);
+            }
+            w.step(1.0 / 60.0, &Controls::default());
+            a.step_progress(1.0 / 60.0);
+        };
+        let full = foes(&app, 0);
+        clear(&mut app, 0);
+        clear(&mut app, 1);
+        app.mode = Some(Mode::Play);
+        app.play_now();
+        assert_eq!((foes(&app, 0), foes(&app, 1)), (0, 0), "쓰러져도 남는다");
+        assert!(app.world.as_ref().unwrap().goal.text.contains("2/6"));
+        app.enter_map("lobby", "");
+        app.step_progress(100.0);
+        app.enter_map("wasteland", "");
+        assert_eq!(foes(&app, 0), 0);
+        app.enter_map("lobby", "");
+        app.step_progress(200.0);
+        app.enter_map("wasteland", "");
+        assert_eq!(foes(&app, 0), full, "시간이 지나면 다시 찬다");
+        clear(&mut app, 0);
+        app.world.as_mut().unwrap().rest();
+        app.step_progress(1.0 / 60.0);
+        app.play_now();
+        assert_eq!(foes(&app, 0), full, "쉬면 돌아온다");
+        let p = &app.arsenal.as_ref().unwrap().progress;
+        assert!(p.beaten("wasteland", "검문소") && !p.is_cleared("wasteland", "검문소"));
+    }
+
+    /// 황무지의 이벤트는 실제로 설 자리가 있고, 보상 자원이 창고로 들어온다.
+    #[test]
+    fn regional_events_find_room_in_the_wasteland_and_pay_into_the_store() {
+        let mut app = frontier("wasteland");
+        let w = app.world.as_mut().unwrap();
+        let n = w.place.incidents.as_ref().expect("표").events.len();
+        for from in [[0.0, -150.0], [90.0, 0.0], [-90.0, 60.0], [0.0, 100.0]] {
+            w.stand_at(Vec2::from(from), Vec2::ZERO);
+            for k in 0..n {
+                assert!(w.start_incident(k), "{from:?} {k}");
+                let l = w.incident.take().unwrap();
+                assert!(w.place.camps.iter().all(|c| c.pos.distance(l.at) > 30.0));
+            }
+        }
+        w.spoils.push((String::from("iron"), 9));
+        app.step_progress(1.0 / 60.0);
+        assert_eq!(app.arsenal.as_ref().unwrap().nest.amount("iron"), 9);
+        let t = app.armory.nest.table.clone().unwrap();
+        let text = std::fs::read_to_string(
+            project::sample()
+                .unwrap()
+                .with_file_name("frontier")
+                .join("tables/events.json"),
+        );
+        for r in ["iron", "crystal", "resin"] {
+            assert!(t.resource(r).is_some() && text.as_ref().unwrap().contains(r));
+        }
     }
 
     /// 확장 단말기 앞에 설 수 있고, 올리면 밖의 비서까지 나아진다.
@@ -3739,6 +4329,29 @@ mod tests {
         app.use_item(0);
         assert_eq!(count(&app), start + 1);
         assert!(app.world.as_ref().unwrap().injecting().is_some());
+    }
+
+    /// 만든 실드는 바로 입고, 다른 맵으로 가도 가득 찬 채 따라온다.
+    #[test]
+    fn crafted_gear_reaches_the_field() {
+        let mut app = frontier("lobby");
+        let t = app.armory.nest.table.clone().unwrap();
+        let at = |slot: &str| t.items.iter().position(|i| i.effect.slot() == Some(slot));
+        app.arsenal.as_mut().unwrap().nest.grant(&t, 200);
+        let base = app.world.as_ref().unwrap().player.moves.clone();
+        for slot in ["shield", "jump_pack"] {
+            app.armory_act(Act::Recipe(at(slot).unwrap()));
+            app.armory_act(Act::MakeItem);
+        }
+        app.enter_map("wasteland", "");
+        let w = app.world.as_ref().unwrap();
+        assert!(w.shield.max > 0.0 && w.shield.now == w.shield.max);
+        assert_ne!(w.player.moves.air_jumps, base.air_jumps);
+        // 벗으면 기본으로
+        app.armory_act(Act::Wear);
+        let w = app.world.as_ref().unwrap();
+        assert_eq!(w.player.moves, base);
+        assert!(w.shield.max > 0.0);
     }
 
     /// 배치 자리는 평평하고 트인 땅에 있고, 전초 자리는 거점에서 떨어져 있다.
@@ -3925,13 +4538,22 @@ mod tests {
         assert_eq!(enter(&mut app, "wasteland"), 3);
         let table = app.world.as_ref().unwrap().loot.clone().unwrap();
         let at = |id: &str| table.traits.traits.iter().position(|t| t.id == id).unwrap();
-        for id in ["quick_hands", "holster_reload", "long_embers", "extra_belt"] {
-            for _ in 0..3 {
+        assert_eq!(app.world.as_ref().unwrap().shield.max, 0.0);
+        for (id, ranks) in [
+            ("holster_reload", 3),
+            ("shield_boost", 2),
+            ("extra_belt", 1),
+        ] {
+            for _ in 0..ranks {
                 app.armory_act(Act::Invest(at(id)));
             }
         }
+        assert!(
+            app.world.as_ref().unwrap().shield.max > 0.0,
+            "화력전의 기본 실드"
+        );
         let a = app.arsenal.as_mut().unwrap();
-        assert_eq!((a.capacity, a.trait_points(&table.traits)), (4, 1));
+        assert_eq!((a.capacity, a.trait_points(&table.traits)), (4, 4));
         let mut seed = 3;
         let item = table.roll(Rarity::Rare, &mut || crate::sim::next_f32(&mut seed));
         a.take(item).unwrap();
@@ -3946,6 +4568,7 @@ mod tests {
         let (a, w) = (app.arsenal.as_ref().unwrap(), app.world.as_ref().unwrap());
         assert_eq!((a.capacity, a.equipped.len(), a.stash.len()), (3, 3, 1));
         assert_eq!((w.weapons.len(), w.player.weapon), (3, 2));
+        assert_eq!(w.shield.max, 0.0);
     }
 
     /// 줍기 · 바로 들기 · 무기고에서 바꾸기 — 다시 시작해도 가진 무기가 이어진다.
@@ -4113,6 +4736,7 @@ mod tests {
                 texture: true,
                 threats: true,
                 compass: None,
+                map: None,
                 project: a.project.as_ref(),
                 world: a.world.as_ref(),
                 mode: Mode::Play,

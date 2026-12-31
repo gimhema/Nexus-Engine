@@ -11,7 +11,9 @@ use crate::traits::SLOTS_MAX;
 use nexus_ui::{Row, UiEvent, Value, ValueMap};
 
 /// 이 화면들이 열려 있을 때만 값을 채운다.
-pub const SCREENS: [&str; 10] = [
+pub const SCREENS: [&str; 12] = [
+    "new_game",
+    "map",
     "inventory",
     "dismantle",
     "weapon_mod",
@@ -57,6 +59,10 @@ pub enum Act {
     /// 특성 표의 몇째 (0 부터).
     Invest(usize),
     Respec,
+    /// 특성 화면에서 펼칠 계열 (0 부터).
+    TraitLine(usize),
+    /// 전투 비서의 속성을 다음 것으로.
+    HelperElement,
     /// 함선 — 자리·모듈·워프 지원기는 0 부터.
     Pad(usize),
     Module(usize),
@@ -71,6 +77,8 @@ pub enum Act {
     MakeItem,
     Queue,
     QueueRepeat,
+    /// 만든 장비를 입거나 벗는다.
+    Wear,
     Order(usize),
     OrderUp,
     OrderCancel,
@@ -106,6 +114,8 @@ impl Act {
             "save_preset" => Self::SavePreset,
             "invest_trait" => Self::Invest(usize::try_from(int()?).ok()?),
             "respec_traits" => Self::Respec,
+            "select_trait_line" => Self::TraitLine(index()?),
+            "cycle_helper_element" => Self::HelperElement,
             "select_pad" => Self::Pad(index()?),
             "select_module" => Self::Module(index()?),
             "place_module" => Self::PlaceModule,
@@ -116,6 +126,7 @@ impl Act {
             "craft_now" => Self::MakeItem,
             "queue_add" => Self::Queue,
             "queue_repeat" => Self::QueueRepeat,
+            "wear_gear" => Self::Wear,
             "select_order" => Self::Order(index()?),
             "order_up" => Self::OrderUp,
             "order_cancel" => Self::OrderCancel,
@@ -140,9 +151,15 @@ pub struct Armory {
     pub part: Option<Part>,
     parts_page: usize,
     pub preset: Option<usize>,
+    /// 특성 화면에서 펼친 계열.
+    pub trait_line: usize,
     pub nest: crate::nest::View,
     /// 출격 화면에서 고른 지역.
     pub mission: Option<usize>,
+    /// 새 게임 화면에서 고른 무기 — `LootTable::bodies` 의 번호, 고른 차례.
+    pub starters: Vec<usize>,
+    /// 이어 할 수 있는 저장이 있다.
+    pub saved: bool,
 }
 
 fn step(at: usize, by: i64, len: usize) -> usize {
@@ -218,6 +235,54 @@ impl Armory {
         }
     }
 
+    /// 시작 무기를 고르거나 뺀다. 이미 다 골랐으면 `false`.
+    pub fn pick_starter(&mut self, i: usize, table: &LootTable) -> bool {
+        if let Some(at) = self.starters.iter().position(|p| *p == i) {
+            self.starters.remove(at);
+            return true;
+        }
+        let room = i < table.bodies().len() && self.starters.len() < table.picks();
+        if room {
+            self.starters.push(i);
+        }
+        room
+    }
+
+    fn fill_starters(&self, m: &mut ValueMap, table: &LootTable) {
+        let rows = table.bodies().iter().enumerate().map(|(i, w)| {
+            let shots = if w.pellets > 1 {
+                format!("{}×{}", w.damage, w.pellets)
+            } else {
+                w.damage.to_string()
+            };
+            let line = format!(
+                "피해 {shots} · 초당 {}발 · 탄창 {} · {:.0}m",
+                w.fire_rate, w.magazine, w.range
+            );
+            let at = self.starters.iter().position(|p| *p == i);
+            row([
+                ("slot", int(i + 1)),
+                ("name", text(&w.name)),
+                ("text", Value::Text(line)),
+                ("icon", image(picture(&w.model))),
+                ("element_icon", image(w.element.icon())),
+                ("selected", Value::Bool(at.is_some())),
+                (
+                    "order",
+                    Value::Text(at.map_or_else(String::new, |n| format!("{}번 칸", n + 1))),
+                ),
+            ])
+        });
+        m.set_list("starters", rows.collect());
+        let (n, need) = (self.starters.len(), table.picks());
+        m.set(
+            "starter_count",
+            Value::Text(format!("고른 무기 {n} / {need}")),
+        );
+        m.set("starter_ready", Value::Bool(n == need));
+        m.set("new_game_saved", Value::Bool(self.saved));
+    }
+
     /// 고르기만 하는 것들. 가진 것을 바꾸는 것은 `app.rs` 가 한다.
     pub fn browse(&mut self, act: Act, a: &mut Arsenal, table: &LootTable) {
         match act {
@@ -257,6 +322,7 @@ impl Armory {
                 let n = pages(self.fitting(a, table).len(), PARTS_PAGE);
                 self.parts_page = turn(self.parts_page, by, n);
             }
+            Act::TraitLine(i) if i < table.traits.lines.len() => self.trait_line = i,
             Act::Preset(i) => self.preset = Some(i).filter(|i| *i < PRESETS),
             _ => {}
         }
@@ -268,6 +334,17 @@ impl Armory {
         let spec = picked.and_then(|i| table.build(i));
         let is_held = |i: &Item| a.equipped.iter().any(|e| e.uid == i.uid);
         self.fill_stash(m, a, table, held);
+        self.fill_starters(m, table);
+        // 비서의 속성 — 쓰는 특전을 찍었을 때만 고른다
+        let perks = a.perks(&table.traits);
+        m.set(
+            "helper_element_on",
+            Value::Bool(perks.rounds > 0.0 || perks.aid.0 > 0.0),
+        );
+        m.set(
+            "helper_element_label",
+            text(crate::sim::tactics::chosen(a.helper_element).label()),
+        );
         m.set("stash_selected", Value::Bool(picked.is_some()));
         m.set(
             "stash_locked",
