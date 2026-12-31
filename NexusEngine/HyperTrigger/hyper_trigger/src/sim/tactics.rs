@@ -5,17 +5,30 @@
 //! | 상태를 건다 | [`World::status_life`] | 상태이상 효과 증가 |
 //! | 비서의 탄이 맞음 | [`World::seed`] | 속성 탄창 |
 //! | 비서가 쏠 적을 고름 | [`World::partner`] · [`World::assist`] | 드론 어시스트 |
+//! | 비서가 곁에 있음 | [`World::scouted`] | 정찰 신호 |
+//! | 상태가 다시 쌓임 | `World::stacks` (`sim/firepower.rs`) | 중첩 감염 |
+//! | 상태에 걸린 적을 처치 | [`World::pay`] · [`World::spend_bonus`] | 성과급 |
 //! | 비서가 회복 · 보호를 시작함 | [`World::first_aid`] | 응급 프로토콜 |
 //!
 //! **비서가 건 상태와 일으킨 반응은 내 것이 아니다** — 피해의 출처가 `Source::Smolder` · `Source::Assist` 라
 //! 처치로 치지 않고 다른 특전이나 옵션을 일으키지 않는다. 비서가 건 상태를 내가 터뜨리면 그것은 내 반응이다.
 
-use super::element::Status;
+use super::element::{Reaction, Source};
 use super::shots::ImpactKind;
-use super::{SoundEvent, World};
-use crate::options::Gear;
+use super::{World, next_f32};
 use crate::spec::Element;
 use nexus_core::Vec3;
+
+/// 「성과급」 을 다시 받기까지 (초).
+const PAY_WAIT: f32 = 5.0;
+
+/// 「성과급」 의 보너스 탄 — 무기를 바꿔도 남는다.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Bonus {
+    /// 속성, 남은 발, 사라지는 시각.
+    shots: Option<(Element, u32, f32)>,
+    ready: f32,
+}
 
 /// 비서에게 고를 수 있는 속성 — 물리는 상태를 걸지 않는다.
 const CHOICES: [Element; 4] = [Element::Fire, Element::Cold, Element::Shock, Element::Virus];
@@ -47,19 +60,7 @@ impl World {
 
     /// 비서가 `i` 번 적에게 상태를 쌓는다. 내가 걸어 둔 상태를 밀어내거나 바꾸지 않는다.
     pub(super) fn seed(&mut self, i: usize, amount: impl FnOnce(f32) -> f32) {
-        let (now, element, life) = (self.time, self.helper_element(), self.status_life());
-        let e = &mut self.enemies[i];
-        if !e.alive() {
-            return;
-        }
-        let mut status = Status::new(element, &Gear::default());
-        status.left *= life;
-        status.helped = true;
-        let full = e.gauge_full();
-        if e.afflict.seed(status, amount(full), full, now) {
-            let at = e.bounds().center();
-            self.sound_at(SoundEvent::StatusApplied(element), at);
-        }
+        self.soak_with(i, self.helper_element(), true, amount);
     }
 
     /// 지금 비서가 `i` 번 적에게 쏘면 반응이 일어나는 속성.
@@ -84,6 +85,64 @@ impl World {
         if let Some(r) = self.enemies[i].afflict.spend(with) {
             self.react(r, i, (1.0, 1.0), None, false);
         }
+    }
+
+    /// 비서가 벽 너머로 알려 주는 적의 자리 — 보이는 적은 뺀다.
+    #[must_use]
+    pub fn scouted(&self) -> Vec<Vec3> {
+        if self.perks.scout <= 0.0 || self.helper().is_none() {
+            return Vec::new();
+        }
+        let eye = self.player.eye();
+        (self.enemies.iter())
+            .filter(|e| e.alive() && !e.turned(self.time))
+            .map(|e| e.bounds().center())
+            .filter(|at| at.distance(eye) <= self.perks.scout && !self.clear_line(eye, *at))
+            .collect()
+    }
+
+    /// 「성과급」 — 상태에 걸린 적이나 반응으로 처치했다. 보너스 탄으로 처치한 것은 치지 않는다.
+    pub(super) fn pay(&mut self, i: usize, source: Source) {
+        let (chance, shots, seconds) = self.perks.pay;
+        let now = self.time;
+        let free = matches!(source, Source::Gun(g) if g.grant.is_some());
+        if chance <= 0.0 || free || now < self.bonus.ready {
+            return;
+        }
+        let on = self.enemies[i].afflict.statuses.last().map(|s| s.element);
+        let by = self
+            .reacted
+            .filter(|(_, at)| source == Source::Reaction && *at >= now)
+            .map(|(r, _)| match r {
+                Reaction::Explosion => Element::Fire,
+                Reaction::Emp | Reaction::Radiation => Element::Shock,
+            });
+        let Some(element) = on.or(by) else { return };
+        if next_f32(&mut self.rng) < chance {
+            self.bonus = Bonus {
+                shots: Some((element, shots as u32, now + seconds)),
+                ready: now + PAY_WAIT,
+            };
+            self.say(format!("성과급 — {} 탄", element.label()));
+        }
+    }
+
+    /// 남은 보너스 탄.
+    #[must_use]
+    pub fn bonus_shots(&self) -> Option<(Element, u32)> {
+        let left = self.bonus.shots.filter(|b| self.time < b.2);
+        left.map(|(element, n, _)| (element, n))
+    }
+
+    /// 방아쇠 한 번에 보너스 탄 하나를 쓴다.
+    pub(super) fn spend_bonus(&mut self) -> Option<Element> {
+        let (element, n) = self.bonus_shots()?;
+        self.bonus.shots = self
+            .bonus
+            .shots
+            .filter(|_| n > 1)
+            .map(|b| (element, n - 1, b.2));
+        Some(element)
     }
 
     /// 「응급 프로토콜」 — 둘레의 깨어 있는 적에게 상태를 쌓는다.
@@ -111,10 +170,12 @@ impl World {
 mod tests {
     use super::super::Controls;
     use super::super::element::Reaction;
+    use super::super::element::Status;
     use super::super::firepower::tests::{hit, run, world};
     use super::super::helper::{GuardSpec, GunSpec, HealSpec, HelperSpec};
     use super::super::perks::Perks;
     use super::*;
+    use crate::options::Gear;
 
     const FAR: [f32; 3] = [12.0, 0.0, 0.0];
 
@@ -361,5 +422,129 @@ mod tests {
             wait(&mut w, 2);
             assert!(has(&w, 0, Element::Shock));
         }
+    }
+
+    /// 「집중」 — 비서가 내가 겨눈 적만 쏘고 상태가 빨리 쌓인다.
+    #[test]
+    fn focus_points_the_helper_where_i_aim() {
+        let side = [4.0, 6.0, 0.0];
+        let mut w = squad(Perks::default(), &[side, [20.0, 0.0, 0.0]], 10.0);
+        let loot = crate::loot::tests::table();
+        let mut a = crate::loot::Arsenal::new(&loot);
+        a.traits.insert(String::from("focus"), 1);
+        a.actives.push(String::from("focus"));
+        w.set_skills(a.skills(&loot.traits));
+        assert!(w.use_slot(0));
+        wait(&mut w, 240);
+        assert_eq!(w.enemies[0].health, 400);
+        assert!(w.enemies[1].health < 400);
+        assert!(has(&w, 1, Element::Fire));
+    }
+
+    #[test]
+    fn the_helper_marks_enemies_behind_walls() {
+        let perks = Perks {
+            scout: 30.0,
+            ..Perks::default()
+        };
+        let foes = [[12.0, 0.0, 0.0], [12.0, 12.0, 0.0], [45.0, 0.0, 0.0]];
+        let mut w = squad(perks, &foes, 1.0);
+        w.add_block_for_test(&crate::spec::BlockSpec {
+            center: [8.0, 0.0, 2.0],
+            size: [0.5, 6.0, 8.0],
+            ..crate::spec::GameSpec::starter().blocks[0].clone()
+        });
+        let seen = w.scouted();
+        assert_eq!(seen.len(), 1, "가려진 가까운 적만");
+        assert!(seen[0].y.abs() < 0.1);
+        w.set_helper(None);
+        assert!(w.scouted().is_empty());
+    }
+
+    #[test]
+    fn every_status_piles_up_three_times_and_reacts_harder() {
+        let perks = Perks {
+            stack: (3.0, 0.3),
+            ..Perks::default()
+        };
+        let dealt = |perks: Perks, hits: u32| {
+            let mut w = world(perks, &[FAR]);
+            w.enemies[0].grow_for_test(100_000);
+            for _ in 0..hits {
+                hit(&mut w, 0, 0, 200.0);
+            }
+            let stacks = w.enemies[0].afflict.statuses[0].stacks;
+            let before = w.enemies[0].health;
+            hit(&mut w, 0, 1, 1.0);
+            (stacks, before - w.enemies[0].health)
+        };
+        let (one, plain) = dealt(Perks::default(), 5);
+        let (three, hard) = dealt(perks, 5);
+        assert_eq!((one, three), (1, 3));
+        assert!((f64::from(hard) / f64::from(plain) - 1.6).abs() < 0.03);
+        // 한기는 깊어지고, 비서가 쌓는 것은 겹치지 않는다
+        let mut w = world(perks, &[FAR]);
+        let mut s = Status::new(Element::Cold, &Gear::default());
+        w.enemies[0].afflict.infect(s);
+        let slow = w.enemies[0].pace(w.time, 0.0);
+        s.stacks = 3;
+        w.enemies[0].afflict.infect(s);
+        assert!(w.enemies[0].pace(w.time, 0.0) < slow);
+        for _ in 0..5 {
+            w.seed(0, |full| full);
+        }
+        let fire = |s: &&Status| s.element == Element::Fire;
+        let statuses = &w.enemies[0].afflict.statuses;
+        assert_eq!(statuses.iter().find(fire).unwrap().stacks, 1);
+    }
+
+    #[test]
+    fn a_status_kill_pays_with_shots_that_infect() {
+        let perks = Perks {
+            pay: (1.0, 2.0, 10.0),
+            ..Perks::default()
+        };
+        let foes = [FAR, [20.0, 8.0, 0.0], [20.0, -8.0, 0.0]];
+        let mut w = world(perks, &foes);
+        hit(&mut w, 1, 1, 5000.0);
+        assert_eq!(w.bonus_shots(), None, "상태 없이");
+        infect(&mut w, 0, Element::Cold);
+        hit(&mut w, 0, 1, 5000.0);
+        assert_eq!(w.bonus_shots(), Some((Element::Cold, 2)));
+        // 다른 무기로 쏴도 그 상태가 걸린다
+        let to = w.enemies[2].bounds().center() - w.player.eye();
+        w.player.yaw = to.y.atan2(to.x);
+        w.player.pitch = to.z.atan2(to.truncate().length());
+        w.player.weapon = 0;
+        let gun = crate::spec::WeaponSpec {
+            damage: 1,
+            spread_deg: 0.0,
+            shot: crate::spec::ShotSpec::hitscan(),
+            ..w.weapons[0].clone()
+        };
+        w.fire_player(&gun, false, 1.0);
+        assert!(has(&w, 2, Element::Cold));
+        assert_eq!(w.bonus_shots(), Some((Element::Cold, 1)));
+        wait(&mut w, 610);
+        assert_eq!(w.bonus_shots(), None);
+    }
+
+    #[test]
+    fn bonus_shots_do_not_pay_again() {
+        let perks = Perks {
+            pay: (1.0, 1.0, 10.0),
+            ..Perks::default()
+        };
+        let mut w = world(perks, &[FAR]);
+        infect(&mut w, 0, Element::Cold);
+        let gear = w.gear[1];
+        let gun = super::super::gear::Gun::new(1, Element::Physical, 1, &gear);
+        let mut blow = gun.hit(5000.0, Vec3::ZERO, false);
+        if let Source::Gun(pull) = &mut blow.source {
+            pull.grant = Some(Element::Cold);
+        }
+        w.strike(0, blow);
+        assert!(!w.enemies[0].alive());
+        assert_eq!(w.bonus_shots(), None);
     }
 }

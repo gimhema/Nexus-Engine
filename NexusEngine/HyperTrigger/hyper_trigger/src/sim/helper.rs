@@ -146,6 +146,11 @@ impl World {
         });
     }
 
+    /// 비서가 있는 게임인가.
+    pub(super) fn companion(&self) -> bool {
+        self.helper.is_some()
+    }
+
     /// 곁에 있는 비서 — 대기실에서는 없다.
     #[must_use]
     pub fn helper(&self) -> Option<&Helper> {
@@ -224,7 +229,7 @@ impl World {
         let from = h.pos;
         let me = self.player.pos;
         let mut foes: Vec<(f32, usize)> = (self.enemies.iter().enumerate())
-            .filter(|(_, e)| e.alive() && e.alert)
+            .filter(|(_, e)| e.alive() && e.alert && !e.turned(now))
             .map(|(i, e)| (e.pos.distance(me), i))
             .filter(|(d, _)| *d <= FIGHT)
             .collect();
@@ -247,6 +252,11 @@ impl World {
             if let Some(k) = first {
                 let one = foes.remove(k);
                 foes.insert(0, one);
+            }
+            // 「집중」 — 내 조준점의 적만
+            let focus = self.boost().focus > 0.0;
+            if let Some(i) = self.aimed_enemy(gun.range + 10.0).filter(|_| focus) {
+                foes = vec![(0.0, i)];
             }
             let seen = |i: &usize| {
                 let to = self.enemies[*i].bounds().center();
@@ -278,7 +288,7 @@ impl World {
         let to = self.enemies[i].bounds().center();
         let dir = (to - from).normalize_or(Vec3::X);
         let hit = next_f32(&mut self.rng) < HIT_CHANCE || with.is_some();
-        let rounds = self.perks.rounds;
+        let rounds = self.perks.rounds + self.boost().focus;
         let element = with.or_else(|| (rounds > 0.0).then(|| self.helper_element()));
         let mut wide = || (next_f32(&mut self.rng) - 0.5) * 1.6;
         let miss = Vec3::new(wide(), wide(), wide());

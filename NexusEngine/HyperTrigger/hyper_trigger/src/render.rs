@@ -18,13 +18,16 @@ use nexus_render::{
 };
 
 use crate::bake::ProbeGrid;
+use crate::fx::{Play, Stage};
 use crate::models::LoadedModel;
 use crate::models::ModelLibrary;
+use crate::sim::cues::{Cue, When};
 use crate::sim::helper::Duty;
 use crate::sim::parkour::Hold;
-use crate::sim::posts::{Post, PostKind};
+use crate::sim::posts::{Post, PostKind, TURRET_EYE};
+use crate::sim::tools::{Device, MINI_EYE};
 use crate::sim::{ImpactKind, JOIN_TIME, MARK_LIFE, Projectile, State, World};
-use crate::spec::{FogSpec, GameSpec, GoalKind, StyleSpec};
+use crate::spec::{Element, FogSpec, GameSpec, GoalKind, StyleSpec};
 
 /// 올려 둔 메쉬.
 #[derive(Clone, Copy, Debug)]
@@ -446,7 +449,7 @@ fn module_pose(model: &LoadedModel, q: &Post, yaw: f32, now: f32) -> Vec<Mat4> {
         _ => ("idle", now.rem_euclid(long("idle").unwrap_or(1.0))),
     };
     let mut pose = model.pose(Some(clip), time);
-    if q.kind != PostKind::Turret || q.broken {
+    if !matches!(q.kind, PostKind::Turret | PostKind::Gadget) || q.broken {
         return pose;
     }
     let pivot = |name: &str| {
@@ -606,6 +609,252 @@ fn draw_supply(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>) {
     }
 }
 
+/// 둘레를 도는 빛 점들 — 바닥에 붙는다.
+fn ring(
+    f: &Frame<'_>,
+    meshes: Meshes,
+    at: Vec3,
+    radius: f32,
+    color: [f32; 3],
+) -> Vec<RenderCommand> {
+    const DOTS: usize = 20;
+    let w = f.world;
+    let dot = |i: usize| {
+        let turn = i as f32 / DOTS as f32 * std::f32::consts::TAU + w.time * 0.6;
+        let p = at + Vec3::new(turn.cos(), turn.sin(), 0.0) * radius;
+        // 건물 바닥과 지형 가운데 위에 있는 것
+        let z = w.ground_below(p + Vec3::Z, 3.0).unwrap_or(p.z);
+        draw(
+            meshes.glow,
+            boxed(p.with_z(z + 0.05), Vec3::new(0.14, 0.14, 0.05)),
+            color,
+        )
+    };
+    (0..DOTS).map(dot).collect()
+}
+
+/// 걸린 상태의 이펙트 이름. 물리는 상태가 없다.
+fn status_fx(element: Element) -> &'static str {
+    match element {
+        Element::Physical => "",
+        Element::Fire => "fx_status_fire",
+        Element::Cold => "fx_status_cold",
+        Element::Shock => "fx_status_shock",
+        Element::Virus => "fx_status_virus",
+    }
+}
+
+/// 바닥에 눕힐 그림의 자리와 기울기 — 둘레 네 곳의 바닥 높이로 잰다.
+fn lying(w: &World, at: Vec3, radius: f32) -> (Vec3, Vec3) {
+    let z = |p: Vec3| w.ground_below(p + Vec3::Z, 3.0).unwrap_or(at.z);
+    let r = (radius * 0.6).max(0.2);
+    // 턱이나 낭떠러지에 걸치면 45° 까지만 기운다
+    let slope = |d: Vec3| ((z(at + d * r) - z(at - d * r)) / (r * 2.0)).clamp(-1.0, 1.0);
+    let normal = Vec3::new(-slope(Vec3::X), -slope(Vec3::Y), 1.0).normalize();
+    (at.with_z(z(at)) + normal * 0.06, normal)
+}
+
+/// 「화력 지원 요청」 — 바닥의 예고와 하늘에서 떨어지는 포탄 (RESOURCE_REQUIREMENTS E-04).
+fn draw_support(
+    f: &Frame<'_>,
+    meshes: Meshes,
+    character: Vec3,
+    out: &mut Vec<RenderCommand>,
+    fx: &mut Stage<'_>,
+) {
+    let w = f.world;
+    let Some(s) = w.incoming() else { return };
+    // 우리 편의 것 — 보스의 붉은 예고와 헷갈리지 않는 색. 차오르는 안쪽이 둘레에 닿으면 떨어진다
+    let color = [0.25, 0.85, 1.0];
+    for r in [s.radius, s.radius * s.ready] {
+        let now = Play::Loop(w.time);
+        if !fx.floor("fx_support", now, lying(w, s.at, r), r * 2.0, color) {
+            out.extend(ring(f, meshes, s.at, r, color));
+        }
+    }
+    // tick 사이를 잇는다
+    let head = s.shell + Vec3::Z * (s.speed * (1.0 - f.alpha) / 60.0);
+    let flame = [1.0, 0.55, 0.15];
+    let tail = head + Vec3::Z * 7.0;
+    if !fx.line(
+        "fx_shell",
+        Play::Loop(w.time),
+        (tail, head),
+        (1.6, false),
+        flame,
+    ) {
+        let long = 6.0 + (w.time * 90.0).sin();
+        let mid = head + Vec3::Z * (long * 0.5);
+        out.push(draw(
+            meshes.ball_glow,
+            streak(mid, -Vec3::Z, long, 0.35),
+            flame,
+        ));
+    }
+    match f.models.get(SHELL) {
+        Some(model) => out.push(RenderCommand::DrawMesh {
+            mesh: model.mesh,
+            transform: Mat4::from_scale_rotation_translation(
+                Vec3::splat(SHELL_SCALE),
+                Quat::from_rotation_arc(Vec3::X, -Vec3::Z),
+                head,
+            ),
+            tint: tint(lit_color([1.0; 3], probe_factor(f.probes, head, character))),
+            joints: None,
+            dye: tint(flame),
+        }),
+        None => out.push(draw(
+            meshes.ball,
+            boxed(head, Vec3::splat(0.6)),
+            [0.3, 0.3, 0.33],
+        )),
+    }
+}
+
+/// 도구 — 붙은 수류탄, 간이포탑, 트랩. 전용 모델이 없어 있는 것을 줄여 쓴다.
+fn draw_tools(
+    f: &Frame<'_>,
+    meshes: Meshes,
+    character: Vec3,
+    out: &mut Vec<RenderCommand>,
+    joints: &mut Vec<Mat4>,
+    fx: &mut Stage<'_>,
+) {
+    let w = f.world;
+    let now = Play::Loop(w.time);
+    for s in w.stuck() {
+        // 터질 때가 가까울수록 빨리 깜빡인다
+        let beat = (s.left(w.time) + 0.15).recip() * 5.0;
+        let lit = (w.time * beat.min(30.0)).sin() > 0.0;
+        let c = if lit { [1.0; 3] } else { s.color() };
+        out.push(draw(meshes.ball_glow, boxed(s.pos(), Vec3::splat(0.2)), c));
+    }
+    // 보스의 예고 — 터질 자리의 둘레와, 가운데서 차오르는 고리 (RESOURCE_REQUIREMENTS E-17)
+    for q in w.warnings() {
+        let color = [1.0, 0.16, 0.08];
+        for r in [q.radius, q.radius * q.ready] {
+            if !fx.floor("fx_warning", now, lying(w, q.at, r), r * 2.0, color) {
+                out.extend(ring(f, meshes, q.at, r, color));
+            }
+        }
+    }
+    draw_support(f, meshes, character, out, fx);
+    // 「전기 울타리」 — 떨리는 줄
+    for (a, b) in w.fences() {
+        let color = w.fence_element().color();
+        if fx.line("fx_fence", now, (a, b), (0.7, true), color) {
+            continue;
+        }
+        let (dir, len) = ((b - a).normalize_or(Vec3::X), a.distance(b));
+        let side = Vec3::new(-dir.y, dir.x, 0.0);
+        const PARTS: usize = 8;
+        let at = |n: usize| {
+            let k = n as f32 / PARTS as f32;
+            let edge = (k * std::f32::consts::PI).sin();
+            let jolt = (n as f32 * 4.7 + (w.time * 18.0).floor() * 2.3).sin();
+            a + dir * (len * k) + (side * 0.12 + Vec3::Z * 0.16) * (jolt * edge)
+        };
+        for n in 0..PARTS {
+            let (from, to) = (at(n), at(n + 1));
+            if let Some(m) = beam(from, to, 0.03) {
+                out.push(draw(meshes.glow, m, color));
+            }
+        }
+    }
+    for q in &w.posts {
+        let Some(g) = q.gadget.filter(|_| !q.broken) else {
+            continue;
+        };
+        if !in_view(f.camera, q.pos + Vec3::Z * 0.5, 2.0 + g.radius, 160.0) {
+            continue;
+        }
+        let light = probe_factor(f.probes, q.pos + Vec3::Z, character);
+        let [r, gr, b] = lit_color([1.0; 3], light);
+        let color = match g.device {
+            Device::Sprayer => g.element.color(),
+            Device::Mortar => [1.0, 0.62, 0.2],
+            Device::Bind => [0.75, 0.45, 1.0],
+            Device::Field => [0.3, 0.85, 1.0],
+            Device::Mine => [1.0, 0.3, 0.2],
+            Device::Minigun | Device::Sniper => [0.45, 0.95, 1.0],
+        };
+        let trap = g.device.trap();
+        match f.models.get(if trap { TRAP } else { MINI_TURRET }) {
+            Some(m) => {
+                let transform = if trap {
+                    // 넓은 판을 발판만 하게
+                    let span = m.half_width(m.height()).max(0.1);
+                    m.transform(q.pos, g.yaw, m.height() * (0.35 / span))
+                } else {
+                    m.transform(q.pos, g.yaw, m.height() * MINI_SCALE)
+                };
+                let joints_at = m.skinned().then(|| {
+                    let at = joints.len() as u32;
+                    joints.extend(if trap {
+                        m.pose(None, 0.0)
+                    } else {
+                        module_pose(m, q, g.yaw, w.time)
+                    });
+                    at
+                });
+                out.push(RenderCommand::DrawMesh {
+                    mesh: m.mesh,
+                    transform,
+                    tint: [r, gr, b, 1.0],
+                    joints: joints_at,
+                    dye: [1.0; 4],
+                });
+            }
+            None => {
+                let size = if trap {
+                    Vec3::new(0.7, 0.7, 0.12)
+                } else {
+                    Vec3::new(0.5, 0.5, 0.9)
+                };
+                let shade = lit_color([0.4, 0.44, 0.5], light);
+                let at = q.pos + Vec3::Z * (size.z * 0.5);
+                out.push(draw(meshes.lit, boxed(at, size), shade));
+            }
+        }
+        // 무엇인지 알리는 불빛
+        let lamp = q.pos + Vec3::Z * if trap { 0.2 } else { 1.05 };
+        let pulse = 0.7 + 0.3 * (w.time * if g.sprung.is_some() { 14.0 } else { 3.0 }).sin();
+        out.push(draw(
+            meshes.ball_glow,
+            boxed(lamp, Vec3::splat(0.12)),
+            color.map(|c| c * pulse),
+        ));
+        if g.device == Device::Field || g.sprung.is_some() {
+            let field = g.device == Device::Field && {
+                let lie = lying(w, q.pos, g.radius);
+                fx.floor("fx_field", now, lie, g.radius * 2.0, color)
+            };
+            if !field {
+                out.extend(ring(f, meshes, q.pos, g.radius, color));
+            }
+        }
+        // 뿜는 줄기
+        let shot = w.time - q.turret.fired_at;
+        if g.device == Device::Sprayer && shot < 0.25 {
+            let (s, c) = q.turret.yaw.sin_cos();
+            let lift = q.turret.pitch.sin();
+            let dir = Vec3::new(c, s, lift).normalize_or(Vec3::X);
+            let from = q.muzzle() + dir * 0.4;
+            let line = (from, from + dir * 7.0);
+            if fx.line("fx_sprayer", now, line, (2.2, false), color) {
+                continue;
+            }
+            for n in 0..if f.high { 12u32 } else { 6 } {
+                let k = (w.time * 2.4 + n as f32 * 0.381).fract();
+                let sway = (n as f32 * 2.4 + w.time * 9.0).sin() * 0.9 * k;
+                let at = q.muzzle() + dir * (0.6 + 6.8 * k) + Vec3::new(-s, c, 0.3) * sway;
+                let size = 0.12 + 0.35 * k;
+                out.push(draw(meshes.ball_glow, boxed(at, Vec3::splat(size)), color));
+            }
+        }
+    }
+}
+
 fn draw_decoy(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints: &mut Vec<Mat4>) {
     let w = f.world;
     let Some(d) = w.decoy() else { return };
@@ -637,7 +886,13 @@ fn draw_decoy(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joint
 /// 자국·투사체·맞은 자리 이펙트.
 ///
 /// 이펙트는 상태를 들지 않는다 — 조각의 자리와 크기는 씨앗과 나이로만 정해진다. 낮음 품질은 조각을 절반만 낸다.
-fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<RenderCommand>) {
+fn build_shots(
+    f: &Frame<'_>,
+    meshes: Meshes,
+    character: Vec3,
+    out: &mut Vec<RenderCommand>,
+    fx: &mut Stage<'_>,
+) {
     let w = f.world;
     for m in &w.marks {
         let fade = ((MARK_LIFE - m.age) / 2.0).clamp(0.0, 1.0);
@@ -720,6 +975,24 @@ fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<Ren
                 ));
             }
         };
+        let play = Play::Once(k);
+        let drawn = match i.kind {
+            ImpactKind::Crit => fx.face("fx_crit", play, i.pos, (0.5, 0.1), [1.0; 3]),
+            ImpactKind::Intercept => {
+                fx.face("fx_intercept", play, i.pos, (0.4, 0.0), [1.0, 0.8, 0.45])
+            }
+            ImpactKind::Bind(r) => fx.floor(
+                "fx_bind",
+                play,
+                lying(w, i.pos, r),
+                r * 2.0,
+                [0.75, 0.45, 1.0],
+            ),
+            _ => false,
+        };
+        if drawn {
+            continue;
+        }
         match i.kind {
             ImpactKind::Wall => {
                 sparks(4, 5.0, 0.03, [1.0, 0.85, 0.45], out);
@@ -733,7 +1006,7 @@ fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<Ren
                     ));
                 }
             }
-            ImpactKind::Enemy | ImpactKind::Crit => {
+            ImpactKind::Enemy | ImpactKind::Crit | ImpactKind::Intercept => {
                 let crit = i.kind == ImpactKind::Crit;
                 let flash = if crit { 0.4 } else { 0.22 } * (1.0 - k * 3.0).max(0.0);
                 if flash > 0.0 {
@@ -749,9 +1022,12 @@ fn build_shots(f: &Frame<'_>, meshes: Meshes, character: Vec3, out: &mut Vec<Ren
                     sparks(8, 6.0, 0.05, [1.0, 0.6, 0.2], out);
                 }
             }
-            ImpactKind::Emp(r) | ImpactKind::Radiation(r) | ImpactKind::Quake(r) => {
+            ImpactKind::Emp(r)
+            | ImpactKind::Bind(r)
+            | ImpactKind::Radiation(r)
+            | ImpactKind::Quake(r) => {
                 // 바닥을 따라 퍼지는 고리와 튀는 불똥 — 둘은 색으로 가른다
-                let emp = matches!(i.kind, ImpactKind::Emp(_));
+                let emp = matches!(i.kind, ImpactKind::Emp(_) | ImpactKind::Bind(_));
                 let quake = matches!(i.kind, ImpactKind::Quake(_));
                 let color = if emp {
                     [0.35, 0.75, 1.0]
@@ -901,6 +1177,8 @@ pub struct Frame<'a> {
     pub live_lights: usize,
     /// 올라간 3D 모델 (적의 겉모습).
     pub models: &'a ModelLibrary,
+    /// 올라간 이펙트 그림 — 없는 것은 코드로 그린다.
+    pub fx: &'a crate::fx::Library,
     /// 명세의 화풍을 따른다 — 끄면(비교용) 코믹이어도 부드러운 명암.
     pub style: bool,
     /// 하늘 메쉬 (`sky.rs`) — 없으면 배경색만.
@@ -919,6 +1197,17 @@ pub const GRAPPLE_LAUNCHER: &str = "fps_grapple_launcher";
 /// 소모품 — 왼손에 쥐는 주사와 땅에 놓는 상자.
 pub const INJECTOR: &str = "item_injector";
 pub const AMMO_BOX: &str = "item_ammo_box";
+/// 도구 — 전용 모델이 올 때까지 빌려 쓰는 것들.
+/// 필요한 것은 RESOURCE_REQUIREMENTS M-01 ~ M-04.
+const GRENADE: &str = "projectile_grenade";
+const MINI_TURRET: &str = "module_turret";
+const TRAP: &str = "module_pad";
+/// 지원 사격의 포탄 — 로켓을 키워 쓴다 (RESOURCE_REQUIREMENTS M-12).
+pub const SHELL: &str = "projectile_rocket";
+const SHELL_SCALE: f32 = 3.0;
+/// 수비 포탑을 줄인 크기 — 총열이 판정 높이에 오게.
+const MINI_SCALE: f32 = MINI_EYE / TURRET_EYE;
+pub const TOOL_MODELS: [&str; 3] = [GRENADE, MINI_TURRET, TRAP];
 /// 지역 이벤트의 상자 — 전용 모델이 올 때까지 로비의 보급 상자.
 pub const EVENT_CHEST: &str = "prop_lobby_crate";
 pub const GRAPPLE_HOOK: &str = "grapple_hook";
@@ -1213,14 +1502,14 @@ fn cel_of(style: &StyleSpec) -> Cel {
 }
 
 /// 고개를 기울인 카메라의 `(right, up, forward)`.
-fn tilted(camera: &Camera3d, roll: f32) -> (Vec3, Vec3, Vec3) {
+pub fn tilted(camera: &Camera3d, roll: f32) -> (Vec3, Vec3, Vec3) {
     let (right, up, fwd) = camera.basis();
     let (s, c) = roll.sin_cos();
     (right * c - up * s, up * c + right * s, fwd)
 }
 
 /// 고개를 기울인 카메라의 월드 → 클립 행렬 — 고개가 오른쪽으로 기울면 그림은 왼쪽으로 돈다.
-fn tilted_view_proj(camera: &Camera3d, roll: f32) -> Mat4 {
+pub fn tilted_view_proj(camera: &Camera3d, roll: f32) -> Mat4 {
     camera.projection() * Mat4::from_rotation_z(roll) * camera.view()
 }
 
@@ -1339,6 +1628,56 @@ pub fn sun_basis(sun: Vec3) -> (Vec3, Vec3) {
 /// 한 프레임의 명령을 `out` 에 쌓는다.
 /// 스킨 모델의 관절 행렬은 `joints` 에 이어 붙인다 — 그리기 전에 `Renderer::set_joints` 로 넘긴다.
 pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints: &mut Vec<Mat4>) {
+    build_scene(f, meshes, out, joints);
+    build_screen(f, out);
+}
+
+/// 신호마다의 그림.
+fn cue_fx(cue: Cue) -> &'static str {
+    match cue {
+        Cue::Dash => "fx_dash",
+        Cue::ShieldUp => "fx_shield_up",
+        Cue::ShieldBreak => "fx_shield_break",
+        Cue::Rewind => "fx_rewind",
+        Cue::Taunt => "fx_taunt",
+        Cue::Rage => "fx_rage",
+    }
+}
+
+/// 화면에 붙는 그림 — 손과 총까지 다 낸 뒤 맨 앞에.
+fn build_screen(f: &Frame<'_>, out: &mut Vec<RenderCommand>) {
+    let w = f.world;
+    if !f.playing || w.third_person() {
+        return;
+    }
+    let (right, up, _) = tilted(f.camera, f.roll);
+    let mut fx = Stage::new(f.fx, f.camera.pos, right, up);
+    // 한 장이 화면 전체를 칠한다 — 겹치는 수를 막고 중요한 것부터
+    let mut left = if f.high { 2 } else { 1 };
+    let mut plates = Vec::new();
+    for (cue, when, color) in w.cues() {
+        let play = match when {
+            When::Once(k) => Play::Once(k),
+            When::Held => Play::Loop(w.time),
+        };
+        if left > 0 && fx.screen(cue_fx(cue), play, f.camera, color) {
+            fx.finish(&mut plates);
+            left -= 1;
+        }
+    }
+    if !plates.is_empty() {
+        out.push(RenderCommand::SetLayer(DrawLayer::Overlay));
+        // 중요한 것이 위로
+        out.extend(plates.into_iter().rev());
+    }
+}
+
+fn build_scene(
+    f: &Frame<'_>,
+    meshes: Meshes,
+    out: &mut Vec<RenderCommand>,
+    joints: &mut Vec<Mat4>,
+) {
     let env = &f.spec.environment;
     let sky = env.sky_color;
     out.push(RenderCommand::Clear {
@@ -1369,6 +1708,8 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
     }
 
     let w = f.world;
+    let (fx_right, fx_up, _) = tilted(f.camera, f.roll);
+    let mut fx = Stage::new(f.fx, f.camera.pos, fx_right, fx_up);
     // 안개가 다 덮는 곳은 그리지 않는다
     let limit = if env.fog.enabled() {
         env.fog.end
@@ -1772,6 +2113,13 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         for (k, s) in e.afflict.statuses.iter().enumerate() {
             let c = s.element.color();
             wash = std::array::from_fn(|n| wash[n] * (0.45 + 0.65 * c[n]));
+            let place = pos + Vec3::Z * (e.height * 0.5);
+            // 적마다 다른 칸에서 시작한다
+            let play = Play::Loop(w.time + index as f32 * 0.37);
+            let span = (e.height * 1.15, half);
+            if fx.face(status_fx(s.element), play, place, span, c) {
+                continue;
+            }
             for n in 0..if f.high { 5u32 } else { 3 } {
                 let turn = w.time * 2.6 + n as f32 * 2.4 + k as f32;
                 let rise = (w.time * 0.7 + n as f32 * 0.37).fract();
@@ -1780,6 +2128,55 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
                     + Vec3::Z * (e.height * (0.15 + 0.85 * rise));
                 let size = e.height * 0.045 * (1.0 - rise * 0.6);
                 out.push(draw(meshes.ball_glow, boxed(at, Vec3::splat(size)), c));
+            }
+        }
+        // 출혈 — 몸에서 떨어지는 붉은 방울. 겹칠수록 많다
+        let bleeding = e.alive() && e.afflict.bleed.left(w.time).is_some();
+        let stacks = f32::from(e.afflict.bleed.stacks);
+        let bled = bleeding
+            && fx.face(
+                "fx_bleed",
+                Play::Loop(w.time + index as f32 * 0.29),
+                pos + Vec3::Z * (e.height * 0.55),
+                (e.height * (0.35 + 0.15 * stacks), half),
+                // 짐승은 피, 기계는 기름
+                if e.organic {
+                    [0.85, 0.04, 0.06]
+                } else {
+                    [0.16, 0.12, 0.1]
+                },
+            );
+        if bleeding && !bled {
+            for n in 0..u32::from(e.afflict.bleed.stacks) * 2 {
+                let turn = n as f32 * 2.4 + index as f32;
+                let fall = (w.time * 1.3 + n as f32 * 0.29).fract();
+                let side = Vec3::new(turn.cos(), turn.sin(), 0.0) * (half * 1.05);
+                let at = pos + side + Vec3::Z * (e.height * 0.6 * (1.0 - fall * fall));
+                let size = Vec3::new(0.035, 0.035, 0.09) * (1.0 - fall * 0.4);
+                out.push(draw(meshes.ball_glow, boxed(at, size), [0.85, 0.04, 0.06]));
+            }
+        }
+        // 기절은 별, 해킹당한 아군은 청록 고리
+        let turned = e.alive() && e.turned(w.time);
+        let head = pos + Vec3::Z * (e.height * 1.05);
+        let span = (e.height * 0.6, half);
+        if turned
+            && !fx.face(
+                "fx_hacked",
+                Play::Loop(w.time),
+                head,
+                span,
+                [0.2, 1.0, 0.85],
+            )
+        {
+            for n in 0..6 {
+                let a = w.time * 3.0 + n as f32 * std::f32::consts::FRAC_PI_3;
+                let ring = Vec3::new(a.cos(), a.sin(), 0.0) * (half + 0.3);
+                out.push(draw(
+                    meshes.ball_glow,
+                    boxed(pos + ring + Vec3::Z * (e.height * 1.05), Vec3::splat(0.1)),
+                    [0.2, 1.0, 0.85],
+                ));
             }
         }
         if e.stunned(w.time) {
@@ -1813,6 +2210,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
                         reload_until: e.reload_until,
                         chasing: e.alert,
                         strafe: e.strafe,
+                        act: w.boss_clip(index),
                     },
                 );
                 let at = joints.len() as u32;
@@ -1950,6 +2348,7 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         draw_decoy(f, meshes, out, joints);
         draw_supply(f, meshes, out);
         draw_helper(f, meshes, out);
+        draw_tools(f, meshes, character, out, joints, &mut fx);
     }
     let holding =
         f.playing && w.state != State::Lost && w.hands_visible() && w.player.body.settled();
@@ -2193,7 +2592,20 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
         }
     }
 
-    build_shots(f, meshes, character, out);
+    build_shots(f, meshes, character, out, &mut fx);
+    // 이펙트 그림은 깊이를 쓰지 않는다 — 월드의 불투명한 것을 다 낸 뒤에
+    // 상태가 옮아가는 줄
+    for (a, b, element, k) in w.links() {
+        let ends = (a.lerp(b, 0.05), b);
+        fx.line(
+            "fx_spread",
+            Play::Once(k),
+            ends,
+            (0.8, false),
+            element.color(),
+        );
+    }
+    fx.finish(out);
 
     // 1인칭 총 — 표시 층이라 늘 앞
     // 저격 조준경을 들여다보는 동안은 총·손을 그리지 않는다 (HUD 가 둥근 시야를 그린다)
@@ -2239,6 +2651,12 @@ pub fn build(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, joints
                 joints: gun_joints,
                 dye: [1.0; 4],
             });
+            // 「환급」 이 덧입힌 속성의 빛
+            if let Some(element) = w.coating() {
+                let play = Play::Loop(w.time);
+                fx.glow("fx_coat", play, tip, 0.16, element.color());
+                fx.finish(out);
+            }
             if muzzle_on {
                 out.push(draw(
                     meshes.glow,
@@ -2373,6 +2791,7 @@ mod tests {
                     probes: None,
                     live_lights: 4,
                     models: &ModelLibrary::default(),
+                    fx: &crate::fx::Library::default(),
                     style: true,
                     sky: None,
                     high: true,
@@ -2413,6 +2832,7 @@ mod tests {
                     probes: None,
                     live_lights: 4,
                     models: &ModelLibrary::default(),
+                    fx: &crate::fx::Library::default(),
                     style,
                     sky: None,
                     high: true,
@@ -2613,6 +3033,7 @@ mod tests {
                 probes: None,
                 live_lights: 4,
                 models: &ModelLibrary::default(),
+                fx: &crate::fx::Library::default(),
                 style: true,
                 sky: None,
                 high: true,

@@ -112,6 +112,7 @@ impl World {
             self.shield.now = (before + self.shield.max * dt / s.fill).min(self.shield.max);
             if before <= 0.0 {
                 self.sound(super::SoundEvent::Nest("shield_up"));
+                self.shield_cue(true);
             }
         }
     }
@@ -127,6 +128,7 @@ impl World {
         self.shield.now -= took;
         if self.shield.now <= 0.0 {
             self.sound(super::SoundEvent::ShieldBreak);
+            self.shield_cue(false);
             self.shield_broke();
         } else {
             self.sound(super::SoundEvent::HitShield);
@@ -190,7 +192,9 @@ mod tests {
         w.hit_for_test(1);
         run(&mut w, 1.8);
         assert_eq!(w.shield.now, 0.0, "맞을 때마다 처음부터 센다");
-        run(&mut w, 1.4);
+        run(&mut w, 0.4);
+        assert_eq!(w.cues()[0].0, crate::sim::cues::Cue::ShieldUp);
+        run(&mut w, 1.0);
         assert_eq!((w.shield.now, w.player.health), (30.0, 84));
         // 싸우다 갈아입어도 채워지지 않는다
         w.set_rig(Rig::default());

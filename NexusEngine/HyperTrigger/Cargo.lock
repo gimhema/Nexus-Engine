@@ -1426,6 +1426,7 @@ dependencies = [
  "nexus-ui",
  "nexus-world",
  "png",
+ "ron",
  "schemars",
  "serde",
  "serde_json",

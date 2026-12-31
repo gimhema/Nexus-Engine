@@ -3,7 +3,9 @@
 //! | 때 | 자리 | 특전 |
 //! |---|---|---|
 //! | 내 폭발이 터짐 | [`World::blasted`] | 요격 |
-//! | 내 폭발이 적에게 닿음 | [`World::blast_hit`] | 장갑 파쇄 |
+//! | 내 폭발이 적에게 닿음 | [`World::blast_hit`] | 장갑 파쇄, 밀어내기 |
+//! | 내 탄이 맞음 | [`World::call_support`] | 화력 지원 요청 |
+//! | 상태가 다시 쌓임 | [`World::stacks`] | 중첩 폭발 (「중첩 감염」 과 같은 자리) |
 //! | 폭발 반응이 적에게 닿음 | [`World::spread_burn`] | 연쇄 폭발 |
 //! | 실드가 받음 | [`World::brace`] | 반응형 장갑 |
 //! | 실드가 깨짐 | [`World::shield_broke`] | 적응형 장갑, 폭발 반응 장갑 |
@@ -14,7 +16,7 @@
 
 use super::element::{Hit, Source, Status};
 use super::shots::{ImpactKind, Projectile};
-use super::{Controls, SoundEvent, World, next_f32};
+use super::{Controls, PLAYER_HALF, SoundEvent, World, move_body, next_f32};
 use crate::options::Gear;
 use crate::spec::Element;
 use nexus_core::{Vec2, Vec3};
@@ -29,6 +31,25 @@ const ADAPT_WAIT: f32 = 20.0;
 const NOVA_WAIT: f32 = 5.0;
 /// 「불굴의 의지」 로 살아났을 때의 체력 비율.
 const REVIVE: f32 = 0.3;
+/// 「밀어내기」 — 밀려나는 속도가 줄어드는 빠르기 (1/초)와, 이보다 깊은 낭떠러지로는 밀지 않는 높이 (m).
+const SHOVE_DRAG: f32 = 6.0;
+const SHOVE_DROP: f32 = 5.0;
+/// 「화력 지원 요청」 — 부른 뒤 떨어지기까지 (초)와 하늘이 열려 있어야 하는 높이 (m).
+const SUPPORT_DELAY: f32 = 0.7;
+const SKY: f32 = 60.0;
+
+/// 떨어지는 중인 지원 사격 — 그리기용.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Incoming {
+    /// 떨어질 자리 (바닥)와 반경.
+    pub at: Vec3,
+    pub radius: f32,
+    /// 포탄의 자리와 빠르기 (m/s, 곧게 아래로).
+    pub shell: Vec3,
+    pub speed: f32,
+    /// 부른 때 0, 떨어질 때 1.
+    pub ready: f32,
+}
 
 /// 싸우는 동안 변하는 것 — 시각은 월드 시간.
 #[derive(Clone, Debug, Default)]
@@ -42,6 +63,9 @@ pub(super) struct Forge {
     stand: Option<f32>,
     /// 아직 1 이 안 된 회복.
     mend: f32,
+    /// 지원 사격 — 노린 적, 마지막 자리, 떨어지는 시각. 그리고 다시 부를 수 있는 시각.
+    support: Option<(usize, Vec3, f32)>,
+    support_ready: f32,
     /// 적의 투사체를 지울 자리와 반경.
     sweeps: Vec<(Vec3, f32)>,
 }
@@ -67,12 +91,119 @@ impl World {
         }
     }
 
-    /// 내 폭발이 `i` 번 적에게 닿았다 — 피해를 준 다음에 부른다.
-    pub(super) fn blast_hit(&mut self, i: usize) {
+    /// `at` 에서 터진 내 폭발이 `i` 번 적에게 닿았다 — 피해를 준 다음에 부른다.
+    pub(super) fn blast_hit(&mut self, i: usize, at: Vec3) {
         let until = self.time + self.perks.crack;
         if self.perks.crack > 0.0 && self.enemies[i].guard > 0.0 {
             self.enemies[i].afflict.open_until = until;
         }
+        let e = &mut self.enemies[i];
+        if self.perks.shove > 0.0 && e.alive() && !e.big() {
+            let away = (e.pos - at).truncate().normalize_or(Vec2::X);
+            // 느려지며 멈출 때까지 꼭 그만큼 간다
+            e.afflict.shove = away * (self.perks.shove * SHOVE_DRAG);
+        }
+    }
+
+    /// 밀려나는 적을 옮긴다. 낭떠러지 앞에서는 멈춘다.
+    pub(super) fn step_shoves(&mut self, dt: f32) {
+        for i in 0..self.enemies.len() {
+            let e = &self.enemies[i];
+            let v = e.afflict.shove;
+            if v == Vec2::ZERO {
+                continue;
+            }
+            let (pos, half, height) = (e.pos, e.half(), e.height);
+            let ahead = pos + (v.normalize() * (half + PLAYER_HALF)).extend(0.3);
+            let safe = self.ground_below(ahead, SHOVE_DROP).is_some();
+            let slower = v * (-SHOVE_DRAG * dt).exp();
+            self.enemies[i].afflict.shove = if safe && slower.length() > 0.3 {
+                slower
+            } else {
+                Vec2::ZERO
+            };
+            if safe {
+                let moved = move_body(
+                    &self.blocks,
+                    &self.grid,
+                    self.place.terrain.as_deref(),
+                    &mut self.scratch,
+                    pos,
+                    half,
+                    height,
+                    (v * dt).extend(0.0),
+                    true,
+                );
+                self.enemies[i].pos = moved.pos;
+            }
+        }
+    }
+
+    /// 상태가 겹칠 수 있는 횟수.
+    pub(super) fn stacks(&self, element: Element) -> u8 {
+        let burn = if element == Element::Fire {
+            self.perks.burn_stack.0
+        } else {
+            0.0
+        };
+        burn.max(self.perks.stack.0).max(1.0) as u8
+    }
+
+    /// 겹친 상태가 반응할 때 더 세지고 넓어지는 비율.
+    pub(super) fn stacked(&self, status: &Status, blast: bool) -> (f32, f32) {
+        let more = f32::from(status.stacks - 1);
+        let wide = if blast { self.perks.burn_stack.1 } else { 0.0 };
+        (more * self.perks.stack.1, more * wide)
+    }
+
+    /// 내 탄이 `i` 번 적을 맞혔다 — 가끔 용의 둥지가 지원 사격한다. 하늘이 막힌 곳에는 오지 않는다.
+    pub(super) fn call_support(&mut self, i: usize) {
+        let (chance, wait, ..) = self.perks.support;
+        let now = self.time;
+        if chance <= 0.0 || now < self.forge.support_ready {
+            return;
+        }
+        let at = self.enemies[i].pos;
+        let top = at + Vec3::Z * (self.enemies[i].height + 0.1);
+        if !self.clear_line(top, top + Vec3::Z * SKY) || next_f32(&mut self.rng) >= chance {
+            return;
+        }
+        self.forge.support_ready = now + wait;
+        self.forge.support = Some((i, at, now + SUPPORT_DELAY));
+        self.say(String::from("용의 둥지 — 지원 사격"));
+    }
+
+    /// 부른 지원 사격이 떨어진다 — 노린 적을 따라가고, 쓰러졌으면 그 자리에.
+    pub(super) fn step_support(&mut self) {
+        let Some((i, at, when)) = self.forge.support else {
+            return;
+        };
+        let foe = self.enemies.get(i).filter(|e| e.alive());
+        let at = foe.map_or(at, |e| e.pos);
+        self.forge.support = Some((i, at, when));
+        if self.time < when {
+            return;
+        }
+        self.forge.support = None;
+        let (_, _, damage, radius) = self.perks.support;
+        let at = at + Vec3::Z * 0.3;
+        self.sound_at(SoundEvent::ExplosionHeavy, at);
+        // 둥지가 쏜 것 — 포탑처럼 내 처치로 치지 않는다
+        self.detonate(at, Vec3::Z, damage, radius, Source::Turret);
+    }
+
+    /// 떨어지는 중인 지원 사격. 포탄은 터지는 순간 바닥에 닿는다.
+    #[must_use]
+    pub fn incoming(&self) -> Option<Incoming> {
+        let (_, at, when) = self.forge.support?;
+        let left = ((when - self.time) / SUPPORT_DELAY).clamp(0.0, 1.0);
+        Some(Incoming {
+            at,
+            radius: self.perks.support.3,
+            shell: at + Vec3::Z * (SKY * left),
+            speed: SKY / SUPPORT_DELAY,
+            ready: 1.0 - left,
+        })
     }
 
     /// 요격 — 내 폭발에 닿은 적의 투사체를 지운다. 지워진 것은 터지지 않는다.
@@ -81,7 +212,7 @@ impl World {
             flying.retain(|p| {
                 let gone = p.owner.is_some() && p.pos.distance(at) <= radius + p.shot.size;
                 if gone {
-                    self.add_impact(p.pos, Vec3::Z, ImpactKind::Enemy);
+                    self.add_impact(p.pos, Vec3::Z, ImpactKind::Intercept);
                 }
                 !gone
             });
@@ -150,7 +281,7 @@ impl World {
                     source: Source::Reaction,
                 },
             );
-            self.blast_hit(i);
+            self.blast_hit(i, at);
         }
     }
 
@@ -171,6 +302,11 @@ impl World {
         self.sound(SoundEvent::ShieldBreak);
     }
 
+    /// 「적응형 장갑」 의 무적이 이어지는 중인가.
+    pub(super) fn adapted(&self) -> bool {
+        self.time < self.forge.adapt.0
+    }
+
     /// 「불굴의 의지」 로 버티는 남은 시간 (초).
     #[must_use]
     pub fn last_stand(&self) -> Option<f32> {
@@ -186,6 +322,7 @@ impl World {
             c.sprint = false;
             c.dodge = false;
             c.grapple = false;
+            c.skill = false;
         }
     }
 
@@ -234,6 +371,7 @@ impl World {
 pub(super) mod tests {
     use super::*;
     use crate::sim::State;
+    use crate::sim::cues::Cue;
     use crate::sim::gear::Gun;
     use crate::sim::perks::Perks;
     use crate::sim::rig::ShieldSpec;
@@ -443,6 +581,9 @@ pub(super) mod tests {
         let mut w = world(perks, &[]);
         w.hit_for_test(30);
         assert_eq!((w.shield.now, w.player.health), (0.0, 90));
+        // 깨진 순간이 먼저, 무적은 이어지는 동안
+        let seen: Vec<_> = w.cues().iter().map(|c| c.0).collect();
+        assert_eq!(seen, [Cue::ShieldBreak, Cue::ShieldUp]);
         w.hit_for_test(30);
         assert_eq!(w.player.health, 90);
         run(&mut w, 100, Controls::default());
@@ -623,5 +764,181 @@ pub(super) mod tests {
         w.fill_shield();
         w.hit_for_test(25);
         assert_eq!(w.enemies[0].health, left, "5초에 한 번");
+    }
+
+    #[test]
+    fn blasts_push_small_enemies_but_not_off_a_cliff() {
+        let gone = |health: i32, y: f32| {
+            let perks = Perks {
+                shove: 2.5,
+                ..Perks::default()
+            };
+            let mut w = world(perks, &[[20.0, y, 0.0]]);
+            w.enemies[0].grow_for_test(health);
+            w.enemies[0].damage = 0;
+            grenade(&mut w, Vec3::new(20.0, y - 1.5, 0.0), 3.0, None);
+            run(&mut w, 90, Controls::default());
+            assert!(w.enemies[0].alive());
+            (w.enemies[0].pos.y - y, w)
+        };
+        let (moved, _) = gone(70, 0.0);
+        assert!((moved - 2.5).abs() < 0.3, "{moved}");
+        assert!(gone(400, 0.0).0.abs() < 0.05, "센 적은 버틴다");
+        // 바닥 끝 — 밀려도 떨어지지 않는다
+        let edge = world(Perks::default(), &[]).blocks[0].max.y;
+        let (moved, w) = gone(70, edge - 1.5);
+        assert!(moved < 1.5 && w.enemies[0].pos.z > -0.5, "{moved}");
+    }
+
+    #[test]
+    fn burns_pile_up_and_widen_the_blast() {
+        let perks = Perks {
+            burn_stack: (5.0, 0.15),
+            ..Perks::default()
+        };
+        for (perks, most, reached) in [(Perks::default(), 1, false), (perks, 5, true)] {
+            let mut w = world(perks, &[[20.0, 0.0, 0.0], [20.0, 4.5, 0.0]]);
+            w.enemies[0].grow_for_test(4000);
+            for _ in 0..8 {
+                hit(&mut w, 0, 0, 200.0);
+            }
+            assert_eq!(w.enemies[0].afflict.statuses[0].stacks, most);
+            hit(&mut w, 0, 1, 1.0);
+            assert!(w.enemies[0].afflict.statuses.is_empty(), "모두 쓴다");
+            assert_eq!(w.enemies[1].health < 400, reached);
+        }
+    }
+
+    #[test]
+    fn piled_burns_hurt_more_but_other_statuses_stay_single() {
+        let burned = |stacks: u8| {
+            let mut w = world(Perks::default(), &[[20.0, 0.0, 0.0]]);
+            let mut s = Status::new(Element::Fire, &Gear::default());
+            s.stacks = stacks;
+            w.enemies[0].afflict.infect(s);
+            run(&mut w, 120, Controls::default());
+            400 - w.enemies[0].health
+        };
+        assert_eq!(burned(5), burned(1) * 3);
+        let perks = Perks {
+            burn_stack: (5.0, 0.1),
+            ..Perks::default()
+        };
+        let w = world(perks, &[]);
+        assert_eq!((w.stacks(Element::Fire), w.stacks(Element::Cold)), (5, 1));
+    }
+
+    #[test]
+    fn the_nest_fires_in_support_only_under_open_sky() {
+        let perks = Perks {
+            support: (1.0, 8.0, 150.0, 4.0),
+            ..Perks::default()
+        };
+        let mut w = world(perks, &[[20.0, 0.0, 0.0], [20.0, 2.5, 0.0]]);
+        hit(&mut w, 0, 1, 1.0);
+        let before = w.enemies[1].health;
+        run(&mut w, 50, Controls::default());
+        assert!(w.enemies[1].health < before);
+        // 대기 시간 안에는 다시 오지 않는다
+        let after = w.enemies[1].health;
+        hit(&mut w, 0, 1, 1.0);
+        run(&mut w, 60, Controls::default());
+        assert_eq!(w.enemies[1].health, after);
+        // 지붕 아래
+        let mut w = world(perks, &[[20.0, 0.0, 0.0]]);
+        w.add_block_for_test(&BlockSpec {
+            center: [20.0, 0.0, 6.0],
+            size: [10.0, 10.0, 0.5],
+            ..GameSpec::starter().blocks[0].clone()
+        });
+        hit(&mut w, 0, 1, 1.0);
+        let before = w.enemies[0].health;
+        run(&mut w, 60, Controls::default());
+        assert_eq!(w.enemies[0].health, before);
+    }
+
+    /// 예고는 적을 따라가고, 포탄이 바닥에 닿을 때 터진다.
+    #[test]
+    fn the_support_shell_is_seen_falling_and_lands_when_it_bursts() {
+        let perks = Perks {
+            support: (1.0, 8.0, 150.0, 4.0),
+            ..Perks::default()
+        };
+        let mut w = world(perks, &[[20.0, 0.0, 0.0]]);
+        assert_eq!(w.incoming(), None);
+        hit(&mut w, 0, 1, 1.0);
+        let first = w.incoming().unwrap();
+        assert!(first.ready < 0.01 && first.radius == 4.0);
+        assert!((first.shell.z - first.at.z - SKY).abs() < 0.1);
+        let before = w.enemies[0].health;
+        w.enemies[0].pos.y += 2.0;
+        let mut last = first;
+        for _ in 0..60 {
+            run(&mut w, 1, Controls::default());
+            let Some(now) = w.incoming() else { break };
+            assert!(now.shell.z < last.shell.z && now.ready > last.ready);
+            assert_eq!(now.at, w.enemies[0].pos, "노린 적을 따라간다");
+            assert_eq!(w.enemies[0].health, before, "닿기 전에는 다치지 않는다");
+            last = now;
+        }
+        assert_eq!(w.incoming(), None);
+        assert!(last.shell.z - last.at.z < 3.0, "바닥 가까이까지 보인다");
+        assert!(w.enemies[0].health < before);
+    }
+
+    #[test]
+    fn what_the_nest_kills_is_not_my_kill() {
+        let perks = Perks {
+            support: (1.0, 8.0, 5000.0, 4.0),
+            pay: (1.0, 2.0, 10.0),
+            ..Perks::default()
+        };
+        let mut w = world(perks, &[[20.0, 0.0, 0.0], [20.0, 9.0, 0.0]]);
+        let cold = Status::new(Element::Cold, &Gear::default());
+        w.enemies[0].afflict.infect(cold);
+        w.enemies[1].afflict.infect(cold);
+        hit(&mut w, 0, 1, 1.0);
+        run(&mut w, 60, Controls::default());
+        assert!(!w.enemies[0].alive());
+        assert_eq!(w.bonus_shots(), None);
+        // 내가 쓰러뜨리면 받는다
+        hit(&mut w, 1, 1, 5000.0);
+        assert!(w.bonus_shots().is_some());
+    }
+
+    #[test]
+    fn a_blast_shot_while_falling_is_wider() {
+        let perks = Perks {
+            dive: (0.1, 1.0),
+            ..Perks::default()
+        };
+        let mut w = world(perks, &[]);
+        assert_eq!(w.dive(), 1.0, "땅에서");
+        w.player.pos.z = 20.0;
+        w.player.prev_pos.z = 20.0;
+        w.player.on_ground = false;
+        run(&mut w, 1, Controls::default());
+        assert!(w.dive() < 1.05);
+        while w.player.pos.z > 14.0 {
+            run(&mut w, 1, Controls::default());
+        }
+        assert!((w.dive() - 1.6).abs() < 0.06, "{}", w.dive());
+        // 쏜 탄에 실린다
+        let gun = crate::spec::WeaponSpec {
+            shot: ShotSpec {
+                speed: 10.0,
+                blast_radius: 2.0,
+                ..ShotSpec::hitscan()
+            },
+            ..w.weapons[1].clone()
+        };
+        let wide = w.dive() * 2.0;
+        w.fire_player(&gun, false, 1.0);
+        let shot = &w.projectiles.last().unwrap().shot;
+        assert!((shot.blast_radius - wide).abs() < 1e-3);
+        while w.player.pos.z > 5.0 {
+            run(&mut w, 1, Controls::default());
+        }
+        assert_eq!(w.dive(), 2.0, "두 배까지");
     }
 }

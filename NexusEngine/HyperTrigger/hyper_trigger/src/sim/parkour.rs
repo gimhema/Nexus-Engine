@@ -497,6 +497,9 @@ mod tests {
     }
 
     const RUN: Controls = Controls {
+        skill: false,
+        pick_skill: false,
+        tool: false,
         walk: Vec2::new(1.0, 0.0),
         jump: true,
         fire: false,

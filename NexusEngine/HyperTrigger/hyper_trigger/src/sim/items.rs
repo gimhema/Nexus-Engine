@@ -36,7 +36,7 @@ pub(super) struct Aid {
 
 impl World {
     /// 소모품을 쓸 수 없는 까닭 — 쓸 수 있으면 `None`.
-    fn hands_full(&self) -> Option<&'static str> {
+    pub(super) fn hands_full(&self) -> Option<&'static str> {
         let p = &self.player;
         if self.place.peaceful || self.state != super::State::Playing || p.health <= 0 {
             Some("지금은 쓸 수 없다")
@@ -86,10 +86,33 @@ impl World {
         if let Some(why) = self.hands_full() {
             return Err(why);
         }
-        let p = &self.player;
-        if !p.on_ground {
+        if !self.player.on_ground {
             return Err("땅에 서서 놓아야 한다");
         }
+        let pos = self.spot_ahead();
+        self.aid.supply = Some(SupplyBox {
+            pos,
+            yaw: self.player.yaw,
+            radius,
+            until: self.time + seconds,
+        });
+        self.reach_out(0.4);
+        let p = &mut self.player;
+        for (ammo, w) in p.ammo.iter_mut().zip(&self.weapons) {
+            *ammo = w.magazine.max(*ammo);
+        }
+        Ok(())
+    }
+
+    /// 왼손을 뻗는다 — `busy` 초 동안 손이 바쁘다.
+    pub(super) fn reach_out(&mut self, busy: f32) {
+        self.aid.busy_until = self.time + busy;
+        self.player.using = Some(("interact", self.time));
+    }
+
+    /// 앞의 땅에 무언가를 놓을 자리.
+    pub(super) fn spot_ahead(&self) -> Vec3 {
+        let p = &self.player;
         // 앞이 막혔거나 허공이면 발밑에
         let ahead = p.pos + Vec3::new(p.yaw.cos(), p.yaw.sin(), 0.0) * 2.4;
         let open = self.clear_line(p.eye(), ahead + Vec3::Z * 0.4);
@@ -99,23 +122,9 @@ impl World {
             let ground = ground.filter(|z| (z - at.z).abs() < 0.8);
             block.into_iter().chain(ground).reduce(f32::max)
         };
-        let pos = floor(ahead)
+        floor(ahead)
             .filter(|_| open)
-            .map_or(p.pos, |z| ahead.with_z(z));
-        let yaw = p.yaw;
-        self.aid.supply = Some(SupplyBox {
-            pos,
-            yaw,
-            radius,
-            until: self.time + seconds,
-        });
-        self.aid.busy_until = self.time + 0.4;
-        let p = &mut self.player;
-        for (ammo, w) in p.ammo.iter_mut().zip(&self.weapons) {
-            *ammo = w.magazine.max(*ammo);
-        }
-        p.using = Some(("interact", self.time));
-        Ok(())
+            .map_or(p.pos, |z| ahead.with_z(z))
     }
 
     #[must_use]

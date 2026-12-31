@@ -257,7 +257,12 @@ impl MeshPipelines {
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend,
-                        write_mask: wgpu::ColorWrites::ALL,
+                        // 반투명은 색만 — 알파는 뒤 패스의 표시(`post_flag`)라, 덮으면 흐린 가장자리가 번진다
+                        write_mask: if blend.is_some() {
+                            wgpu::ColorWrites::COLOR
+                        } else {
+                            wgpu::ColorWrites::ALL
+                        },
                     })],
                 }),
                 primitive: wgpu::PrimitiveState {

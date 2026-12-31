@@ -16,10 +16,14 @@
 //! | 폭발 · 실드 | `sim/firepower.rs` |
 //! | 치명타 · 흘린 공격 · 그래플 | `sim/agility.rs` |
 //! | 상태 · 전투 비서 | `sim/tactics.rs` |
+//! | 출혈 | `sim/bleed.rs` |
+//! | 설치물 | `sim/gadgets.rs` |
+//! | 액티브 | `sim/actives.rs` |
 //! | 매 tick | [`World::step_perks`] |
 //!
 //! 「빠른 손」 「불놀이」 처럼 지금 표에 없는 특전의 효과도 남겨 둔다 — 표에 한 줄 적으면 다시 돈다.
 
+use super::actives::Event;
 use super::rig::ShieldSpec;
 use super::shots::ImpactKind;
 use super::{SWITCH_TIME, World};
@@ -93,6 +97,14 @@ pub struct Perks {
     pub mending: f32,
     /// 실드가 깨질 때의 폭발 — 피해와 반경 (m).
     pub nova: (f32, f32),
+    /// 폭발이 작은 적을 밀어내는 거리 (m).
+    pub shove: f32,
+    /// 화상이 겹치는 횟수와, 겹칠 때마다 넓어지는 폭발 반응의 비율.
+    pub burn_stack: (f32, f32),
+    /// 지원 사격 — 확률, 다시 부르기까지 (초), 피해, 반경 (m).
+    pub support: (f32, f32, f32, f32),
+    /// 공중에서 쏜 폭발이 떨어진 1m 마다 넓어지는 비율과 상한.
+    pub dive: (f32, f32),
     // ── 기동전 ──
     pub sprint: f32,
     /// 회피 대기를 줄이는 비율.
@@ -130,7 +142,41 @@ pub struct Perks {
     pub heavy_blow: f32,
     /// 갈고리에 끌려온 적의 기절과 큰 적의 약점이 열리는 시간 (초).
     pub hook: (f32, f32),
+    /// 센 적의 약점을 맞힌 뒤 — 시간 (초), 장전과 연사, 치명타 확률.
+    pub weakness: (f32, f32, f32),
+    /// 다 쌓이는 거리 (m)와 그때의 피해 비율.
+    pub steps: (f32, f32),
+    /// 밟힌 적이 기절하는 시간 (초).
+    pub stomp: f32,
+    /// 그래플 뒤의 치명타 확률, 시간 (초), 넘친 확률이 바뀐 치명타 피해의 상한.
+    pub pose: (f32, f32, f32),
     // ── 특수전 ──
+    /// 처치할 때마다 얻는 잡동사니와 지닐 수 있는 양.
+    pub junk: (f32, f32),
+    /// 도구의 변형을 고를 수 있는가.
+    pub blueprints: bool,
+    /// 설치와 회수의 시간을 줄이는 비율.
+    pub quick: f32,
+    /// 거두거나 부서진 설치물에서 돌려받는 비율.
+    pub recycle: f32,
+    /// 설치물 곁에서 덜 받는 피해 비율과 그 거리 (m).
+    pub scrap_shield: (f32, f32),
+    /// 설치물이 이어지는 거리 (m)와 닿을 때마다 쌓는 게이지의 비율.
+    pub fence: (f32, f32),
+    /// 트랩을 원격으로 터뜨리는가.
+    pub remote: bool,
+    /// 회피한 자리의 트랩 — 다시 남기기까지 (초), 잡동사니, 피해, 반경 (m).
+    pub hit_run: (f32, f32, f32, f32),
+    /// 출혈 — 물리 탄이 낼 확률, 치명타 확률과 피해에 더하는 비율.
+    pub bleed: (f32, f32, f32),
+    /// 출혈이 겹치는 횟수와, 겹친 하나가 더하는 몫.
+    pub gash: (f32, f32),
+    /// 비서가 적을 벽 너머로 표시하는 거리 (m).
+    pub scout: f32,
+    /// 상태가 겹치는 횟수와, 겹칠 때마다 세지는 반응의 비율.
+    pub stack: (f32, f32),
+    /// 보너스 탄 — 확률, 발 수, 남는 시간 (초).
+    pub pay: (f32, f32, f32),
     /// 처치하면 회복하는 체력 비율.
     pub leech: f32,
     /// 게이지가 줄기 시작하는 때를 늦추는 시간 (초).
@@ -259,12 +305,14 @@ impl World {
             *at = now;
         }
         self.edge.cross_until = self.time + CROSS_TIME;
+        self.skill_event(Event::Stowed);
         self.edge.aimed = 0.0;
     }
 
     /// 회피를 시작했다 — 「잔상」 과 「허수아비」.
     pub(super) fn dodged(&mut self, seconds: f32) {
         self.begin_evade();
+        self.leave_trap();
         let now = self.time;
         self.edge.ghost_until = now + seconds + GHOST_TIME;
         if self.perks.decoy > 0.0 && now >= self.edge.decoy_ready {
@@ -304,12 +352,12 @@ impl World {
 
     /// 탄이 줄지 않는 동안인가.
     pub(super) fn frenzied(&self) -> bool {
-        self.time < self.edge.frenzy.0
+        self.time < self.edge.frenzy.0 || self.boost().free
     }
 
     /// 다치지 않는 동안인가.
     pub(super) fn untouchable(&self) -> bool {
-        self.time < self.edge.defy.0 || self.armored()
+        self.time < self.edge.defy.0 || self.armored() || self.boost().safe
     }
 
     /// 쓰러질 피해를 버틴다 — 버텼으면 `true`.
@@ -339,6 +387,8 @@ impl World {
     /// 움직인 뒤 — 빠르게 움직인 시간과 떨어진 높이를 잰다. `was_grounded` 는 움직이기 전.
     pub(super) fn step_momentum(&mut self, dt: f32, was_grounded: bool) {
         self.step_coast(dt);
+        self.step_stomp();
+        self.count_steps();
         let p = &self.player;
         let moved = p.pos - p.prev_pos;
         // 떨어지는 빠르기는 치지 않는다 — 그래플만 위아래도
@@ -368,6 +418,20 @@ impl World {
         } else {
             self.edge.peak = Some(self.edge.peak.map_or(z, |top| top.max(z)));
         }
+    }
+
+    /// 자리를 건너뛰었다 — 떨어진 높이를 잊는다.
+    pub(super) fn forget_fall(&mut self) {
+        self.edge.peak = None;
+    }
+
+    /// 「급강하 폭격」 — 떨어진 높이만큼 넓어지는 폭발 (배). 쏘는 순간에 잰다.
+    pub(super) fn dive(&self) -> f32 {
+        let p = &self.player;
+        let (share, cap) = self.perks.dive;
+        let top = self.edge.peak.filter(|_| !p.on_ground);
+        let fallen = top.map_or(0.0, |top| (top - p.pos.z).max(0.0));
+        1.0 + (fallen * share).min(cap)
     }
 
     /// 「운석」 — 둘레의 적이 기절한다. 보스는 느려진다.
@@ -409,7 +473,7 @@ impl World {
         } else {
             0.0
         };
-        1.0 + warm + run
+        1.0 + warm + run + self.sharp().0
     }
 
     /// 상태가 쌓이는 양 (배).
@@ -423,11 +487,12 @@ impl World {
 
     /// 플레이어가 받는 피해 (배).
     pub(super) fn frailty(&self) -> f32 {
-        if self.time < self.edge.ghost_until {
+        let ghost = if self.time < self.edge.ghost_until {
             1.0 - self.perks.ghost
         } else {
             1.0
-        }
+        };
+        ghost * self.scrap_cover()
     }
 
     /// 땅을 밟지 않을 때의 반동·퍼짐 (배).
@@ -475,6 +540,8 @@ impl World {
     /// 비서와 포탑이 한 것은 치지 않는다.
     pub(super) fn felled(&mut self) {
         self.rally();
+        self.skill_event(Event::Felled);
+        self.scavenge();
         self.heal(self.perks.leech);
         let now = self.time;
         if self.perks.frenzy > 0.0 && now >= self.edge.frenzy.1 {

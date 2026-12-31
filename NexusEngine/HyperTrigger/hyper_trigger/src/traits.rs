@@ -16,7 +16,12 @@
 //! 1. 있는 효과를 쓰면 표에 한 줄. 같은 효과를 둘이 쓰면 값이 더해진다.
 //! 2. 새 효과는 [`EFFECTS`] 에 한 줄(이름 · 값의 이름 · 넣을 곳)과 `sim/perks.rs` 의 값 하나, 그리고 하는 일.
 //!
-//! 모르는 효과나 빠진 값은 표를 읽을 때 알린다.
+//! 액티브는 `sim/actives.rs` 의 `SKILLS` 에, 도구는 `sim/tools.rs` 의 `TOOLS` 에 더한다. 모르는 효과나 빠진 값은 표를 읽을 때 알린다.
+//!
+//! ## 액티브의 장착
+//!
+//! 네 칸이고 3티어는 하나만 ([`Arsenal::actives`]). 찍으면 빈 칸에 저절로 담기고, 빼고 넣고 차례를 바꾸는 것은
+//! 대기실에서 한다. 칸 사이를 비워 두지 않으므로 V 가 건너뛸 빈 칸은 없다.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -25,13 +30,17 @@ use nexus_ui::{Row, Value, ValueMap};
 use serde::Deserialize;
 
 use crate::loot::{Arsenal, BASE_SLOTS};
+use crate::sim::actives::{Loaded, SKILLS, Skill, Values};
 use crate::sim::perks::Perks;
 use crate::sim::rig::ShieldSpec;
+use crate::sim::tools::{self, TOOLS, Tool};
 
 const TABLE: &str = "tables/traits.json";
 /// 장비 칸의 상한.
 pub const SLOTS_MAX: usize = 5;
 pub const TIERS: usize = 3;
+/// 액티브를 담는 칸. 그 가운데 3티어는 하나만.
+pub const ACTIVES: usize = 4;
 
 /// 코드가 아는 효과.
 struct Effect {
@@ -74,6 +83,29 @@ const EFFECTS: &[Effect] = &[
     }),
     effect("mending", &["share"], |p, v| p.mending += v[0]),
     effect("nova", &["damage", "radius"], |p, v| p.nova = (v[0], v[1])),
+    effect("shove", &["range"], |p, v| p.shove += v[0]),
+    effect("burn_stack", &["count", "share"], |p, v| {
+        p.burn_stack = (v[0], v[1])
+    }),
+    effect(
+        "support",
+        &["chance", "wait", "damage", "radius"],
+        |p, v| p.support = (v[0], v[1], v[2], v[3]),
+    ),
+    effect("dive", &["share", "cap"], |p, v| p.dive = (v[0], v[1])),
+    effect("weakness", &["seconds", "share", "crit"], |p, v| {
+        p.weakness = (v[0], v[1], v[2])
+    }),
+    effect("steps", &["full", "damage"], |p, v| p.steps = (v[0], v[1])),
+    effect("stomp", &["seconds"], |p, v| p.stomp += v[0]),
+    effect("pose", &["crit", "seconds", "cap"], |p, v| {
+        p.pose = (v[0], v[1], v[2])
+    }),
+    effect("scout", &["range"], |p, v| p.scout += v[0]),
+    effect("stack", &["count", "power"], |p, v| p.stack = (v[0], v[1])),
+    effect("pay", &["chance", "shots", "seconds"], |p, v| {
+        p.pay = (v[0], v[1], v[2])
+    }),
     effect("sprint", &["share"], |p, v| p.sprint += v[0]),
     effect("dodge", &["share"], |p, v| p.dodge += v[0]),
     effect("ghost", &["share"], |p, v| p.ghost += v[0]),
@@ -125,6 +157,31 @@ const EFFECTS: &[Effect] = &[
     effect("meteor", &["seconds"], |p, v| p.meteor += v[0]),
     effect("defy", &["share"], |p, v| p.defy += v[0]),
     effect("decoy", &["seconds"], |p, v| p.decoy += v[0]),
+    effect("junk", &["gain", "most"], |p, v| {
+        p.junk.0 += v[0];
+        p.junk.1 += v[1];
+    }),
+    effect("blueprints", &[], |p, _| p.blueprints = true),
+    effect("quick_build", &["share"], |p, v| p.quick += v[0]),
+    effect("recycling", &["share"], |p, v| p.recycle += v[0]),
+    effect("scrap_shield", &["cut", "radius"], |p, v| {
+        p.scrap_shield = (v[0], v[1]);
+    }),
+    effect("electric_fence", &["range", "fill"], |p, v| {
+        p.fence = (v[0], v[1]);
+    }),
+    effect("bleeding", &["chance", "crit", "power"], |p, v| {
+        p.bleed = (v[0], v[1], v[2]);
+    }),
+    effect("deep_cut", &["most", "share"], |p, v| {
+        p.gash = (v[0], v[1]);
+    }),
+    effect("remote_trigger", &[], |p, _| p.remote = true),
+    effect(
+        "hit_and_run",
+        &["wait", "cost", "damage", "radius"],
+        |p, v| p.hit_run = (v[0], v[1], v[2], v[3]),
+    ),
 ];
 
 #[derive(Clone, Debug, Deserialize)]
@@ -136,6 +193,9 @@ pub struct Line {
     /// 첫 포인트를 쓰면 생기는 기본 실드. 만들어 입은 실드가 있으면 그쪽을 쓴다.
     #[serde(default)]
     pub shield: Option<ShieldSpec>,
+    /// 첫 포인트를 쓰면 처치할 때마다 얻는 잡동사니와 지닐 수 있는 양.
+    #[serde(default)]
+    pub junk: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -192,7 +252,27 @@ impl Trait {
 
     fn effect(&self) -> Option<&'static Effect> {
         let id = self.effect.as_deref()?;
-        EFFECTS.iter().find(|e| e.id == id)
+        let known = EFFECTS.iter().find(|e| e.id == id);
+        known.filter(|_| self.kind == Kind::Passive)
+    }
+
+    fn skill(&self) -> Option<&'static Skill> {
+        let id = self.effect.as_deref()?;
+        let known = SKILLS.iter().find(|s| s.id == id);
+        known.filter(|_| self.kind == Kind::Active)
+    }
+
+    fn tool(&self) -> Option<&'static Tool> {
+        let id = self.effect.as_deref()?;
+        let known = TOOLS.iter().find(|t| t.id == id);
+        known.filter(|_| self.kind == Kind::Tool)
+    }
+
+    /// 효과가 바라는 값의 이름 — 모르는 효과면 `None`.
+    fn wants(&self) -> Option<Vec<&'static str>> {
+        let active = self.skill().map(|s| s.names().collect());
+        let tool = || self.tool().map(|t| t.values.to_vec());
+        (active.or_else(tool)).or_else(|| self.effect().map(|e| e.values.to_vec()))
     }
 
     fn in_line(&self, line: &str) -> bool {
@@ -235,21 +315,13 @@ impl Trait {
         let Some(id) = &self.effect else {
             return Ok(());
         };
-        let Some(effect) = self.effect() else {
+        let Some(wants) = self.wants() else {
             return Err(format!("모르는 효과 {id}"));
         };
-        if let Some(name) = effect
-            .values
-            .iter()
-            .find(|v| !self.values.contains_key(**v))
-        {
+        if let Some(name) = wants.iter().find(|v| !self.values.contains_key(**v)) {
             return Err(format!("값 {name} 이 없음"));
         }
-        if let Some(name) = self
-            .values
-            .keys()
-            .find(|v| !effect.values.contains(&v.as_str()))
-        {
+        if let Some(name) = self.values.keys().find(|v| !wants.contains(&v.as_str())) {
             return Err(format!("효과 {id} 에 없는 값 {name}"));
         }
         let ranks = self.max() as usize;
@@ -309,6 +381,10 @@ impl TraitTable {
             }
         }
         Ok(())
+    }
+
+    fn find(&self, id: &str) -> Option<&Trait> {
+        self.traits.iter().find(|t| t.id == id)
     }
 
     #[must_use]
@@ -413,6 +489,9 @@ impl Arsenal {
             return false;
         }
         *self.traits.entry(t.id.clone()).or_insert(0) += 1;
+        if t.kind == Kind::Active && self.room_for(table, t) {
+            self.actives.push(t.id.clone());
+        }
         self.fit_slots(table);
         true
     }
@@ -472,12 +551,148 @@ impl Arsenal {
             if line.shield.is_some() && self.spent_in(table, &line.id, usize::MAX) > 0 {
                 p.ward = line.shield;
             }
+            if let Some((gain, most)) = line.junk
+                && self.spent_in(table, &line.id, usize::MAX) > 0
+            {
+                p.junk.0 += gain;
+                p.junk.1 += most;
+            }
         }
         p
     }
 
-    /// 장비 칸을 찍은 특전에 맞춘다.
+    /// 빈 칸이 있고, 3티어면 다른 3티어가 없는가.
+    fn room_for(&self, table: &TraitTable, t: &Trait) -> bool {
+        let top = |id: &String| table.find(id).is_some_and(|o| o.tier == TIERS);
+        self.actives.len() < ACTIVES && !(t.tier == TIERS && self.actives.iter().any(top))
+    }
+
+    /// 몇째 칸에 담겨 있나 (0 부터).
+    #[must_use]
+    pub fn active_slot(&self, id: &str) -> Option<usize> {
+        self.actives.iter().position(|a| a == id)
+    }
+
+    /// 찍은 액티브를 담거나 뺀다. 3티어를 담으면 먼저 담긴 3티어의 자리를 대신한다. 칸이 없으면 `false`.
+    pub fn toggle_active(&mut self, table: &TraitTable, i: usize) -> bool {
+        let Some(t) = table.traits.get(i).filter(|t| self.has_active(t)) else {
+            return false;
+        };
+        if let Some(at) = self.active_slot(&t.id) {
+            self.actives.remove(at);
+            return true;
+        }
+        let top = |id: &String| table.find(id).is_some_and(|o| o.tier == TIERS);
+        if t.tier == TIERS
+            && let Some(at) = self.actives.iter().position(top)
+        {
+            self.actives[at] = t.id.clone();
+            return true;
+        }
+        let room = self.room_for(table, t);
+        if room {
+            self.actives.push(t.id.clone());
+        }
+        room
+    }
+
+    /// 찍은 액티브인가.
+    #[must_use]
+    pub fn has_active(&self, t: &Trait) -> bool {
+        t.kind == Kind::Active && t.ready() && self.trait_rank(&t.id) > 0
+    }
+
+    /// 두 칸의 차례를 바꾼다.
+    pub fn swap_actives(&mut self, a: usize, b: usize) -> bool {
+        let ok = a != b && a.max(b) < self.actives.len();
+        if ok {
+            self.actives.swap(a, b);
+        }
+        ok
+    }
+
+    /// 담은 액티브 — 월드가 쓴다.
+    #[must_use]
+    pub fn skills(&self, table: &TraitTable) -> Vec<Loaded> {
+        let load = |id: &String| {
+            let t = table.find(id)?;
+            let i = (self.trait_rank(id) as usize).checked_sub(1)?;
+            let skill = t.skill()?;
+            let value = |name: &str| t.values.get(name).and_then(|v| v.get(i)).copied();
+            let mut values = Values::default();
+            for (to, name) in values.iter_mut().zip(skill.values) {
+                *to = value(name)?;
+            }
+            Some(Loaded {
+                skill,
+                name: t.name.clone(),
+                wait: value("wait")?,
+                seconds: value("seconds").unwrap_or(0.0),
+                values,
+            })
+        };
+        self.actives.iter().filter_map(load).collect()
+    }
+
+    /// 찍은 도구 — 월드가 쓴다. 「개조 도면」 이 없으면 모두 기본 종류다.
+    #[must_use]
+    pub fn tools(&self, table: &TraitTable) -> Vec<tools::Loaded> {
+        let free = self.perks(table).blueprints;
+        let load = |t: &Trait| {
+            let tool = t.tool()?;
+            let i = (self.trait_rank(&t.id) as usize).checked_sub(1)?;
+            let mut values = tools::Values::default();
+            for (to, name) in values.iter_mut().zip(tool.values) {
+                *to = t.values.get(*name)?.get(i).copied()?;
+            }
+            let picked = self.tool_modes.get(tool.id).filter(|_| free);
+            let mode = picked.and_then(|p| tool.modes.iter().position(|m| m.id == p));
+            Some(tools::Loaded {
+                tool,
+                name: t.name.clone(),
+                values,
+                mode: mode.unwrap_or(0),
+            })
+        };
+        table.traits.iter().filter_map(load).collect()
+    }
+
+    /// `TOOLS` 의 `i` 번 도구를 다음 종류로. 고를 수 없으면 `false`.
+    pub fn cycle_tool(&mut self, table: &TraitTable, i: usize) -> bool {
+        let mine = self.tools(table);
+        let Some(tool) = TOOLS.get(i) else {
+            return false;
+        };
+        let Some(l) = mine.iter().find(|l| l.tool.id == tool.id) else {
+            return false;
+        };
+        if !self.perks(table).blueprints {
+            return false;
+        }
+        let next = &tool.modes[(l.mode + 1) % tool.modes.len()];
+        self.tool_modes
+            .insert(tool.id.to_owned(), next.id.to_owned());
+        true
+    }
+
+    /// 되돌렸거나 표에서 없어진 액티브를 칸에서 뺀다.
+    fn fit_actives(&mut self, table: &TraitTable) {
+        for id in std::mem::take(&mut self.actives) {
+            if let Some(t) = table.find(&id)
+                && self.has_active(t)
+                && self.room_for(table, t)
+                && self.active_slot(&id).is_none()
+            {
+                self.actives.push(id);
+            }
+        }
+    }
+
+    /// 장비 칸과 액티브 칸을 찍은 특전에 맞춘다.
     fn fit_slots(&mut self, table: &TraitTable) {
+        if !table.is_empty() {
+            self.fit_actives(table);
+        }
         let more = self.perks(table).slots as usize;
         self.capacity = (BASE_SLOTS + more).min(SLOTS_MAX);
         let extra = self
@@ -488,7 +703,15 @@ impl Arsenal {
 }
 
 /// 특성 화면의 값. `at` 은 펼친 계열, `home` 은 되돌릴 수 있는 곳(대기실)인가.
-pub fn fill(m: &mut ValueMap, a: &Arsenal, table: &TraitTable, at: usize, home: bool) {
+///
+/// `picked` 는 차례를 바꾸려고 고른 액티브 칸.
+pub fn fill(
+    m: &mut ValueMap,
+    a: &Arsenal,
+    table: &TraitTable,
+    (at, picked): (usize, Option<usize>),
+    home: bool,
+) {
     let int = |v: u32| Value::Int(i64::from(v));
     let left = a.trait_points(table);
     m.set("trait_points", int(left));
@@ -498,10 +721,18 @@ pub fn fill(m: &mut ValueMap, a: &Arsenal, table: &TraitTable, at: usize, home: 
         "trait_respec_ready",
         Value::Bool(home && !a.traits.is_empty()),
     );
+    for n in 0..ACTIVES {
+        let name = a.actives.get(n).and_then(|id| table.find(id));
+        let name = name.map_or("빈 칸", |t| &t.name);
+        let label = Value::Text(format!("{} {name}", n + 1));
+        m.set(format!("trait_act_{}", n + 1).as_str(), label);
+        let on = Value::Bool(picked == Some(n));
+        m.set(format!("trait_act_on_{}", n + 1).as_str(), on);
+    }
     let note = if home {
-        "되돌리기는 언제든 무료입니다"
+        "액티브를 누르면 넣고 빼고, 두 칸을 누르면 차례가 바뀝니다"
     } else {
-        "되돌리기는 대기실에서 할 수 있습니다"
+        "되돌리기와 액티브 장착은 대기실에서 할 수 있습니다"
     };
     m.set("trait_note", Value::Text(note.to_owned()));
     for (n, line) in table.lines.iter().enumerate() {
@@ -551,6 +782,9 @@ fn row(a: &Arsenal, table: &TraitTable, i: usize, t: &Trait) -> Row {
     let note = match state {
         Ok(()) => format!("{}포인트", t.cost),
         Err(Refusal::Soon) => String::from("준비 중"),
+        Err(Refusal::Full) if t.kind == Kind::Active => a
+            .active_slot(&t.id)
+            .map_or_else(|| String::from("빼 둠"), |n| format!("{}번 칸", n + 1)),
         Err(Refusal::Full) => String::from("완료"),
         Err(Refusal::Slots) => format!("최대 {SLOTS_MAX}칸"),
         Err(Refusal::Tier(n)) => format!("아래 티어에 {n} 더"),
@@ -663,7 +897,7 @@ mod tests {
             }
         }
         for x in &t.traits {
-            let most = if x.kind == Kind::Passive {
+            let most = if x.kind != Kind::Active {
                 [1, 3, 2, 1][x.tier]
             } else {
                 1
@@ -737,8 +971,13 @@ mod tests {
         for x in t.traits.iter().filter(|x| x.ready()) {
             let mut a = hero(30).1;
             while !a.invest(t, at(t, &x.id)) {
+                // 복합은 아직 모자란 계열에
+                let line = match a.can_invest(t, x) {
+                    Err(Refusal::Blend(i, _)) => &t.lines[i].id,
+                    _ => &x.line,
+                };
                 let lower = t.traits.iter().position(|o| {
-                    (o.line == x.line || x.with.as_deref() == Some(&o.line))
+                    o.line == *line
                         && (x.with.is_some() || o.tier < x.tier)
                         && o.effect.as_deref() != Some("slots")
                         && a.can_invest(t, o).is_ok()
@@ -756,7 +995,7 @@ mod tests {
         let (loot, mut a) = hero(30);
         let t = &loot.traits;
         assert_eq!(a.perks(t), Perks::default());
-        for x in t.traits.iter().filter(|x| x.ready()) {
+        for x in (t.traits.iter()).filter(|x| x.ready() && x.kind == Kind::Passive) {
             let mut last = Perks::default();
             for rank in 1..=x.max() {
                 a.traits = [(x.id.clone(), rank)].into();
@@ -875,5 +1114,57 @@ mod tests {
         low.rank.level = 3;
         low.settle_traits(&t);
         assert!(low.traits.is_empty());
+    }
+
+    fn learn(a: &mut Arsenal, t: &TraitTable, id: &str) {
+        while a.trait_rank(id) == 0 && !a.invest(t, at(t, id)) {
+            let line = &t.traits[at(t, id)].line;
+            let tier = t.traits[at(t, id)].tier;
+            let lower = t.traits.iter().position(|x| {
+                x.line == *line
+                    && x.tier < tier
+                    && x.kind == Kind::Passive
+                    && x.effect.as_deref() != Some("slots")
+                    && a.can_invest(t, x).is_ok()
+            });
+            assert!(a.invest(t, lower.unwrap()), "{id}");
+        }
+    }
+
+    #[test]
+    fn four_slots_hold_only_one_from_the_top_tier() {
+        let (loot, mut a) = hero(60);
+        let t = &loot.traits;
+        for id in ["blink", "rewind", "dash_run", "kamikaze", "pension"] {
+            learn(&mut a, t, id);
+        }
+        assert_eq!(a.actives, ["blink", "dash_run", "kamikaze", "pension"]);
+        assert!(a.toggle_active(t, at(t, "rewind")), "3티어끼리는 바꾼다");
+        assert_eq!(a.actives[0], "rewind");
+        assert_eq!(a.skills(t).len(), ACTIVES);
+        assert!(a.toggle_active(t, at(t, "kamikaze")));
+        assert_eq!(a.actives, ["rewind", "dash_run", "pension"]);
+        assert!(a.swap_actives(0, 2) && !a.swap_actives(0, 3));
+        assert_eq!(a.actives, ["pension", "dash_run", "rewind"]);
+        // 찍지 않은 것과 패시브는 담기지 않는다
+        assert!(!a.toggle_active(t, at(t, "hacking")));
+        let kept = a.clone();
+        a.settle_traits(t);
+        assert_eq!(a.actives, kept.actives);
+        a.respec(t);
+        assert!(a.actives.is_empty());
+    }
+
+    /// 모든 액티브가 표에 있고, 켜 두는 것은 대기가 더 길다.
+    #[test]
+    fn every_skill_is_in_the_table() {
+        let t = table().traits;
+        for s in SKILLS {
+            let own = t.traits.iter().find(|x| x.effect.as_deref() == Some(s.id));
+            let x = own.unwrap_or_else(|| panic!("{}", s.id));
+            assert_eq!(x.kind, Kind::Active);
+            let of = |name: &str| x.values.get(name).map_or(0.0, |v| v[0]);
+            assert!(of("wait") > of("seconds"), "{}", x.name);
+        }
     }
 }

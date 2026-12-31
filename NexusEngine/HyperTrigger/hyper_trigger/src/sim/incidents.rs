@@ -224,6 +224,7 @@ impl World {
             let mut e = Enemy::new(spec, self.fresh.len() + n);
             let lead = n == 0 && what.leader.is_some();
             e.set_level(level + if lead { what.raise } else { 0 });
+            e.harden(self.challenge.health, self.challenge.damage);
             if let Some(name) = what.leader.as_ref().filter(|_| lead) {
                 e.name.clone_from(name);
             }

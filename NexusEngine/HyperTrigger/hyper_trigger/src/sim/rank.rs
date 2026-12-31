@@ -4,6 +4,7 @@
 //! |---|---|
 //! | 플레이어 | 적을 쓰러뜨려 경험치를 얻는다. 레벨마다 모든 무기의 피해와 최대 체력이 5% 오른다 |
 //! | 적 | 플레이어를 따라 강해지지 않는다 — 거점마다 레벨이 정해져 있다 (`map.json` 의 `level`) |
+//! | 난이도 | 적의 체력·피해와 드랍 확률에 한 번 더 곱한다 ([`World::set_challenge`], 표는 `difficulty.rs`) |
 //! | 켜지는 곳 | 전리품이 있는 게임만 ([`World::rank`] 가 `Some`) |
 
 use super::{Enemy, World};
@@ -89,7 +90,41 @@ impl Rank {
     }
 }
 
+/// 난이도가 곱하는 값 — 적의 체력(실드도), 적이 주는 피해, 무기가 떨어질 확률.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct Challenge {
+    pub health: f32,
+    pub damage: f32,
+    pub drop: f32,
+}
+
+impl Default for Challenge {
+    fn default() -> Self {
+        Self {
+            health: 1.0,
+            damage: 1.0,
+            drop: 1.0,
+        }
+    }
+}
+
 impl Enemy {
+    /// 난이도를 입힌다. 남은 체력의 비율은 그대로다.
+    pub(super) fn harden(&mut self, health: f32, damage: f32) {
+        // 급이 밀리지 않게 레벨과 난이도를 뺀 체력에서 다시 셈한다
+        let base = self.base_health();
+        let left = self.health as f32 / self.max_health.max(1) as f32;
+        self.tough *= health;
+        self.max_health = (base as f32 * self.tough).round() as i32;
+        let now = (self.max_health as f32 * left).round() as i32;
+        self.health = now.max(i32::from(self.health > 0));
+        self.max_shield *= health;
+        self.shield *= health;
+        if self.damage > 0 {
+            self.damage = ((self.damage as f32 * damage).round() as u32).max(1);
+        }
+    }
+
     /// 지역 레벨을 입힌다 — 스폰할 때 한 번.
     pub(super) fn set_level(&mut self, level: u32) {
         self.level = level.clamp(1, MAX_LEVEL);
@@ -101,7 +136,7 @@ impl Enemy {
         self.damage = (self.damage as f32 * power(self.level)).round() as u32;
     }
 
-    /// 지역 레벨을 뺀 체력 — 적의 급(보스·센 적)과 경험치를 가른다.
+    /// 지역 레벨과 난이도를 뺀 체력 — 적의 급(보스·센 적)과 경험치를 가른다.
     #[must_use]
     pub fn base_health(&self) -> i32 {
         (self.max_health as f32 / self.tough).round() as i32
@@ -119,6 +154,15 @@ impl World {
     #[must_use]
     pub fn might(&self) -> f32 {
         self.rank.map_or(1.0, |r| power(r.level))
+    }
+
+    /// 난이도를 정한다 — 이미 있는 적에게도, 뒤에 나타날 적에게도.
+    pub fn set_challenge(&mut self, to: Challenge) {
+        let was = std::mem::replace(&mut self.challenge, to);
+        let (health, damage) = (to.health / was.health, to.damage / was.damage);
+        for e in self.enemies.iter_mut().chain(&mut self.fresh) {
+            e.harden(health, damage);
+        }
     }
 
     /// 저장된 레벨로 시작한다 (체력은 가득).
@@ -245,5 +289,56 @@ mod tests {
             "체력이 늘어도 보스가 되지 않는다"
         );
         assert_eq!((e.base_health(), e.damage), (150, 25));
+    }
+
+    const HARD: Challenge = Challenge {
+        health: 1.4,
+        damage: 1.5,
+        drop: 1.25,
+    };
+    const EASY: Challenge = Challenge {
+        health: 0.75,
+        damage: 0.6,
+        drop: 1.0,
+    };
+
+    #[test]
+    fn difficulty_changes_enemies_but_not_their_kind_or_worth() {
+        for by in [EASY, Challenge::default(), HARD] {
+            // 급이 갈리는 체력에서 어느 레벨이든 그대로다
+            for (base, level) in [80, 500]
+                .iter()
+                .flat_map(|b| (1..=30).map(move |l| (*b, l)))
+            {
+                let mut w = world(None);
+                let e = &mut w.enemies[0];
+                e.grow_for_test(base);
+                e.damage = 10;
+                e.set_level(level);
+                let (health, damage, xp) = (e.max_health(), e.damage, e.xp());
+                w.set_challenge(by);
+                let e = &w.enemies[0];
+                assert_eq!((e.base_health(), e.boss()), (base, base == 500), "{level}");
+                assert_eq!(e.xp(), xp);
+                assert!((e.max_health() as f32 - health as f32 * by.health).abs() <= 1.3);
+                assert!((e.damage as f32 - damage as f32 * by.damage).abs() <= 0.51);
+                assert_eq!(e.health, e.max_health());
+            }
+        }
+    }
+
+    #[test]
+    fn changing_the_difficulty_keeps_the_share_of_health_left() {
+        let mut w = world(None);
+        w.enemies[0].grow_for_test(200);
+        w.enemies[0].health = 100;
+        w.set_challenge(HARD);
+        assert_eq!((w.enemies[0].health, w.enemies[0].max_health()), (140, 280));
+        w.set_challenge(Challenge::default());
+        assert_eq!((w.enemies[0].health, w.enemies[0].max_health()), (100, 200));
+        // 쓰러진 적은 살아나지 않는다
+        w.enemies[0].health = 0;
+        w.set_challenge(HARD);
+        assert_eq!(w.enemies[0].health, 0);
     }
 }

@@ -14,10 +14,15 @@
 //! 물리 엔진(Rapier 등)을 쓰지 않은 이유: 지금 지형이 상자뿐이라 축별 밀어내기로 충분하고, 결정적이다.
 //! 경사면·메쉬 지형이 들어오면 그때 바꾼다.
 
+pub mod actives;
 mod agility;
+pub mod bleed;
 pub mod body;
+pub mod bosses;
+pub mod cues;
 pub mod element;
 mod firepower;
+pub mod gadgets;
 pub mod gear;
 pub mod hang;
 pub mod helper;
@@ -34,6 +39,7 @@ mod shots;
 pub mod sound;
 pub mod stance;
 pub mod tactics;
+pub mod tools;
 
 pub use shots::{Impact, ImpactKind, JOIN_TIME, MARK_LIFE, Mark, Projectile};
 pub use sound::{EnemyFireKind, SoundEvent};
@@ -238,6 +244,11 @@ pub struct Controls {
     pub dodge: bool,
     /// 그래플 걸기/풀기 (눌린 tick 에 true).
     pub grapple: bool,
+    /// 고른 액티브 쓰기 (눌린 tick 에 true)와 고르기 (누르고 있는 동안) — `sim/actives.rs`.
+    pub skill: bool,
+    pub pick_skill: bool,
+    /// 도구 (누르고 있는 동안) — 짧게 눌렀다 떼면 쓰고, 길게 누르면 바꾼다 (`sim/tools.rs`).
+    pub tool: bool,
     /// 앉기 (누르고 있는 동안) — 달리다 누르면 슬라이딩, 매달려 있으면 놓기.
     pub crouch: bool,
 }
@@ -469,6 +480,8 @@ pub struct Enemy {
     pub organic: bool,
     /// 상태이상 (`sim/element.rs`).
     pub afflict: element::Afflict,
+    /// 보스전의 단계와 공격 (`sim/bosses.rs`).
+    fight: bosses::Fight,
     /// 머리가 시작되는 높이 (키의 비율).
     head_from: f32,
     pub height: f32,
@@ -540,6 +553,7 @@ impl Enemy {
             max_shield: e.shield as f32,
             organic: e.organic,
             afflict: element::Afflict::default(),
+            fight: bosses::Fight::default(),
             head_from: 0.82,
             height: e.height,
             color: e.color,
@@ -716,6 +730,8 @@ pub struct World {
     pub gear: Vec<Gear>,
     /// 플레이어 레벨 — 없는 게임이면 `None`.
     pub rank: Option<rank::Rank>,
+    /// 난이도 — [`World::set_challenge`] 로 정한다.
+    challenge: rank::Challenge,
     /// 마지막으로 레벨이 오른 시각.
     ranked_at: Option<f32>,
     /// 찍은 특성 (`sim/perks.rs`) 과 싸우는 동안 변하는 것, 특성을 더하기 전의 이동 능력.
@@ -725,8 +741,19 @@ pub struct World {
     forge: firepower::Forge,
     /// 기동전 특전의 것 (`sim/agility.rs`).
     agility: agility::Agility,
+    /// 장착한 액티브 (`sim/actives.rs`).
+    actives: actives::Actives,
     /// 「드론 어시스트」 를 다시 할 수 있는 시각 (`sim/tactics.rs`).
     assist_ready: f32,
+    /// 「성과급」 의 보너스 탄.
+    bonus: tactics::Bonus,
+    /// 도구와 잡동사니 — `tools.rs`.
+    kit: tools::Kit,
+    links: gadgets::Links,
+    rush: bleed::Rush,
+    cues: cues::Cues,
+    /// 보스의 단계와 공격 — [`World::set_bosses`].
+    bosses: Arc<bosses::BossTable>,
     /// 소모품 — `items.rs`.
     aid: items::Aid,
     /// 전투 비서 — `helper.rs`.
@@ -878,6 +905,7 @@ impl World {
             found: Vec::new(),
             gear: vec![Gear::default(); spec.weapons.len()],
             rank: None,
+            challenge: rank::Challenge::default(),
             ranked_at: None,
             trigs: Vec::new(),
             volley: 0,
@@ -900,7 +928,14 @@ impl World {
             edge: perks::Edge::default(),
             forge: firepower::Forge::default(),
             agility: agility::Agility::default(),
+            actives: actives::Actives::default(),
             assist_ready: 0.0,
+            bonus: tactics::Bonus::default(),
+            kit: tools::Kit::default(),
+            links: gadgets::Links::default(),
+            rush: bleed::Rush::default(),
+            cues: cues::Cues::default(),
+            bosses: Arc::default(),
             aid: items::Aid::default(),
             helper: None,
             base_moves: spec.player.moves.clone(),
@@ -1028,12 +1063,17 @@ impl World {
             controls.aim = false;
             controls.reload = false;
             controls.grapple = false;
+            controls.skill = false;
+            controls.pick_skill = false;
         }
         self.hold_ground(&mut controls);
+        self.step_skills(dt, &controls);
+        self.step_tools(dt, &controls);
         if self.third_person() {
             self.step_calm(dt, &controls);
         } else {
             self.step_player(dt, &controls);
+            self.step_rush(dt);
         }
         self.step_place();
         self.step_body(dt);
@@ -1041,6 +1081,8 @@ impl World {
         self.step_items(dt);
         self.step_shield(dt);
         self.step_firepower(dt);
+        self.step_support();
+        self.step_shoves(dt);
         if self.state != State::Playing {
             return;
         }
@@ -1124,6 +1166,7 @@ impl World {
         }
         self.step_stance(dt, &c);
         let reeling = self.reeling();
+        let hurry = (1.0 + self.boost().pace).max(0.1);
         let p = &mut self.player;
         // 걷기 — 땅에서는 바로 그 속도, 공중에서는 조금씩만 바꾼다
         let (sy, cy) = p.yaw.sin_cos();
@@ -1173,7 +1216,7 @@ impl World {
         if raised {
             self.sounds.push((SoundEvent::AimIn, None));
         }
-        let speed = p.speed + (m.sprint_speed.max(p.speed) - p.speed) * p.sprint;
+        let speed = (p.speed + (m.sprint_speed.max(p.speed) - p.speed) * p.sprint) * hurry;
         let wish = (fwd * walk.x + left * walk.y) * speed * (1.0 - 0.45 * p.aim) * p.low_pace();
 
         // 회피 — 누르는 방향(없으면 뒤로)으로 짧게 미끄러진다. 그동안 적 탄을 피한다
@@ -1290,6 +1333,7 @@ impl World {
 
         if dodged {
             self.dodged(DODGE_TIME);
+            self.cue(cues::Cue::Dash, [1.0; 3]);
             self.sound(SoundEvent::Dodge);
         }
         if let Some(ev) = grapple_sfx {
@@ -1421,6 +1465,7 @@ impl World {
 
         // 쏘기
         let frenzied = self.frenzied() || self.supplied();
+        let quick = 1.0 + self.boost().rate;
         let p = &mut self.player;
         p.cooldown = (p.cooldown - dt).max(0.0);
         let loaded = magazine == 0 || p.ammo.get(p.weapon).is_some_and(|&a| a > 0);
@@ -1431,7 +1476,7 @@ impl World {
             && p.health > 0
             && let Some(w) = self.weapons.get(p.weapon).cloned()
         {
-            p.cooldown = 1.0 / w.fire_rate;
+            p.cooldown = 1.0 / (w.fire_rate * quick);
             p.muzzle = 0.05;
             p.recoil = 1.0;
             p.fired_at = now;
@@ -1459,7 +1504,7 @@ impl World {
             w.spread_deg *= sway;
             self.fire_player(&w, last, breath.unwrap_or(1.0));
             // 반동은 쏜 다음에 — 첫 발은 조준한 곳으로 간다
-            let kick = recoil_kick(&w) * w.tune.recoil * sway * self.heat(w.fire_rate);
+            let kick = recoil_kick(&w) * w.tune.recoil * sway * self.heat(w.fire_rate * quick);
             let p = &mut self.player;
             p.kick = (p.kick + kick * (1.0 - 0.5 * p.aim)).min(0.2);
         }
@@ -1535,7 +1580,7 @@ impl World {
         } else {
             0.15
         };
-        if next_f32(&mut self.rng) >= chance {
+        if next_f32(&mut self.rng) >= chance * self.challenge.drop {
             return;
         }
         let floor = if boss { Rarity::Rare } else { Rarity::Common };
@@ -1717,6 +1762,10 @@ impl World {
             if self.sleeps(i, dist) {
                 continue;
             }
+            if self.enemies[i].turned(self.time) {
+                self.step_turned(i, dt);
+                continue;
+            }
             // 습격대와 포탑에 맞은 적은 모듈을 노린다
             let goal = self.quarry(i);
             let post = match goal {
@@ -1774,6 +1823,11 @@ impl World {
                 self.choose_strafe(i, dist);
             }
 
+            // 보스 — 예고와 공격을 하는 동안은 걷지도 쏘지도 않는다
+            let busy = self.step_boss(i, dt, prey, dist);
+            if self.state != State::Playing {
+                return;
+            }
             let now = self.time;
             let wounds = self.perks.wounds;
             let e = &mut self.enemies[i];
@@ -1782,7 +1836,7 @@ impl World {
             if pace <= 0.0 {
                 e.strafe = 0.0;
             }
-            let speed = e.speed * pace;
+            let speed = if busy { 0.0 } else { e.speed * pace };
             let to_player = prey - e.pos;
             let flat = Vec2::new(to_player.x, to_player.y);
             if e.flash > 0.0 {
@@ -1849,6 +1903,12 @@ impl World {
                 delta.x = side.x;
                 delta.y = side.y;
             }
+            let bound = e.bound(now);
+            if bound {
+                delta.x = 0.0;
+                delta.y = 0.0;
+                e.strafe = 0.0;
+            }
             e.vel_z -= GRAVITY * dt;
             let half = e.half();
             let height = e.height;
@@ -1867,7 +1927,7 @@ impl World {
             let gone = (moved.pos - e.pos).truncate().length();
             e.moving = gone > 1e-4;
             // 가려는데 제자리면 막힌 것이다 — 한동안 길 지도를 따른다
-            if (chase || back.is_some()) && gone < speed * dt * 0.3 {
+            if (chase || back.is_some()) && !bound && gone < speed * dt * 0.3 {
                 e.stuck += dt;
                 if e.stuck > 0.3 {
                     e.stuck = 0.0;
@@ -1902,6 +1962,7 @@ impl World {
             // 쏘기
             e.cooldown -= dt * pace;
             if e.alert
+                && !busy
                 && pace > 0.0
                 && e.sees_player
                 && dist <= e.attack_range

@@ -6,12 +6,14 @@
 use crate::game_ui::{card, image, picture};
 use crate::loot::{Arsenal, BASE_SLOTS, Item, LootTable, STASH_MAX};
 use crate::parts::{FUSE, MAX_TIER, PRESETS, Part, PartSlot};
+use crate::sim::tools;
 use crate::spec::{Element, Rarity, WeaponSpec};
 use crate::traits::SLOTS_MAX;
 use nexus_ui::{Row, UiEvent, Value, ValueMap};
 
 /// 이 화면들이 열려 있을 때만 값을 채운다.
-pub const SCREENS: [&str; 12] = [
+pub const SCREENS: [&str; 13] = [
+    "tools",
     "new_game",
     "map",
     "inventory",
@@ -61,8 +63,13 @@ pub enum Act {
     Respec,
     /// 특성 화면에서 펼칠 계열 (0 부터).
     TraitLine(usize),
+    /// 액티브 칸 (0 부터) — 둘을 이어 누르면 차례를 바꾼다.
+    ActiveSlot(usize),
     /// 전투 비서의 속성을 다음 것으로.
     HelperElement,
+    /// 도구 — `TOOLS` 의 몇째(0 부터)의 종류, 그리고 속성을 다음 것으로.
+    ToolMode(usize),
+    ToolElement,
     /// 함선 — 자리·모듈·워프 지원기는 0 부터.
     Pad(usize),
     Module(usize),
@@ -115,7 +122,10 @@ impl Act {
             "invest_trait" => Self::Invest(usize::try_from(int()?).ok()?),
             "respec_traits" => Self::Respec,
             "select_trait_line" => Self::TraitLine(index()?),
+            "select_active" => Self::ActiveSlot(index()?),
             "cycle_helper_element" => Self::HelperElement,
+            "cycle_tool" => Self::ToolMode(index()?),
+            "cycle_tool_element" => Self::ToolElement,
             "select_pad" => Self::Pad(index()?),
             "select_module" => Self::Module(index()?),
             "place_module" => Self::PlaceModule,
@@ -153,11 +163,16 @@ pub struct Armory {
     pub preset: Option<usize>,
     /// 특성 화면에서 펼친 계열.
     pub trait_line: usize,
+    /// 차례를 바꾸려고 고른 액티브 칸.
+    pub active: Option<usize>,
     pub nest: crate::nest::View,
     /// 출격 화면에서 고른 지역.
     pub mission: Option<usize>,
     /// 새 게임 화면에서 고른 무기 — `LootTable::bodies` 의 번호, 고른 차례.
     pub starters: Vec<usize>,
+    /// 고를 수 있는 난이도와 새 게임 화면에서 고른 것.
+    pub difficulties: crate::difficulty::Difficulties,
+    pub difficulty: usize,
     /// 이어 할 수 있는 저장이 있다.
     pub saved: bool,
 }
@@ -283,6 +298,43 @@ impl Armory {
         m.set("new_game_saved", Value::Bool(self.saved));
     }
 
+    /// 도구 화면 — 찍지 않은 도구도 보이되 고를 수 없다.
+    fn fill_tools(m: &mut ValueMap, a: &Arsenal, table: &LootTable) {
+        let mine = a.tools(&table.traits);
+        let rows = tools::TOOLS.iter().enumerate().map(|(i, t)| {
+            let own = mine.iter().find(|l| l.tool.id == t.id);
+            let mode = &t.modes[own.map_or(0, |l| l.mode)];
+            let known = |x: &&crate::traits::Trait| x.effect.as_deref() == Some(t.id);
+            let name = table.traits.traits.iter().find(known);
+            row([
+                ("id", int(i + 1)),
+                ("name", text(name.map_or(t.id, |x| &x.name))),
+                ("mode", text(if own.is_some() { mode.label } else { "" })),
+                (
+                    "text",
+                    text(if own.is_some() {
+                        mode.text
+                    } else {
+                        "특성에서 찍으면 쓸 수 있습니다"
+                    }),
+                ),
+                ("on", Value::Bool(own.is_some())),
+            ])
+        });
+        m.set_list("tools", rows.collect());
+        m.set("tools_on", Value::Bool(!mine.is_empty()));
+        m.set(
+            "tool_element_label",
+            text(tools::element_label(a.tool_element)),
+        );
+        let note = if a.perks(&table.traits).blueprints {
+            "도구를 누르면 종류가 바뀝니다"
+        } else {
+            "「개조 도면」을 찍으면 종류를 바꿀 수 있습니다"
+        };
+        m.set("tools_note", text(note));
+    }
+
     /// 고르기만 하는 것들. 가진 것을 바꾸는 것은 `app.rs` 가 한다.
     pub fn browse(&mut self, act: Act, a: &mut Arsenal, table: &LootTable) {
         match act {
@@ -335,11 +387,13 @@ impl Armory {
         let is_held = |i: &Item| a.equipped.iter().any(|e| e.uid == i.uid);
         self.fill_stash(m, a, table, held);
         self.fill_starters(m, table);
+        self.difficulties.fill(m, self.difficulty, &a.difficulty);
+        Self::fill_tools(m, a, table);
         // 비서의 속성 — 쓰는 특전을 찍었을 때만 고른다
         let perks = a.perks(&table.traits);
         m.set(
             "helper_element_on",
-            Value::Bool(perks.rounds > 0.0 || perks.aid.0 > 0.0),
+            Value::Bool(perks.rounds > 0.0 || perks.aid.0 > 0.0 || a.trait_rank("focus") > 0),
         );
         m.set(
             "helper_element_label",

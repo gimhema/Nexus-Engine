@@ -212,9 +212,20 @@ pub struct Arsenal {
     /// 찍은 특성 — id → 단계 (`traits.rs`).
     #[serde(default)]
     pub traits: BTreeMap<String, u32>,
+    /// 담은 액티브 — 칸 차례, id (`traits.rs`).
+    #[serde(default)]
+    pub actives: Vec<String>,
     /// 전투 비서가 쌓을 속성 — 없으면 불 (`sim/tactics.rs`).
     #[serde(default)]
     pub helper_element: Option<Element>,
+    /// 도구의 속성과 고른 종류 — 도구 → 종류의 id (`sim/tools.rs`).
+    #[serde(default)]
+    pub tool_element: Option<Element>,
+    #[serde(default)]
+    pub tool_modes: BTreeMap<String, String>,
+    /// 난이도의 id — 비었으면 표의 기본 (`difficulty.rs`).
+    #[serde(default)]
+    pub difficulty: String,
     /// 함선 — 자원·모듈·배치 (`nest.rs`).
     #[serde(default)]
     pub nest: crate::nest::Nest,
@@ -252,7 +263,11 @@ impl Arsenal {
             materials: 0,
             progress: crate::progress::Progress::default(),
             traits: BTreeMap::new(),
+            actives: Vec::new(),
             helper_element: None,
+            tool_element: None,
+            tool_modes: BTreeMap::new(),
+            difficulty: String::new(),
             nest: crate::nest::Nest::default(),
             presets: Vec::new(),
             next_uid: 1,

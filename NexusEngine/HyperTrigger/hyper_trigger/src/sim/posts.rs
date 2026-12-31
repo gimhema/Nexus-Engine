@@ -5,6 +5,7 @@
 //! | 표적 | 습격대는 정한 모듈로 간다. 플레이어가 쏘거나 가까이 오면 한동안 플레이어를 노린다. 포탑에 맞은 적은 그 포탑을 노린다 |
 //! | 피해 | 적의 총·투사체·폭발·근접이 모두 듣는다. 플레이어의 탄은 듣지 않는다 |
 //! | 회복 | 한동안 맞지 않으면 저절로 찬다. 다 닳으면 **고장** — 자원을 들여 고쳐야 한다 (`nest.rs`) |
+//! | 설치물 | 내가 세운 간이포탑과 트랩도 같은 목록에 선다 ([`Post::gadget`], `sim/tools.rs`). 습격대는 노리지 않고, 부서지면 사라진다 |
 //! | 습격 | 플레이어가 그 맵에 있을 때만. 가까운 거점보다 한 레벨 낮다. 다 쓰러뜨리면 끝난다 |
 
 use nexus_core::{Vec2, Vec3};
@@ -12,6 +13,7 @@ use nexus_core::{Vec2, Vec3};
 use super::element::{Hit, Source};
 use super::paths::Goal;
 use super::shots::ImpactKind;
+use super::tools::{Gadget, MINI_EYE};
 use super::{Aabb, Enemy, SoundEvent, TRACER_LIFE, Tracer, World, next_f32, place};
 use crate::spec::EnemySpec;
 
@@ -45,6 +47,8 @@ pub enum PostKind {
     Harvester,
     Warp,
     Turret,
+    /// 도구로 세운 것 — `sim/tools.rs`.
+    Gadget,
 }
 
 /// 포탑이 겨누는 것.
@@ -75,6 +79,8 @@ pub struct Post {
     pub deployed_at: f32,
     alarm_at: f32,
     pub turret: Turret,
+    /// 도구로 세운 것의 성질.
+    pub gadget: Option<Gadget>,
 }
 
 impl Post {
@@ -96,6 +102,7 @@ impl Post {
                 fired_at: f32::NEG_INFINITY,
                 ..Turret::default()
             },
+            gadget: None,
         }
     }
 
@@ -106,7 +113,8 @@ impl Post {
 
     #[must_use]
     pub fn muzzle(&self) -> Vec3 {
-        self.pos + Vec3::Z * TURRET_EYE
+        let eye = if self.mine() { MINI_EYE } else { TURRET_EYE };
+        self.pos + Vec3::Z * eye
     }
 }
 
@@ -147,6 +155,9 @@ impl World {
     #[must_use]
     pub fn post_box(&self, k: usize) -> Aabb {
         let p = &self.posts[k];
+        if let Some(b) = p.gadget_box() {
+            return b;
+        }
         let prop = self
             .props
             .iter()
@@ -179,6 +190,8 @@ impl World {
                 p.health = 0.0;
             }
         }
+        // 세워 둔 설치물은 그대로
+        posts.extend(self.posts.drain(..).filter(Post::mine));
         self.posts = posts;
     }
 
@@ -203,7 +216,7 @@ impl World {
     pub fn alarm(&self) -> Option<&Post> {
         self.posts
             .iter()
-            .filter(|p| !p.broken && self.time - p.hit_at < ALARM_SHOW)
+            .filter(|p| !p.broken && !p.mine() && self.time - p.hit_at < ALARM_SHOW)
             .max_by(|a, b| a.hit_at.total_cmp(&b.hit_at))
     }
 
@@ -219,7 +232,7 @@ impl World {
             // 노리던 것이 고장 났다 — 습격대는 가까운 다른 모듈로
             let near = |p: &super::posts::Post| p.pos.distance(e.pos);
             (0..self.posts.len())
-                .filter(|k| e.raider && !self.posts[*k].broken)
+                .filter(|k| e.raider && !self.posts[*k].broken && !self.posts[*k].mine())
                 .min_by(|a, b| near(&self.posts[*a]).total_cmp(&near(&self.posts[*b])))
         });
         self.enemies[i].mark = k.map(|k| self.posts[k].id.clone());
@@ -240,7 +253,8 @@ impl World {
         p.health -= damage;
         p.hit_at = now;
         let (at, name, down) = (p.pos + Vec3::Z, p.name.clone(), p.health <= 0.0);
-        let ring = now - p.alarm_at > ALARM_GAP;
+        let mine = p.mine();
+        let ring = now - p.alarm_at > ALARM_GAP && !mine;
         if ring || down {
             p.alarm_at = now;
         }
@@ -248,8 +262,13 @@ impl World {
             p.health = 0.0;
             p.broken = true;
             let id = p.id.clone();
-            self.broke.push(id);
-            self.say(format!("{name} 고장"));
+            if mine {
+                self.say(format!("{name} 파괴됨"));
+                self.salvage(k);
+            } else {
+                self.broke.push(id);
+                self.say(format!("{name} 고장"));
+            }
             self.add_impact(at, Vec3::Z, ImpactKind::Blast(2.0));
             self.sound_at(SoundEvent::Nest("module_broken"), at);
         } else {
@@ -274,13 +293,18 @@ impl World {
         let now = self.time;
         self.packing.retain(|p| now - p.at < DEPLOY_TIME);
         for p in &mut self.posts {
-            if !p.broken && now - p.hit_at > MEND_AFTER {
+            if !p.broken && !p.mine() && now - p.hit_at > MEND_AFTER {
                 p.health = (p.health + p.max * MEND * dt).min(p.max);
             }
         }
         for k in 0..self.posts.len() {
-            if self.posts[k].kind == PostKind::Turret
-                && !self.posts[k].broken
+            let p = &self.posts[k];
+            if p.broken {
+                continue;
+            }
+            if p.gadget.is_some_and(|g| g.device.trap()) {
+                self.step_trap(k);
+            } else if matches!(p.kind, PostKind::Turret | PostKind::Gadget)
                 && now - self.posts[k].deployed_at >= DEPLOY_TIME
             {
                 self.step_turret(k, dt);
@@ -291,6 +315,10 @@ impl World {
 
     fn step_turret(&mut self, k: usize, dt: f32) {
         let from = self.posts[k].muzzle();
+        let arms = self.posts[k].gadget.map(|g| g.device.arms());
+        let (range, rate) = arms
+            .as_ref()
+            .map_or((TURRET_RANGE, TURRET_RATE), |a| (a.range, a.rate));
         let t = &mut self.posts[k].turret;
         t.cooldown -= dt;
         t.look -= dt;
@@ -300,9 +328,9 @@ impl World {
                 .enemies
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.alive())
+                .filter(|(_, e)| e.alive() && !e.turned(self.time))
                 .map(|(i, e)| (e.pos.distance(from), i))
-                .filter(|(d, _)| *d <= TURRET_RANGE)
+                .filter(|(d, _)| *d <= range)
                 .collect();
             near.sort_by(|a, b| a.0.total_cmp(&b.0));
             let seen = near
@@ -334,8 +362,12 @@ impl World {
         if off.abs() > 0.2 || t.cooldown > 0.0 {
             return;
         }
-        self.posts[k].turret.cooldown = 1.0 / TURRET_RATE;
+        self.posts[k].turret.cooldown = 1.0 / rate;
         self.posts[k].turret.fired_at = self.time;
+        if arms.is_some() {
+            self.gadget_shot(k, i);
+            return;
+        }
         let hit = next_f32(&mut self.rng) < TURRET_HIT;
         let miss = Vec3::new(
             next_f32(&mut self.rng) - 0.5,
@@ -374,7 +406,7 @@ impl World {
         let d = to - from;
         let own = self.post_box(k);
         // 제 상자 밖으로 나간 데서부터 본다
-        let start = if own.max.z > from.z {
+        let start = if own.max.z > from.z && !self.posts[k].mine() {
             from + d.normalize_or(Vec3::X) * 1.4
         } else {
             from
@@ -390,7 +422,7 @@ impl World {
             return;
         }
         let targets: Vec<usize> = (0..self.posts.len())
-            .filter(|k| !self.posts[*k].broken)
+            .filter(|k| !self.posts[*k].broken && !self.posts[*k].mine())
             .collect();
         if self.raid.on {
             let far = |e: &Enemy| e.pos.distance(self.player.pos) > place::SLEEP_RANGE;
@@ -467,6 +499,7 @@ impl World {
             });
             let mut e = Enemy::new(spec, self.fresh.len() + n);
             e.set_level(level);
+            e.harden(self.challenge.health, self.challenge.damage);
             e.pos = at;
             e.prev_pos = at;
             e.alert = true;

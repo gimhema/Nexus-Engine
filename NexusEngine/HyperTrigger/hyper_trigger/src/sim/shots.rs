@@ -10,6 +10,7 @@
 
 use super::element::{Hit, Source};
 use super::gear::Gun;
+use super::tools::Bomb;
 use super::{Aabb, GRAVITY, PLAYER_HALF, State, TRACER_LIFE, Tracer, World, next_u64};
 use crate::spec::{ShotSpec, WeaponSpec};
 use nexus_core::Vec3;
@@ -49,6 +50,8 @@ pub struct Projectile {
     pub(super) owner: Option<usize>,
     /// 플레이어의 탄이면 쏜 무기.
     pub(super) gun: Option<Gun>,
+    /// 던진 수류탄이나 포탑의 유탄이면 그 성질 (`sim/tools.rs`).
+    pub(super) bomb: Option<Bomb>,
     /// 이미 뚫고 지나온 적.
     passed: Vec<usize>,
 }
@@ -62,6 +65,10 @@ pub enum ImpactKind {
     Enemy,
     /// 적의 머리 — 더 크고 흰 불똥.
     Crit,
+    /// 요격 — 적의 투사체가 지워졌다. 그림이 없으면 `Enemy` 와 같다.
+    Intercept,
+    /// 속박 트랩이 묶는 순간 (반경 m). 그림이 없으면 `Emp` 와 같다.
+    Bind(f32),
     /// 폭발 (반경 m).
     Blast(f32),
     /// 전자전 자기장 · 방사능 (반경 m).
@@ -77,9 +84,9 @@ impl ImpactKind {
     pub fn life(self) -> f32 {
         match self {
             Self::Wall => 0.35,
-            Self::Enemy | Self::Crit => 0.3,
+            Self::Enemy | Self::Crit | Self::Intercept => 0.3,
             Self::Blast(_) => 0.6,
-            Self::Emp(_) | Self::Radiation(_) | Self::Quake(_) => 0.75,
+            Self::Emp(_) | Self::Radiation(_) | Self::Quake(_) | Self::Bind(_) => 0.75,
         }
     }
 }
@@ -133,7 +140,7 @@ impl Aabb {
     }
 }
 
-fn keep_newest<T>(list: &mut Vec<T>, max: usize) {
+pub(super) fn keep_newest<T>(list: &mut Vec<T>, max: usize) {
     if list.len() > max {
         list.drain(..list.len() - max);
     }
@@ -170,6 +177,7 @@ impl World {
             bounces: shot.bounces,
             owner,
             gun,
+            bomb: None,
             passed: Vec::new(),
         });
         keep_newest(&mut self.projectiles, MAX_PROJECTILES);
@@ -303,6 +311,9 @@ impl World {
         let mut flying = std::mem::take(&mut self.projectiles);
         flying.retain_mut(|p| self.state == State::Playing && self.fly(p, dt));
         self.sweep(&mut flying);
+        // 나는 동안 새로 나온 것 — 갈라진 수류탄
+        flying.append(&mut self.projectiles);
+        keep_newest(&mut flying, MAX_PROJECTILES);
         self.projectiles = flying;
     }
 
@@ -313,7 +324,18 @@ impl World {
         p.vel.z -= GRAVITY * p.shot.gravity * dt;
         let step = (p.vel.length() * dt).min(p.left);
         let dir = p.vel.normalize_or(Vec3::NEG_Z);
-        let wall = self.wall_on(p.pos, dir, step);
+        let mut wall = self.wall_on(p.pos, dir, step);
+        if p.owner.is_some() {
+            // 설치물은 길을 막지 않으므로 적의 탄만 따로 본다
+            for q in self.posts.iter().filter(|q| !q.broken) {
+                if let Some(b) = q.gadget_box()
+                    && let Some(t) = b.ray(p.pos, dir).filter(|t| *t <= step)
+                    && wall.is_none_or(|w| t < w.0)
+                {
+                    wall = Some((t, -dir));
+                }
+            }
+        }
         let reach = wall.map_or(step, |w| w.0);
         // 몸 — 탄 굵기만큼 넉넉하게
         let body = |b: Aabb| b.grown(p.shot.size).ray(p.pos, dir).filter(|t| *t <= reach);
@@ -387,6 +409,7 @@ impl World {
                 Some(g) => self.bounce_dir(g, p.pos, dir, normal, &p.passed),
                 None => dir - normal * (2.0 * dir.dot(normal)),
             } * speed;
+            self.bomb_bounced(p, normal);
             return true;
         }
         p.pos += dir * step;
@@ -404,6 +427,9 @@ impl World {
 
     /// 탄이 닿았다. `direct` = 바로 맞은 적 (적 탄이면 값과 상관없이 플레이어).
     fn land(&mut self, p: &mut Projectile, at: Vec3, normal: Vec3, direct: Option<usize>) {
+        if self.bomb_landed(p, at, normal, direct) {
+            return;
+        }
         if p.shot.blast_radius > 0.0 {
             self.explode(p, at + normal * 0.05, normal, direct);
             if let (Some(g), Some(i), None) = (p.gun.as_mut(), direct, p.owner) {
@@ -444,7 +470,13 @@ impl World {
         }
     }
 
-    fn explode(&mut self, p: &Projectile, at: Vec3, normal: Vec3, direct: Option<usize>) {
+    pub(super) fn explode(
+        &mut self,
+        p: &Projectile,
+        at: Vec3,
+        normal: Vec3,
+        direct: Option<usize>,
+    ) {
         let mine = p.owner.is_none();
         let grow = if mine { 1.0 + self.perks.blast } else { 1.0 };
         let radius = p.shot.blast_radius * grow;
@@ -472,10 +504,12 @@ impl World {
                 }
                 if let Some(k) = power(self, self.enemies[i].bounds(), direct == Some(i)) {
                     self.strike(i, p.hit((p.damage as f32 * k).round(), at, false));
-                    self.blast_hit(i);
+                    self.blast_hit(i, at);
+                    self.douse(i, p.bomb);
                     self.player.hit_marker = 0.12;
                 }
             }
+            self.bomb_burst(p, at, normal);
         }
         // 모듈 — 적의 폭발만. 겉면이 막는 상자라 시야는 보지 않는다
         if p.owner.is_some() {
@@ -515,6 +549,28 @@ impl World {
         }
     }
 
+    /// `owner` 번 적이 `at` 을 터뜨린다.
+    pub(super) fn enemy_blast(&mut self, owner: usize, at: Vec3, radius: f32, damage: u32) {
+        let mut shot = self.enemies[owner].shot.clone();
+        shot.blast_radius = radius;
+        let p = Projectile {
+            pos: at,
+            prev_pos: at,
+            vel: Vec3::ZERO,
+            shot,
+            age: 0.0,
+            offset: Vec3::ZERO,
+            damage: damage as i32,
+            left: 0.0,
+            bounces: 0,
+            owner: Some(owner),
+            gun: None,
+            bomb: None,
+            passed: Vec::new(),
+        };
+        self.explode(&p, at, Vec3::Z, None);
+    }
+
     /// 쓰러졌다 — 판이 끝난다.
     pub(super) fn fall(&mut self, line: String) {
         self.player.health = 0;
@@ -535,6 +591,7 @@ impl World {
         }
         let damage = (damage as f32 * self.frailty() * self.sheltered()).round() as i32;
         let whole = damage;
+        let damage = self.cushion(damage, by.is_some());
         let damage = self.absorb(damage);
         let p = &mut self.player;
         let weight = whole.max(0) as f32 / p.max_health.max(1) as f32;

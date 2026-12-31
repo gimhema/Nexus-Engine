@@ -7,6 +7,10 @@
 //! | 내 탄이 맞음 | [`World::crit_chance`] · [`World::crit_power`] | 치명타 확률, 진짜 쎄게 때린다 |
 //! | 내가 준 피해 | [`cull`] | 처형 |
 //! | 공중에서 속도가 바뀜 | [`Coast::keep`] | 관성 |
+//! | 센 적의 약점을 맞힘 | [`World::found_weakness`] · [`World::sharp`] | 약점 발견 |
+//! | 움직임 · 쏘기 | [`World::count_steps`] · [`World::spend_steps`] | 적립식 발걸음 |
+//! | 적의 머리 위로 떨어짐 | [`World::step_stomp`] | 밟고 가기 |
+//! | 그래플에서 놓임 | [`World::posing`] | 폼잡기 |
 //! | 갈고리가 적에게 걸림 | [`World::hooked`] · [`World::step_hook`] | 갈고리 사냥 |
 //!
 //! 치명타는 약점(머리) 명중과 같다 — 확률은 몸에 맞은 탄을 약점 명중으로 친다.
@@ -15,14 +19,17 @@
 use super::{DODGE_TIME, Enemy, World, move_body};
 use nexus_core::{Vec2, Vec3};
 
-/// 이만큼 튼튼하거나 방패를 들었으면 끌려오지 않는다 (레벨을 뺀 체력).
-const BIG_HEALTH: i32 = 80;
 /// 작은 적을 끌어오는 빠르기 (m/s), 놓는 거리 (m), 가장 오래 끄는 시간 (초).
 const REEL_SPEED: f32 = 20.0;
 const REEL_STOP: f32 = 2.2;
 const REEL_TIME: f32 = 2.5;
 /// 큰 적의 약점을 다시 열 수 있을 때까지 (초).
 const BARE_WAIT: f32 = 8.0;
+/// 「밟고 가기」 — 뛰어오르는 세기 (점프의 배)와 같은 적을 다시 기절시킬 수 있을 때까지 (초).
+const STOMP_JUMP: f32 = 1.1;
+const STOMP_WAIT: f32 = 3.0;
+/// 「약점 발견」 — 약점을 표시하는 거리 (m).
+const WEAK_SIGHT: f32 = 60.0;
 
 /// 싸우는 동안 변하는 것 — 시각은 월드 시간.
 #[derive(Clone, Debug, Default)]
@@ -34,6 +41,14 @@ pub(super) struct Agility {
     pub(super) coast: Coast,
     hook: Option<Hook>,
     bare_ready: f32,
+    /// 「약점 발견」 이 끝나는 시각.
+    sharp_until: f32,
+    /// 쌓인 걸음 (m).
+    steps: f32,
+    /// 마지막으로 밟은 적과 다시 기절시킬 수 있는 시각.
+    stomped: Option<(usize, f32)>,
+    /// 마지막으로 그래플에 끌려가던 시각.
+    towed_at: Option<f32>,
 }
 
 /// 「관성」 — 그래플에 끌려간 뒤 땅을 밟을 때까지.
@@ -75,17 +90,28 @@ impl World {
         self.player.dodge > 0.0 || self.time < self.agility.evade_until
     }
 
-    /// 회피를 시작했다 ([`World::dodged`]).
-    pub(super) fn begin_evade(&mut self) {
-        self.agility.evade_until = self.time + DODGE_TIME + self.perks.evade;
+    /// `seconds` 동안 회피처럼 공격을 흘린다.
+    pub(super) fn shield_dodge(&mut self, seconds: f32) {
+        let until = self.time + seconds;
+        self.agility.evade_until = self.agility.evade_until.max(until);
         self.agility.slipped = false;
         self.agility.coast.0 = false;
     }
 
-    /// 맞을 공격을 회피로 흘렸다 — 회피 한 번에 한 번만 돌아온다.
+    /// 회피를 시작했다 ([`World::dodged`]).
+    pub(super) fn begin_evade(&mut self) {
+        self.agility.evade_until = self.time + DODGE_TIME + self.perks.evade + self.boost().evade;
+        self.agility.slipped = false;
+        self.agility.coast.0 = false;
+    }
+
+    /// 맞을 공격을 회피로 흘렸다 — 회피 한 번에 한 번만 친다.
     pub(super) fn slipped(&mut self) {
-        if self.perks.paper > 0.0 && !self.agility.slipped {
-            self.agility.slipped = true;
+        if std::mem::replace(&mut self.agility.slipped, true) {
+            return;
+        }
+        self.skill_event(super::actives::Event::Slipped);
+        if self.perks.paper > 0.0 {
             let p = &mut self.player;
             let back = p.moves.dodge_cooldown * self.perks.paper;
             p.dodge_cooldown = (p.dodge_cooldown - back).max(0.0);
@@ -108,17 +134,123 @@ impl World {
 
     /// 몸에 맞은 탄이 약점 명중이 될 확률.
     pub(super) fn crit_chance(&self) -> f32 {
-        self.perks.crit
+        let pose = if self.posing() {
+            self.perks.pose.0
+        } else {
+            0.0
+        };
+        self.perks.crit + self.boost().crit + self.sharp().1 + pose
     }
 
     /// 치명타가 더 아픈 비율.
     pub(super) fn crit_power(&self) -> f32 {
         let p = &self.player;
-        if !p.on_ground || p.grapple.is_some() {
+        let heavy = if !p.on_ground || p.grapple.is_some() {
             self.perks.heavy_blow
         } else {
             0.0
+        };
+        // 「폼잡기」 — 100% 를 넘은 확률은 피해로
+        let over = if self.posing() {
+            (self.crit_chance() - 1.0).clamp(0.0, self.perks.pose.2)
+        } else {
+            0.0
+        };
+        heavy + self.boost().crit_power + over
+    }
+
+    /// 그래플에서 놓인 지 얼마 안 됐는가 — 갈고리가 박혀 끌려간 것만 친다.
+    fn posing(&self) -> bool {
+        let since = self.agility.towed_at.map(|at| self.time - at);
+        self.player.grapple.is_none() && since.is_some_and(|t| t < self.perks.pose.1)
+    }
+
+    /// 센 적의 약점을 맞혔다.
+    pub(super) fn found_weakness(&mut self) {
+        if self.perks.weakness.0 > 0.0 {
+            self.agility.sharp_until = self.time + self.perks.weakness.0;
         }
+    }
+
+    /// 약점을 맞힌 뒤의 장전 · 연사와 치명타 확률 (더하는 비율).
+    pub(super) fn sharp(&self) -> (f32, f32) {
+        if self.time < self.agility.sharp_until {
+            (self.perks.weakness.1, self.perks.weakness.2)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// 움직인 거리를 쌓는다. 그래플에 끌려간 시각도 여기서 잰다.
+    pub(super) fn count_steps(&mut self) {
+        let p = &self.player;
+        if p.grapple.is_some() && p.grapple_fly <= 0.0 {
+            self.agility.towed_at = Some(self.time);
+        }
+        let moved = (p.pos - p.prev_pos).truncate().length();
+        self.agility.steps = (self.agility.steps + moved).min(self.perks.steps.0);
+    }
+
+    /// 쌓인 걸음의 비율 — 특전이 없으면 `None`.
+    #[must_use]
+    pub fn stored_steps(&self) -> Option<f32> {
+        let full = self.perks.steps.0;
+        (full > 0.0).then(|| self.agility.steps / full)
+    }
+
+    /// 쌓인 걸음을 모두 쓴다 — 더해지는 피해 비율과, 반드시 치명타인가.
+    pub(super) fn spend_steps(&mut self) -> (f32, bool) {
+        let share = self.stored_steps().unwrap_or(0.0);
+        self.agility.steps = 0.0;
+        (share * self.perks.steps.1, share >= 0.999)
+    }
+
+    /// 떨어지며 적의 머리를 밟으면 뛰어오르고 그 적은 기절한다. 보스는 느려진다.
+    pub(super) fn step_stomp(&mut self) {
+        let p = &self.player;
+        let falling = !p.on_ground && !p.hovering && p.grapple.is_none() && p.vel.z < -1.0;
+        if self.perks.stomp <= 0.0 || !falling || p.jump <= 0.0 {
+            return;
+        }
+        let (was, at, now) = (p.prev_pos.z, p.pos, self.time);
+        let under = self.enemies.iter().position(|e| {
+            let top = e.pos.z + e.height;
+            let reach = e.half() + super::PLAYER_HALF;
+            e.alive()
+                && was >= top - 0.1
+                && at.z <= top + 0.1
+                && (at - e.pos).truncate().abs().max_element() <= reach
+        });
+        let Some(i) = under else { return };
+        let p = &mut self.player;
+        p.vel.z = p.jump * STOMP_JUMP;
+        p.air_jumps = p.moves.air_jumps;
+        p.jumped_at = now;
+        self.forget_fall();
+        self.sound(super::SoundEvent::Jump);
+        self.add_impact(at, Vec3::Z, super::shots::ImpactKind::Enemy);
+        let rested = self
+            .agility
+            .stomped
+            .is_none_or(|(k, until)| k != i || now >= until);
+        if rested {
+            self.agility.stomped = Some((i, now + STOMP_WAIT));
+            self.enemies[i].daze(now + self.perks.stomp);
+        }
+    }
+
+    /// 약점을 표시할 적의 머리 — 센 적 가운데 보이는 것.
+    #[must_use]
+    pub fn weak_spots(&self) -> Vec<Vec3> {
+        if self.perks.weakness.0 <= 0.0 || self.place.peaceful {
+            return Vec::new();
+        }
+        let eye = self.player.eye();
+        (self.enemies.iter())
+            .filter(|e| e.alive() && e.big() && !e.turned(self.time))
+            .map(|e| e.head().center())
+            .filter(|at| at.distance(eye) <= WEAK_SIGHT && self.clear_line(eye, *at))
+            .collect()
     }
 
     /// 달리는 중 — 달리기 · 슬라이딩 · 벽 달리기.
@@ -150,7 +282,7 @@ impl World {
             Hook {
                 enemy: i,
                 offset: anchor - e.pos,
-                small: e.base_health() < BIG_HEALTH && e.guard <= 0.0,
+                small: !e.big(),
                 time: 0.0,
             }
         });
@@ -386,6 +518,7 @@ mod tests {
             };
             let mut w = world(perks, &[]);
             run(&mut w, 1, dodge());
+            assert_eq!(w.cues()[0].0, crate::sim::cues::Cue::Dash);
             while w.player.dodge > 0.0 {
                 assert!(w.evading());
                 run(&mut w, 1, Controls::default());
@@ -700,5 +833,126 @@ mod tests {
         // 내가 뒤로 넘어가지 않았으면 다시 막는다
         w.player.pos = Vec3::ZERO;
         assert_eq!(took(&mut w), 10);
+    }
+
+    #[test]
+    fn the_weak_spot_of_a_big_enemy_sharpens_me() {
+        let perks = Perks {
+            weakness: (4.0, 0.2, 0.1),
+            ..Perks::default()
+        };
+        let mut w = world(perks, &[FAR]);
+        assert_eq!(w.weak_spots().len(), 1);
+        hit(&mut w, 0, 1, 1.0);
+        assert_eq!(w.sharp(), (0.0, 0.0), "몸");
+        let head = |w: &mut World| {
+            let gear = w.gear[1];
+            let gun = super::super::gear::Gun::new(1, crate::spec::Element::Physical, 1, &gear);
+            w.strike(0, gun.hit(1.0, Vec3::ZERO, true));
+        };
+        head(&mut w);
+        assert_eq!(w.sharp(), (0.2, 0.1));
+        assert!((w.reload_pace() - 1.2).abs() < 1e-5);
+        assert!((w.crit_chance() - 0.1).abs() < 1e-5);
+        assert!((w.boost().rate - 0.2).abs() < 1e-5);
+        run(&mut w, 250, Controls::default());
+        assert_eq!(w.sharp(), (0.0, 0.0));
+        small(&mut w, 0);
+        assert!(w.weak_spots().is_empty());
+        head(&mut w);
+        assert_eq!(w.sharp(), (0.0, 0.0), "작은 적");
+    }
+
+    #[test]
+    fn stored_steps_go_into_one_attack() {
+        let perks = Perks {
+            steps: (30.0, 1.0),
+            ..Perks::default()
+        };
+        let mut w = world(perks, &[]);
+        run(&mut w, 120, forward());
+        let half = w.stored_steps().unwrap();
+        assert!(half > 0.1 && half < 1.0);
+        run(&mut w, 600, forward());
+        assert_eq!(w.stored_steps(), Some(1.0));
+        assert_eq!(w.spend_steps(), (1.0, true));
+        assert_eq!(w.spend_steps(), (0.0, false));
+        // 특전이 없으면 아무 일도 없다
+        let mut w = world(Perks::default(), &[]);
+        run(&mut w, 60, forward());
+        assert_eq!((w.stored_steps(), w.spend_steps()), (None, (0.0, false)));
+    }
+
+    #[test]
+    fn the_full_step_shot_is_a_crit_and_twice_as_strong() {
+        let dealt = |steps: f32| {
+            let perks = Perks {
+                steps: (30.0, 1.0),
+                ..Perks::default()
+            };
+            let mut w = world(perks, &[FAR]);
+            w.enemies[0].grow_for_test(100_000);
+            let to = w.enemies[0].bounds().center() - w.player.eye();
+            w.player.pitch = to.z.atan2(to.x);
+            w.agility.steps = steps;
+            let gun = crate::spec::WeaponSpec {
+                damage: 100,
+                spread_deg: 0.0,
+                shot: ShotSpec::hitscan(),
+                ..w.weapons[1].clone()
+            };
+            w.fire_player(&gun, false, 1.0);
+            100_000 - w.enemies[0].health
+        };
+        assert_eq!((dealt(0.0), dealt(15.0), dealt(30.0)), (100, 150, 300));
+    }
+
+    #[test]
+    fn stepping_on_a_head_bounces_and_stuns() {
+        let perks = Perks {
+            stomp: 1.0,
+            ..Perks::default()
+        };
+        for (perks, bounced) in [(Perks::default(), false), (perks, true)] {
+            let mut w = world(perks, &[[0.5, 0.0, 0.0]]);
+            w.player.pos.z = 4.0;
+            w.player.prev_pos.z = 4.0;
+            w.player.on_ground = false;
+            let mut up = false;
+            for _ in 0..40 {
+                run(&mut w, 1, Controls::default());
+                up |= w.player.vel.z > 3.0;
+            }
+            assert_eq!(up, bounced);
+            assert_eq!(w.enemies[0].stunned(w.time), bounced);
+        }
+    }
+
+    #[test]
+    fn showing_off_only_counts_after_a_real_pull() {
+        let perks = Perks {
+            crit: 0.6,
+            pose: (0.6, 3.0, 0.5),
+            ..Perks::default()
+        };
+        let mut w = world(perks, &[]);
+        let base = w.crit_chance();
+        // 박히기 전에 놓으면 치지 않는다
+        w.player.grapple = Some(Vec3::new(30.0, 0.0, 10.0));
+        w.player.grapple_fly = 1.0;
+        run(&mut w, 3, Controls::default());
+        w.player.grapple = None;
+        run(&mut w, 1, Controls::default());
+        assert_eq!(w.crit_chance(), base);
+        w.player.grapple = Some(Vec3::new(30.0, 0.0, 10.0));
+        w.player.grapple_fly = 0.0;
+        w.player.grapple_time = 0.0;
+        run(&mut w, 3, Controls::default());
+        w.player.grapple = None;
+        run(&mut w, 1, Controls::default());
+        assert!((w.crit_chance() - 1.2).abs() < 1e-5);
+        assert!((w.crit_power() - 0.2).abs() < 1e-5, "넘친 만큼 피해로");
+        run(&mut w, 200, Controls::default());
+        assert_eq!((w.crit_chance(), w.crit_power()), (base, 0.0));
     }
 }

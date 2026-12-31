@@ -36,7 +36,13 @@ const LOG_CHARS: &str =
     "처치 에게 쓰러졌다 자기 폭발에 추락했다 승리! 저장된 진행이 없어 새로 시작 초 m";
 
 /// 게임이 더한 기본 화면 — `(이름, 내용, 부품인가)`. 전투 화면과 카드는 `ui_samples/weapon_system` 에서 왔다.
-const GAME_SCREENS: [(&str, &str, bool); 42] = [
+const GAME_SCREENS: [(&str, &str, bool); 44] = [
+    ("tools", include_str!("../ui/tools.ui.ron"), false),
+    (
+        "tool_row",
+        include_str!("../ui/parts/tool_row.ui.ron"),
+        true,
+    ),
     ("new_game", include_str!("../ui/new_game.ui.ron"), false),
     (
         "starter_row",
@@ -466,6 +472,8 @@ pub enum Command {
     LoadGame,
     /// 새 게임 화면 — 시작 무기 고르기 (0 부터) · 시작.
     PickStarter(usize),
+    /// 난이도 고르기 (0 부터).
+    PickDifficulty(usize),
     BeginGame,
     QuitGame,
     Resume,
@@ -507,6 +515,7 @@ impl Command {
             "start_game" => Self::StartGame,
             "load_game" => Self::LoadGame,
             "pick_starter" => Self::PickStarter(usize::try_from(int()? - 1).ok()?),
+            "pick_difficulty" => Self::PickDifficulty(usize::try_from(int()? - 1).ok()?),
             "begin_game" => Self::BeginGame,
             "quit_game" => Self::QuitGame,
             "resume" => Self::Resume,
@@ -708,7 +717,7 @@ impl GameUi {
             self.ui.note_text(&l.text);
         }
         self.ui
-            .note_text("갈고리 사냥 — 약점이 열렸다 적응형 장갑 — 잠시 무적 불굴의 의지 처치하면 살아난다 다시 일어섰다 끝내 쓰러졌다 처치해야 아직이다 버텼다 준비 중 · 포인트 부족 완료 최대 아래 티어에 더 복합 액티브 도구 / 장비 칸 개 되돌리기는 언제든 무료입니다 대기실에서 할 수 있습니다 무기를 고르세요 특성 [K] + ◆");
+            .note_text("용의 둥지 — 지원 사격 성과급 — 탄 도구 잡동사니가 모자란다 설치물이 없다 환급 꾀주머니 뒤집기 출혈 칼바람 땅에 서서 놓아야 한다 파괴됨 기본 증식 통 통 통 점착폭탄 벙커버스터 미니건 속성 방사기 유탄 발사기 저격총 지뢰 속박 역장 닿으면 터져 둘레에 피해를 준다 터지며 여러 개로 갈라진다 사방으로 튀며 튕길 때마다 적에게 붙어 잠시 뒤 붙어서 파고든 뒤 넓게 가까운 적을 빠르게 쏜다 적들에게 도구 속성을 뿜는다 모인 유탄을 멀리 있는 한 발씩 밟으면 둘레의 묶었다가 보스도 묶는다 다가온 느리게 하며 없음 누르면 종류가 바뀝니다 「개조 도면」을 찍으면 종류를 바꿀 수 있습니다 특성에서 찍으면 쓸 수 있습니다 갈고리 사냥 — 약점이 열렸다 적응형 장갑 — 잠시 무적 불굴의 의지 처치하면 살아난다 다시 일어섰다 끝내 쓰러졌다 처치해야 아직이다 버텼다 액티브를 누르면 넣고 빼고, 두 칸을 누르면 차례가 바뀝니다 빈 번 빼 둠 손을 쓰고 있다 비서가 없다 무기가 탄이 막혀 있다 돌아갈 때가 상태가 걸린 적을 조준한다 둘레에 적이 기계 적에게만 듣는다 액티브 장착은 준비 중 · 포인트 부족 완료 최대 아래 티어에 더 복합 액티브 도구 / 장비 칸 개 되돌리기는 언제든 무료입니다 대기실에서 할 수 있습니다 무기를 고르세요 특성 [K] + ◆");
         for t in table.options.texts() {
             self.ui.note_text(t);
         }
@@ -1213,23 +1222,33 @@ pub fn values(s: &Source<'_>) -> ValueMap {
     let element = weapon.map_or(Element::Physical, |wp| wp.element);
     m.set("weapon_element", text(element.label()));
     m.set("weapon_element_icon", image(element.icon()));
+    let status_row = |name: &str, stacks: u8, icon: &str, left: f32| -> Row {
+        let name = match stacks {
+            0..=1 => name.to_owned(),
+            n => format!("{name} ×{n}"),
+        };
+        [
+            ("name", Value::Text(name)),
+            ("icon", image(icon)),
+            ("time_ratio", Value::ratio(left)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+    };
     let statuses = |e: Option<&Enemy>| -> Vec<Row> {
-        e.into_iter()
-            .flat_map(|e| &e.afflict.statuses)
-            .map(|s| {
-                [
-                    ("name", text(s.element.status())),
-                    ("icon", image(s.element.icon())),
-                    (
-                        "time_ratio",
-                        Value::ratio(s.left / s.element.status_seconds().max(1e-3)),
-                    ),
-                ]
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v))
-                .collect()
-            })
-            .collect()
+        let Some(e) = e else { return Vec::new() };
+        let on = e.afflict.statuses.iter().map(|s| {
+            let left = s.left / s.element.status_seconds().max(1e-3);
+            status_row(s.element.status(), s.stacks, s.element.icon(), left)
+        });
+        // 출혈은 상태가 아니지만 함께 보인다. 전용 그림이 올 때까지 물리 그림 (RESOURCE_REQUIREMENTS U-06)
+        let b = &e.afflict.bleed;
+        let icon = Element::Physical.icon();
+        let bleed = b
+            .left(w.time)
+            .map(|k| status_row("출혈", b.stacks, icon, k));
+        on.chain(bleed).collect()
     };
     let shield = |e: &Enemy| e.shield / e.max_shield.max(1.0);
     let target = w.focus();
@@ -1425,7 +1444,8 @@ pub fn values(s: &Source<'_>) -> ValueMap {
     }
     if let (true, Some((a, view)), Some(table)) = (s.browsing, s.armory, table) {
         view.fill(&mut m, a, table, p.weapon, w.might());
-        crate::traits::fill(&mut m, a, &table.traits, view.trait_line, w.place.peaceful);
+        let at = (view.trait_line, view.active);
+        crate::traits::fill(&mut m, a, &table.traits, at, w.place.peaceful);
         view.nest.fill(&mut m, &a.nest, &w.posts);
         crate::field::fill_missions(&mut m, w, a, view);
         crate::shipyard::fill(&mut m, &view.nest, &a.nest);
@@ -1671,6 +1691,7 @@ mod tests {
         let first = (0..table.traits.traits.len()).find(first).unwrap();
         assert!(arsenal.invest(&table.traits, first));
         arsenal.traits.insert(String::from("element_rounds"), 1);
+        arsenal.traits.insert(String::from("grenade"), 1);
         world.place.peaceful = true;
         let mut view = Armory::default();
         let nest = crate::nest::tests::table();
@@ -1690,8 +1711,10 @@ mod tests {
             ("weapon_mod", "btn_craft_part", Act::Craft),
             ("dismantle", "btn_dismantle_confirm", Act::Dismantle),
             ("inventory", "btn_inv_helper", Act::HelperElement),
+            ("tools", "btn_tool_element", Act::ToolElement),
             ("traits", "tr_respec", Act::Respec),
             ("traits", "tr_line_2", Act::TraitLine(1)),
+            ("traits", "tr_act_3", Act::ActiveSlot(2)),
             ("nest", "btn_place_module", Act::PlaceModule),
             ("rest", "btn_rest_now", Act::Rest),
         ] {

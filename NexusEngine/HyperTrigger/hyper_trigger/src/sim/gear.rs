@@ -25,6 +25,25 @@ pub(super) struct Pull {
     pub volley: u32,
     /// 상태를 쌓는 양 (배) — 「숨 고르기」.
     pub soak: f32,
+    /// 반드시 치명타 (「적립식 발걸음」).
+    pub sure: bool,
+    /// 바로 거는 상태 (「성과급」).
+    pub grant: Option<Element>,
+    /// 이 탄이 일으킨 폭발의 반경 (배) — 「급강하 폭격」.
+    pub dive: f32,
+}
+
+impl Pull {
+    /// 같은 방아쇠에 딸린 `element` 의 덤 — 옵션을 일으키지 않는다.
+    pub(super) fn aside(&self, element: Element) -> Self {
+        Self {
+            element,
+            made: true,
+            sure: false,
+            grant: None,
+            ..*self
+        }
+    }
 }
 
 /// 플레이어 탄에 실리는 것.
@@ -39,6 +58,9 @@ pub struct Gun {
     /// 처음 닿는 곳에서 터진다 (피해, 반경) — 「삼세번」.
     pub(super) burst: Option<(f32, f32)>,
     soak: f32,
+    sure: bool,
+    grant: Option<Element>,
+    dive: f32,
     gear: Gear,
     left: u32,
 }
@@ -52,6 +74,9 @@ impl Gun {
             volley,
             burst: None,
             soak: 1.0,
+            sure: false,
+            grant: None,
+            dive: 1.0,
             gear: *gear,
             left: MAX_CHAIN,
         }
@@ -103,6 +128,9 @@ impl Gun {
                 made: self.made,
                 volley: self.volley,
                 soak: self.soak,
+                sure: self.sure,
+                grant: self.grant,
+                dive: self.dive,
             }),
         }
     }
@@ -235,6 +263,18 @@ impl World {
         self.volley += 1;
         let mut gun = Gun::new(slot, w.element, self.volley, &gear);
         gun.soak = soak;
+        gun.grant = self.spend_bonus();
+        gun.dive = self.dive();
+        let (stored, sure) = self.spend_steps();
+        gun.sure = sure;
+        let damage = (w.damage as f32 * (1.0 + stored)).round() as u32;
+        let mut shot = w.shot.clone();
+        shot.blast_radius *= gun.dive;
+        let w = &WeaponSpec {
+            damage,
+            shot,
+            ..w.clone()
+        };
         let trig = self.trig(slot);
         let fresh = std::mem::take(&mut trig.fresh);
         if std::mem::take(&mut trig.armed) {
@@ -251,16 +291,21 @@ impl World {
         if last {
             extra += gear.extra_last;
         }
+        // 이끌린 탄은 덜 퍼진다
+        let guided = self.guided(eye, fwd, w);
+        let (heading, tight) = guided.map_or((fwd, 1.0), |d| (d, 0.25));
         let mut hit_any = false;
         for n in 0..w.pellets * (1 + extra) {
             // 정조준하면 덜 퍼진다. 덤 탄은 조금 옆으로
             let aimed = 1.0 + (0.25 * w.tune.aim_spread - 1.0) * self.player.aim;
-            let mut cone = w.spread_deg.to_radians() * aimed;
+            let mut cone = w.spread_deg.to_radians() * aimed * tight;
             let mut gun = gun;
             if n >= w.pellets {
                 cone += 1.2f32.to_radians();
                 gun.made = true;
                 gun.burst = None;
+                gun.sure = false;
+                gun.grant = None;
                 if gear.extra_random {
                     let all = Element::ALL;
                     let k = (next_f32(&mut self.rng) * all.len() as f32) as usize;
@@ -269,7 +314,7 @@ impl World {
             } else if n > 0 {
                 gun.burst = None; // 산탄은 한 알만 터진다
             }
-            let dir = super::spread(fwd, cone, &mut self.rng);
+            let dir = super::spread(heading, cone, &mut self.rng);
             // 궤적은 총구(눈 조금 아래 오른쪽, 1인칭 총 끝 — render.rs 와 맞춘다)에서
             let (sy, cy) = self.player.yaw.sin_cos();
             let muzzle = eye + Vec3::new(sy, -cy, 0.0) * 0.16 - Vec3::Z * 0.15 + fwd * 0.8;
@@ -461,7 +506,12 @@ impl World {
                 color: gun.element.color(),
                 shooter: None,
             });
-            let side = Gun { made: true, ..*gun };
+            let side = Gun {
+                made: true,
+                sure: false,
+                grant: None,
+                ..*gun
+            };
             let kind = self.strike(k, side.hit(damage * ratio, from, false));
             self.add_impact(to, (from - to).normalize_or(Vec3::Z), kind);
             skip.push(k);
@@ -474,9 +524,28 @@ impl World {
         let Some((damage, radius)) = gun.burst.take() else {
             return;
         };
-        let at = at + normal * 0.05;
+        self.detonate(
+            at + normal * 0.05,
+            normal,
+            damage,
+            radius * gun.dive,
+            Source::Reaction,
+        );
+    }
+
+    /// 탄이 아닌 우리 편의 폭발 — 적만 다친다. 내가 낸 것이 아니면 (`source`) 내 폭발의 특전도 일하지 않는다.
+    pub(super) fn detonate(
+        &mut self,
+        at: Vec3,
+        normal: Vec3,
+        damage: f32,
+        radius: f32,
+        source: Source,
+    ) {
         self.add_impact(at, normal, ImpactKind::Blast(radius));
-        self.blasted(at, radius);
+        if source.mine() {
+            self.blasted(at, radius);
+        }
         for k in 0..self.enemies.len() {
             if self.state != State::Playing || !self.enemies[k].alive() {
                 continue;
@@ -491,10 +560,12 @@ impl World {
                         damage: damage * (1.0 - 0.5 * d / radius),
                         from: at,
                         head: false,
-                        source: Source::Reaction,
+                        source,
                     },
                 );
-                self.blast_hit(k);
+                if source.mine() {
+                    self.blast_hit(k, at);
+                }
             }
         }
     }

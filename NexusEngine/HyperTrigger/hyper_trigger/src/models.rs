@@ -158,7 +158,7 @@ impl LoadedModel {
 
 /// 애니메이션을 고르는 데 필요한 적의 상태 (월드 시간, 초).
 #[derive(Clone, Copy, Debug)]
-pub struct AnimInput {
+pub struct AnimInput<'a> {
     pub now: f32,
     pub moving: bool,
     pub shot_at: f32,
@@ -174,17 +174,19 @@ pub struct AnimInput {
     pub chasing: bool,
     /// 옆걸음 — 몸 기준 왼쪽 1, 오른쪽 -1, 안 하면 0.
     pub strafe: f32,
+    /// 보스전의 틀이 시키는 클립과 흐른 시간 (`sim/bosses.rs`).
+    pub act: Option<(&'a str, f32)>,
 }
 
 /// 지금 재생할 `(클립, 시각)`. `duration` 은 그 이름의 클립 길이(없으면 `None`).
 ///
-/// 우선순위: 사망(마지막 자세에서 멈춤) → 피격 → 발견 → 탄창 교체 → 옆걸음(총을 겨눈 채라 쏘는 중에도) → 공격 → 쫓기(run, 없으면 charge) → 걷기 → 대기. 없는 클립은 건너뛴다 —
+/// 우선순위: 사망(마지막 자세에서 멈춤) → 보스의 공격 → 피격 → 발견 → 탄창 교체 → 옆걸음(총을 겨눈 채라 쏘는 중에도) → 공격 → 쫓기(run, 없으면 charge) → 걷기 → 대기. 없는 클립은 건너뛴다 —
 /// 사망 클립이 없으면 대기의 첫 자세로 멈춘다.
 #[must_use]
-pub fn choose_clip(
+pub fn choose_clip<'a>(
     duration: &dyn Fn(&str) -> Option<f32>,
-    a: AnimInput,
-) -> (Option<&'static str>, f32) {
+    a: AnimInput<'a>,
+) -> (Option<&'a str>, f32) {
     let once = |name: &'static str, since: f32| -> Option<(Option<&'static str>, f32)> {
         let d = duration(name)?;
         let t = a.now - since;
@@ -199,6 +201,12 @@ pub fn choose_clip(
             Some(d) => (Some("die"), (a.now - died).clamp(0.0, d)),
             None => (duration("idle").map(|_| "idle"), 0.0),
         };
+    }
+    // 끝까지 갔으면 마지막 자세로 기다린다
+    if let Some((name, t)) = a.act
+        && let Some(d) = duration(name)
+    {
+        return (Some(name), t.min(d));
     }
     let reloading = || {
         let d = duration("reload")?;
@@ -453,7 +461,7 @@ mod tests {
         }
     }
 
-    fn input() -> AnimInput {
+    fn input() -> AnimInput<'static> {
         AnimInput {
             now: 10.0,
             moving: false,
@@ -465,6 +473,7 @@ mod tests {
             reload_until: f32::NEG_INFINITY,
             chasing: false,
             strafe: 0.0,
+            act: None,
         }
     }
 
@@ -488,6 +497,14 @@ mod tests {
             ..shooting
         };
         assert_eq!(choose_clip(&clips, hurt).0, Some("hit"));
+        // 보스의 공격은 맞아도 끊기지 않는다. 모델에 없는 클립이면 하던 대로
+        let act = |name| AnimInput {
+            act: Some((name, 99.0)),
+            ..hurt
+        };
+        let (clip, t) = choose_clip(&clips, act("walk"));
+        assert_eq!((clip, Some(t)), (Some("walk"), clips("walk")));
+        assert_eq!(choose_clip(&clips, act("없는것")).0, Some("hit"));
         // 공격이 끝나면 다시 걷기
         let later = AnimInput {
             now: 11.0,
