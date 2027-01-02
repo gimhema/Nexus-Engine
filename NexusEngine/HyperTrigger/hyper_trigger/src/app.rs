@@ -298,6 +298,8 @@ pub struct HyperApp {
     models: ModelLibrary,
     /// 올라간 이펙트 그림.
     fx: crate::fx::Library,
+    /// 흩어지는 조각들 — 불티·연기·파편.
+    particles: crate::particles::Particles,
     joints: Vec<nexus_core::Mat4>,
     // ── 게임 UI ──
     game_ui: Option<GameUi>,
@@ -612,6 +614,7 @@ impl HyperApp {
                 }
             }
             self.world = Some(world);
+            self.particles.restart();
             self.stage_events();
             for n in notes {
                 self.notify(n, true);
@@ -1999,7 +2002,9 @@ impl HyperApp {
         else {
             return;
         };
-        for note in self.fx.ensure(renderer, &project.dir) {
+        let mut notes = self.fx.ensure(renderer, &project.dir);
+        notes.extend(self.particles.ensure(&project.dir));
+        for note in notes {
             self.notify(note, true);
         }
     }
@@ -2059,6 +2064,18 @@ impl HyperApp {
         }
     }
 
+    /// 월드를 한 tick 돌린 뒤 — 새로 생긴 일에 조각을 뿌리고 있던 것을 움직인다.
+    fn step_particles(&mut self, dt: f32) {
+        let (Some(w), Some(p)) = (&self.world, &self.project) else {
+            return;
+        };
+        let spec = self.level.as_ref().map_or(&p.spec, |l| &l.spec);
+        let baked = self.baked.iter().find(|b| b.key == self.bake_key);
+        let ambient = render::character_ambient(spec);
+        self.particles
+            .follow(w, dt, baked.map(|b| &b.probes), ambient);
+    }
+
     /// 성능 표시 줄들 (F3).
     fn perf_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
@@ -2089,6 +2106,8 @@ impl HyperApp {
             let (calls, ms) = ui.cost;
             lines.push(format!("게임 UI 드로우 콜 {calls} · CPU {ms:.2}ms"));
         }
+        let calls = (self.renderer.as_ref()).map_or(0, WgpuRenderer::last_draw_calls);
+        lines.push(format!("드로우 콜 {calls} · 입자 {}", self.particles.len()));
         lines.push(self.adapter.clone());
         if !self.bake_note.is_empty() {
             lines.push(self.bake_note.clone());
@@ -2139,6 +2158,7 @@ impl HyperApp {
         }
         self.quality = quality;
         self.dynres.set_quality(quality);
+        self.particles.set_quality(quality);
         if let Some(r) = self.renderer.as_mut() {
             r.set_render_scale(self.dynres.scale());
         }
@@ -2380,6 +2400,7 @@ impl HyperApp {
 
     fn reload_ui(&mut self) {
         self.fx.reload();
+        self.particles.reload();
         let (Some(ui), Some(p)) = (self.game_ui.as_mut(), self.project.as_ref()) else {
             return;
         };
@@ -4216,12 +4237,23 @@ impl App for HyperApp {
         };
         let ball = load_ball("ball", false)?;
         let ball_glow = load_ball("ball-glow", true)?;
+        // 입자의 모난 조각 — 면 밝기를 나누지 않아 재질이 하나다
+        let mut load_bit = |label: &str, glow: bool| {
+            let parts = [render::ball_part(indices.len() as u32, glow)];
+            renderer
+                .load_mesh(&render::cube_desc(label, &vertices, &indices, &parts))
+                .map_err(|e| e.to_string())
+        };
+        let chip = load_bit("chip", false)?;
+        let spark = load_bit("spark", true)?;
         self.meshes = Some(Meshes {
             lit,
             glow,
             shadow,
             ball,
             ball_glow,
+            chip,
+            spark,
         });
 
         // 품질 — 내장 그래픽이면 낮음 (HT_QUALITY 로 덮어쓴다)
@@ -4237,6 +4269,7 @@ impl App for HyperApp {
             std::env::var("HT_QUALITY").ok().as_deref(),
         );
         self.dynres = DynamicResolution::new(self.quality);
+        self.particles.set_quality(self.quality);
         self.dynres.enabled = std::env::var("HT_DYNRES").map_or(true, |v| v != "0");
         renderer.set_render_scale(self.dynres.scale());
         // HT_SCALE=0.5 — 렌더 배율을 고정한다 (동적 해상도 끔, 확인용)
@@ -4525,6 +4558,7 @@ impl App for HyperApp {
                     .world
                     .as_ref()
                     .map_or((Vec3::ZERO, 0.0), |w| (w.player.eye(), w.player.yaw));
+                self.step_particles(dt);
                 for ev in &events {
                     self.sound.play_event(ev, eye, yaw);
                 }
@@ -4606,6 +4640,7 @@ impl App for HyperApp {
                     live_lights: self.quality.live_lights(),
                     models: &self.models,
                     fx: &self.fx,
+                    particles: &self.particles,
                     style: self.style_on,
                     sky: self.sky.as_ref().map(|(m, _)| *m),
                     high: self.quality == Quality::High,

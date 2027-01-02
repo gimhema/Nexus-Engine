@@ -2,7 +2,7 @@
 //!
 //! 메쉬는 정점·인덱스 버퍼 한 벌과 조각(재질) 목록이다. 그릴 때는 **조각마다 인스턴스 하나**를 만들고
 //! (모델 행렬 + 재질 값) 조각마다 드로우 콜 하나를 낸다 — 캐릭터 하나가 수십 콜이지만, 지금 장면의
-//! 캐릭터 수에서는 문제가 되지 않는다. 같은 메쉬를 묶어 그리는 것은 필요해지면 한다.
+//! 캐릭터 수에서는 문제가 되지 않는다. **조각이 하나뿐인 메쉬**(이펙트 조각)는 이어서 내면 한 콜로 묶인다.
 //!
 //! 한 메쉬의 순서: 불투명 조각(앞면만 / 양면) → 외곽선(뒤집은 껍질) → 반투명 조각(`order` 순, 깊이 안 씀).
 //!
@@ -59,6 +59,15 @@ impl GpuMesh {
     pub(crate) fn parts(&self) -> &[MeshPart] {
         &self.parts
     }
+
+    /// 드로우 콜 하나로 끝나는가 — 같은 메쉬가 이어지면 묶어 그릴 수 있다.
+    pub(crate) fn is_single(&self) -> bool {
+        is_single(&self.parts)
+    }
+}
+
+fn is_single(parts: &[MeshPart]) -> bool {
+    parts.len() == 1 && plan(parts).len() == 1
 }
 
 /// 이번 프레임에 그릴 메쉬 하나 — 인스턴스는 `end_frame` 에서 조각마다 편다.
@@ -403,6 +412,20 @@ mod tests {
         )
         .validate(&module)
         .expect("WGSL 검증");
+    }
+
+    #[test]
+    fn only_one_call_meshes_are_grouped() {
+        assert!(is_single(&[part(MeshAlpha::Opaque, false, false)]));
+        assert!(is_single(&[part(
+            MeshAlpha::Blend { order: 0 },
+            true,
+            true
+        )]));
+        // 외곽선은 콜을 하나 더 쓴다
+        assert!(!is_single(&[part(MeshAlpha::Opaque, false, true)]));
+        assert!(!is_single(&[part(MeshAlpha::Opaque, false, false); 2]));
+        assert!(!is_single(&[]));
     }
 
     #[test]

@@ -8,6 +8,7 @@ license.workspace = true
 nexus-assets.workspace   = true
 nexus-audio.workspace    = true
 nexus-core.workspace     = true
+nexus-fx.workspace       = true
 nexus-platform.workspace = true
 nexus-render.workspace   = true
 nexus-render-wgpu        = { workspace = true, features = ["ui"] }

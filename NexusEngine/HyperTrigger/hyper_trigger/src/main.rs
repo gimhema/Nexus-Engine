@@ -21,6 +21,7 @@ mod loot;
 mod models;
 mod nest;
 mod options;
+mod particles;
 mod parts;
 mod perf;
 mod progress;

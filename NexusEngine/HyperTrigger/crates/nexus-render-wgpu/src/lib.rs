@@ -281,7 +281,7 @@ enum PipelineKind {
     Blend,
     /// 알파 컷아웃 — 스프라이트.
     Cutout,
-    /// 3D 메쉬 하나 — 배치의 `start` 가 `Frame::meshes` 번호다.
+    /// 3D 메쉬 — 배치의 `start` 가 `Frame::meshes` 번호다. 재질 하나인 같은 메쉬가 이어지면 `count` 개를 묶는다.
     Mesh,
     /// 이펙트 — 알파 블렌딩, 깊이 안 씀 ([`QuadBlend::Alpha`]).
     FxAlpha,
@@ -631,7 +631,19 @@ impl Frame {
     }
 
     /// 메쉬 하나를 배치 사이에 끼운다 — 제출 순서를 지킨다.
-    fn push_mesh(&mut self, draw: mesh::MeshDraw) {
+    ///
+    /// `single`(재질 하나) 메쉬가 이어지면 한 배치로 늘린다 — 인스턴스가 나란해 드로우 콜 하나로 그린다.
+    fn push_mesh(&mut self, draw: mesh::MeshDraw, single: bool) {
+        if single
+            && let Some(last) = self.batches.last_mut()
+            && last.kind == PipelineKind::Mesh
+            && last.space == self.space
+            && self.meshes.last().is_some_and(|m| m.mesh == draw.mesh)
+        {
+            last.count += 1;
+            self.meshes.push(draw);
+            return;
+        }
         let start = u32::try_from(self.meshes.len()).unwrap_or(u32::MAX);
         self.meshes.push(draw);
         self.batches.push(Batch {
@@ -711,6 +723,7 @@ pub struct WgpuRenderer {
     frame: Option<Frame>,
     /// 직전 프레임에 그린 쿼드 수 (디버그용).
     last_quad_count: usize,
+    last_draw_calls: usize,
 
     /// 서피스가 `COPY_SRC` 를 지원해 화면 캡처가 가능한가.
     capture_supported: bool,
@@ -1159,6 +1172,7 @@ impl WgpuRenderer {
             depth_view,
             frame: None,
             last_quad_count: 0,
+            last_draw_calls: 0,
             capture_supported,
             capture_requested: false,
             capture_result: None,
@@ -1207,6 +1221,12 @@ impl WgpuRenderer {
     #[must_use]
     pub fn last_quad_count(&self) -> usize {
         self.last_quad_count
+    }
+
+    /// 직전 프레임의 장면 드로우 콜 수 (에디터 UI 와 합성 패스는 빼고).
+    #[must_use]
+    pub fn last_draw_calls(&self) -> usize {
+        self.last_draw_calls
     }
 
     /// 디바이스가 허용하는 최대 2D 텍스처 한 변 길이. UI 폰트 아틀라스 크기 제한에 쓴다.
@@ -1329,7 +1349,11 @@ impl WgpuRenderer {
                             .or(self.textures[0].as_ref())
                             .expect("흰색 텍스처는 풀지 않는다");
                         pass.set_bind_group(1, &entry.bind_group, &[]);
-                        pass.draw_indexed(part.first..part.first + part.count, 0, inst..inst + 1);
+                        pass.draw_indexed(
+                            part.first..part.first + part.count,
+                            0,
+                            inst..inst + batch.count,
+                        );
                     }
                 }
                 bound = None;
@@ -1688,6 +1712,9 @@ impl Renderer for WgpuRenderer {
                 // 푼(없는) 메쉬는 그리지 않는다 — 텍스처처럼 대신 그릴 것이 없다.
                 // 화면 좌표(HUD)에는 메쉬를 그리지 않는다.
                 if mesh_alive(mesh) {
+                    let single = meshes[mesh.index() as usize]
+                        .as_ref()
+                        .is_some_and(mesh::GpuMesh::is_single);
                     // 화면 좌표(UI 미리보기) 메쉬는 HUD 보다 앞의 자기 구간에서 실제 깊이로 가린다
                     let screen = frame.space.is_screen();
                     let (o, s) = if screen {
@@ -1696,16 +1723,19 @@ impl Renderer for WgpuRenderer {
                         frame.space.depth_span(frame.layer)
                     };
                     let lit = frame.lit();
-                    frame.push_mesh(mesh::MeshDraw {
-                        mesh: mesh.index(),
-                        transform,
-                        tint: linear_rgba(tint),
-                        dye: linear_rgba(dye),
-                        span: [o, s],
-                        lit,
-                        joints,
-                        screen,
-                    });
+                    frame.push_mesh(
+                        mesh::MeshDraw {
+                            mesh: mesh.index(),
+                            transform,
+                            tint: linear_rgba(tint),
+                            dye: linear_rgba(dye),
+                            span: [o, s],
+                            lit,
+                            joints,
+                            screen,
+                        },
+                        single,
+                    );
                 }
             }
         }
@@ -1818,6 +1848,12 @@ impl Renderer for WgpuRenderer {
                     .collect(),
             );
         }
+        self.last_draw_calls = (frame.batches.iter())
+            .map(|b| match b.kind {
+                PipelineKind::Mesh => mesh_plans[b.start as usize].len(),
+                _ => 1,
+            })
+            .sum();
         if !mesh_instances.is_empty() {
             if mesh_instances.len() > self.mesh_instance_capacity {
                 let mut cap = self.mesh_instance_capacity.max(1);

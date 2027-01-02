@@ -26,7 +26,7 @@ use crate::sim::helper::Duty;
 use crate::sim::parkour::Hold;
 use crate::sim::posts::{Post, PostKind, TURRET_EYE};
 use crate::sim::tools::{Device, MINI_EYE};
-use crate::sim::{ImpactKind, JOIN_TIME, MARK_LIFE, Projectile, State, World};
+use crate::sim::{ImpactKind, MARK_LIFE, Projectile, State, World};
 use crate::spec::{Element, FogSpec, GameSpec, GoalKind, StyleSpec};
 
 /// 올려 둔 메쉬.
@@ -39,6 +39,9 @@ pub struct Meshes {
     /// 공 — 이펙트 조각·투사체. 재질 하나라 큐브(면마다 하나, 여섯)보다 싸다.
     pub ball: MeshId,
     pub ball_glow: MeshId,
+    /// 재질 하나짜리 큐브 — 입자의 파편과 불티 (`particles.rs`). 면 밝기가 없는 대신 묶어 그린다.
+    pub chip: MeshId,
+    pub spark: MeshId,
 }
 
 /// 단위 큐브(중심 원점, 한 변 1m) — 면마다 정점 넷(법선이 면마다 달라야 한다).
@@ -146,6 +149,11 @@ fn draw(mesh: MeshId, transform: Mat4, color: [f32; 3]) -> RenderCommand {
     draw_tinted(mesh, transform, tint(color))
 }
 
+/// 색을 입힌 메쉬 하나 — 입자용 (`particles.rs`).
+pub(crate) fn tinted(mesh: MeshId, transform: Mat4, color: [f32; 3]) -> RenderCommand {
+    draw(mesh, transform, color)
+}
+
 fn draw_tinted(mesh: MeshId, transform: Mat4, tint: [f32; 4]) -> RenderCommand {
     RenderCommand::DrawMesh {
         mesh,
@@ -160,7 +168,7 @@ fn draw_tinted(mesh: MeshId, transform: Mat4, tint: [f32; 4]) -> RenderCommand {
 ///
 /// 툰 셰이딩은 해의 세기를 모르고 밝은 쪽/그늘 쪽만 가른다. 그래서 해 몫(그림자 없이, 평균적인 기울기 0.7)을
 /// 주변광에 미리 더해 둔다 — 낮에 캐릭터만 어두워 보이지 않게.
-fn character_ambient(spec: &GameSpec) -> Vec3 {
+pub(crate) fn character_ambient(spec: &GameSpec) -> Vec3 {
     let env = &spec.environment;
     let mut light = crate::bake::linear(env.ambient) * crate::bake::SKY_GAIN * 1.4;
     if env.sun.intensity > 0.0 && env.sun.elevation_deg > 0.0 {
@@ -278,7 +286,6 @@ fn draw_projectile(
     p: &Projectile,
     (pos, dir): (Vec3, Vec3),
     model: &crate::models::LoadedModel,
-    eye: Vec3,
     out: &mut Vec<RenderCommand>,
 ) {
     let age = (p.age - (1.0 - f.alpha) * (p.pos - p.prev_pos).length() / p.vel.length().max(1.0))
@@ -328,31 +335,6 @@ fn draw_projectile(
             streak(back - dir * (len * 0.5), dir, len, width),
             if rocket { c } else { c.map(|v| v * 0.7) },
         ));
-    }
-    // 로켓 연기 — 지나온 길에 부풀며 옅어지는(작아지는) 덩어리
-    if rocket {
-        let puffs = if f.high { 6 } else { 3 };
-        let lit = lit_color([0.7, 0.69, 0.72], light);
-        // 길에 고정된 자리마다 하나 — 탄과 함께 미끄러지지 않게
-        let gap = 0.55;
-        let newest = ((flown - 0.6) / gap).floor();
-        for n in 0..puffs {
-            let at = (newest - n as f32) * gap;
-            if at < 0.0 {
-                break;
-            }
-            let behind = flown - at;
-            let k = behind / (gap * (puffs + 1) as f32);
-            let size = (0.1 + 0.16 * k) * (1.0 - k * k).max(0.0);
-            // 눈앞의 연기는 조준점을 가린다 — 가까우면 그리지 않는다
-            if size > 0.01 && (pos - dir * behind).distance(eye) > 4.0 {
-                out.push(draw(
-                    meshes.ball,
-                    boxed(pos - dir * behind, Vec3::splat(size)),
-                    lit,
-                ));
-            }
-        }
     }
 }
 
@@ -1266,22 +1248,13 @@ fn build_shots(
         });
     }
     for p in &w.projectiles {
-        let join = (1.0 - p.age / JOIN_TIME).clamp(0.0, 1.0);
+        let join = p.joining(p.age);
         let pos = p.prev_pos.lerp(p.pos, f.alpha) + p.offset * join;
         let d = p.shot.size * 2.0;
         let dir = p.vel.normalize_or(Vec3::X);
         let own = p.grenade().and_then(|n| f.models.first(&[n, OWN_GRENADE]));
         if let Some(model) = own.or_else(|| f.models.get(&p.shot.model)) {
-            draw_projectile(
-                f,
-                meshes,
-                character,
-                p,
-                (pos, dir),
-                model,
-                w.player.eye(),
-                out,
-            );
+            draw_projectile(f, meshes, character, p, (pos, dir), model, out);
             continue;
         }
         // 꼬리 — 날아온 만큼만 길게, 그 앞에 밝은 알맹이
@@ -1320,7 +1293,6 @@ fn build_shots(
                 size
             }
         };
-        let lit = |color: [f32; 3]| lit_color(color, probe_factor(f.probes, i.pos, character));
         let sparks = |count: u32, speed: f32, size: f32, color, out: &mut Vec<_>| {
             for n in 0..half(count) {
                 let dir = scatter(n);
@@ -1356,18 +1328,8 @@ fn build_shots(
             continue;
         }
         match i.kind {
-            ImpactKind::Wall => {
-                sparks(4, 5.0, 0.03, [1.0, 0.85, 0.45], out);
-                for n in 0..half(4) {
-                    let at = i.pos + scatter(n + 200) * (0.3 * k.sqrt());
-                    let size = (0.06 + 0.06 * rand(n + 250)) * (1.0 - k) * (0.6 + k);
-                    out.push(draw(
-                        meshes.ball,
-                        boxed(at, Vec3::splat(size)),
-                        lit([0.72, 0.7, 0.66]),
-                    ));
-                }
-            }
+            // 입자가 그린다 (`particles.rs`)
+            ImpactKind::Wall | ImpactKind::Blast(_) => {}
             ImpactKind::Enemy | ImpactKind::Crit | ImpactKind::Intercept => {
                 let crit = i.kind == ImpactKind::Crit;
                 let flash = if crit { 0.4 } else { 0.22 } * (1.0 - k * 3.0).max(0.0);
@@ -1427,45 +1389,9 @@ fn build_shots(
                 }
                 sparks(10, r * 2.5, 0.06, color, out);
             }
-            ImpactKind::Blast(r) => {
-                // 흰 불덩이가 부풀었다 꺼지고, 주황 불꽃이 퍼지고, 회색 연기가 남는다
-                let grow = 1.0 - (1.0 - k).powi(3);
-                let core = r * 0.9 * grow * (1.0 - k * 2.2).max(0.0);
-                if core > 0.0 {
-                    out.push(draw(
-                        meshes.ball_glow,
-                        boxed(i.pos, Vec3::splat(fit(i.pos, core, 0.5))),
-                        [1.0, 0.95, 0.75],
-                    ));
-                }
-                for n in 0..half(8) {
-                    let at = i.pos + scatter(n) * (r * (0.25 + 0.4 * rand(n + 150)) * grow);
-                    let fire = r * (0.3 + 0.2 * rand(n + 200)) * (1.0 - k * 1.5).max(0.0);
-                    if fire > 0.0 {
-                        out.push(draw(
-                            meshes.ball_glow,
-                            boxed(at, Vec3::splat(fit(at, fire, 0.22))),
-                            [1.0, 0.45 + 0.25 * rand(n + 250), 0.12],
-                        ));
-                    }
-                    let up = Vec3::Z * (r * 0.25 * k);
-                    let smoke = r * (0.28 + 0.15 * rand(n + 300)) * (k * 4.0).min(1.0) * (1.0 - k);
-                    let at = at + up + scatter(n + 350) * (r * 0.15);
-                    out.push(draw(
-                        meshes.ball,
-                        boxed(at, Vec3::splat(fit(at, smoke, 0.18).max(1e-3))),
-                        // 벽 속 프로브는 어두워 연기가 새까매진다 — 바닥 밝기를 둔다
-                        lit(SMOKE).map(|c| c.max(0.42)),
-                    ));
-                }
-                sparks(8, r * 4.0, 0.06, [1.0, 0.8, 0.4], out);
-            }
         }
     }
 }
-
-/// 폭발 연기 색.
-const SMOKE: [f32; 3] = [0.66, 0.62, 0.6];
 
 /// GPU 에 올린 지형 조각.
 #[derive(Clone, Debug)]
@@ -1541,6 +1467,8 @@ pub struct Frame<'a> {
     pub models: &'a ModelLibrary,
     /// 올라간 이펙트 그림 — 없는 것은 코드로 그린다.
     pub fx: &'a crate::fx::Library,
+    /// 흩어지는 조각들 — 불티·연기·파편.
+    pub particles: &'a crate::particles::Particles,
     /// 명세의 화풍을 따른다 — 끄면(비교용) 코믹이어도 부드러운 명암.
     pub style: bool,
     /// 하늘 메쉬 (`sky.rs`) — 없으면 배경색만.
@@ -2077,7 +2005,7 @@ pub fn shadow_texture(size: u32) -> Vec<u8> {
 }
 
 /// 캐릭터 자리의 밝기 비율 — 프로브 ÷ 캐릭터 주변광. 틴트에 곱하면 그 자리의 그늘·불빛을 따른다.
-fn probe_factor(probes: Option<&ProbeGrid>, at: Vec3, character: Vec3) -> Vec3 {
+pub(crate) fn probe_factor(probes: Option<&ProbeGrid>, at: Vec3, character: Vec3) -> Vec3 {
     let Some(light) = probes.and_then(|p| p.sample(at)) else {
         return Vec3::ONE;
     };
@@ -2086,7 +2014,7 @@ fn probe_factor(probes: Option<&ProbeGrid>, at: Vec3, character: Vec3) -> Vec3 {
 }
 
 /// sRGB 색에 선형 배율을 곱한 틴트 (1 을 넘을 수 있다).
-fn lit_color(color: [f32; 3], factor: Vec3) -> [f32; 3] {
+pub(crate) fn lit_color(color: [f32; 3], factor: Vec3) -> [f32; 3] {
     encode(crate::bake::linear(color) * factor)
 }
 
@@ -3109,6 +3037,7 @@ fn build_scene(
     draw_smoke(f, meshes, out, &mut fx);
     draw_pools(f, meshes, out, &mut fx);
     build_shots(f, meshes, character, out, &mut fx);
+    f.particles.draw(f.camera.pos, f.alpha, meshes, out);
     // 이펙트 그림은 깊이를 쓰지 않는다 — 월드의 불투명한 것을 다 낸 뒤에
     // 상태가 옮아가는 줄
     for (a, b, element, k) in w.links() {
@@ -3321,6 +3250,8 @@ mod tests {
             shadow: MeshId::from_index(3),
             ball: MeshId::from_index(4),
             ball_glow: MeshId::from_index(5),
+            chip: MeshId::from_index(6),
+            spark: MeshId::from_index(7),
         };
         let count = |baked: Option<MeshId>| {
             let mut out = Vec::new();
@@ -3339,6 +3270,7 @@ mod tests {
                     live_lights: 4,
                     models: &ModelLibrary::default(),
                     fx: &crate::fx::Library::default(),
+                    particles: &crate::particles::Particles::default(),
                     style: true,
                     sky: None,
                     high: true,
@@ -3380,6 +3312,7 @@ mod tests {
                     live_lights: 4,
                     models: &ModelLibrary::default(),
                     fx: &crate::fx::Library::default(),
+                    particles: &crate::particles::Particles::default(),
                     style,
                     sky: None,
                     high: true,
@@ -3390,6 +3323,8 @@ mod tests {
                     shadow: MeshId::from_index(3),
                     ball: MeshId::from_index(4),
                     ball_glow: MeshId::from_index(5),
+                    chip: MeshId::from_index(6),
+                    spark: MeshId::from_index(7),
                 },
                 &mut out,
                 &mut Vec::new(),
@@ -3581,6 +3516,7 @@ mod tests {
                 live_lights: 4,
                 models: &ModelLibrary::default(),
                 fx: &crate::fx::Library::default(),
+                particles: &crate::particles::Particles::default(),
                 style: true,
                 sky: None,
                 high: true,
@@ -3591,6 +3527,8 @@ mod tests {
                 shadow: MeshId::from_index(3),
                 ball: MeshId::from_index(4),
                 ball_glow: MeshId::from_index(5),
+                chip: MeshId::from_index(6),
+                spark: MeshId::from_index(7),
             },
             &mut out,
             &mut Vec::new(),

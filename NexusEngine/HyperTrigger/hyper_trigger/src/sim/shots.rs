@@ -111,6 +111,14 @@ pub struct Mark {
     pub age: f32,
 }
 
+impl Projectile {
+    /// 그 나이에 그림이 총구 쪽으로 얼마나 치우쳐 있는가 (1 → 0).
+    #[must_use]
+    pub fn joining(&self, age: f32) -> f32 {
+        (1.0 - age / JOIN_TIME).clamp(0.0, 1.0)
+    }
+}
+
 impl Aabb {
     /// 겉면 가까운 점의 바깥 방향 — 가장 가까운 면의 법선.
     fn normal_at(&self, p: Vec3) -> Vec3 {
@@ -262,6 +270,7 @@ impl World {
             age: 0.0,
             seed,
         });
+        self.impact_count += 1;
         keep_newest(&mut self.impacts, MAX_IMPACTS);
     }
 

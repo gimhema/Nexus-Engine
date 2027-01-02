@@ -1420,6 +1420,7 @@ dependencies = [
  "nexus-assets",
  "nexus-audio",
  "nexus-core",
+ "nexus-fx",
  "nexus-platform",
  "nexus-render",
  "nexus-render-wgpu",
@@ -1946,6 +1947,15 @@ name = "nexus-core"
 version = "0.1.0"
 dependencies = [
  "glam",
+]
+
+[[package]]
+name = "nexus-fx"
+version = "0.1.0"
+dependencies = [
+ "nexus-core",
+ "ron",
+ "serde",
 ]
 
 [[package]]

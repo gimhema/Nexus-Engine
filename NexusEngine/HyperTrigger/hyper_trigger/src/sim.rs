@@ -44,7 +44,7 @@ pub mod stance;
 pub mod tactics;
 pub mod tools;
 
-pub use shots::{Impact, ImpactKind, JOIN_TIME, MARK_LIFE, Mark, Projectile};
+pub use shots::{Impact, ImpactKind, MARK_LIFE, Mark, Projectile};
 pub use sound::{EnemyFireKind, SoundEvent};
 
 use std::collections::HashMap;
@@ -733,6 +733,8 @@ pub struct World {
     pub projectiles: Vec<Projectile>,
     /// 맞은 자리의 이펙트와 지형 자국 (화면 효과).
     pub impacts: Vec<Impact>,
+    /// 지금까지 생긴 맞은 자리의 수 — 새로 생긴 것을 가려내는 데 쓴다 (`particles.rs`).
+    pub impact_count: u64,
     pub marks: Vec<Mark>,
     pub state: State,
     /// 시작한 뒤 흐른 시간 (초).
@@ -927,6 +929,7 @@ impl World {
             tracers: Vec::new(),
             projectiles: Vec::new(),
             impacts: Vec::new(),
+            impact_count: 0,
             marks: Vec::new(),
             state: State::Playing,
             time: 0.0,
