@@ -33,6 +33,8 @@ pub struct Progress {
     known: BTreeMap<String, BTreeSet<String>>,
     /// 해방한 맵 — 조건을 나중에 바꿔도 그대로 남는다.
     freed: BTreeSet<String>,
+    /// 한 번이라도 클리어한 던전.
+    conquered: BTreeSet<String>,
     /// 맵 → 지도에 찍은 자리.
     way: BTreeMap<String, [f32; 2]>,
 }
@@ -53,12 +55,35 @@ impl Progress {
         self.freed.contains(map)
     }
 
+    #[must_use]
+    pub fn conquered(&self, dungeon: &str) -> bool {
+        self.conquered.contains(dungeon)
+    }
+
+    /// 던전을 클리어했다.
+    pub fn conquer(&mut self, dungeon: String) {
+        self.conquered.insert(dungeon);
+    }
+
+    /// 이 맵을 처음부터 다시 — 던전에 새로 들어갈 때.
+    pub fn start_over(&mut self, map: &str) {
+        self.cleared.remove(map);
+    }
+
+    /// 해방한 맵의 수.
+    #[must_use]
+    pub fn freed_count(&self) -> usize {
+        self.freed.len()
+    }
+
     /// 조건이 찬 맵을 해방하고, 갈 수 있는 곳을 다시 정한다. 새로 해방한 맵 id 들을 돌려준다.
     pub fn liberate(&mut self, missions: &mut [Mission]) -> Vec<String> {
         let mut new = Vec::new();
         for m in missions.iter() {
-            let done =
-                !m.free_when.is_empty() && m.free_when.iter().all(|c| self.beaten(&m.map, c));
+            let asked = !m.free_when.is_empty() || !m.dungeons.is_empty();
+            let done = asked
+                && m.free_when.iter().all(|c| self.beaten(&m.map, c))
+                && m.dungeons.iter().all(|(id, _)| self.conquered(id));
             if done && self.freed.insert(m.map.clone()) {
                 new.push(m.map.clone());
             }
@@ -439,6 +464,7 @@ mod tests {
             }],
             art: String::new(),
             free_when: own(free_when),
+            dungeons: Vec::new(),
             needs: own(needs),
             readable: true,
             freed: false,

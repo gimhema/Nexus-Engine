@@ -313,6 +313,7 @@ impl World {
             };
             let kind = self.strike(i, hit);
             self.add_impact(end, -dir, kind);
+            self.mark_foe(i);
             if let Some(with) = with {
                 self.assist(i, with);
             } else if rounds > 0.0 {

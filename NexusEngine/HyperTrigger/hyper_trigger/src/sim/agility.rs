@@ -84,9 +84,22 @@ pub(super) fn cull(e: &Enemy, (share, cap): (f32, f32)) -> f32 {
     1.0 + if e.boss() { more.min(cap) } else { more }
 }
 
+impl Agility {
+    /// `until` 까지 이어지는 공격도 이미 흘린 것으로 친다.
+    pub(super) fn cover(&mut self, until: f32) {
+        self.evade_until = self.evade_until.max(until);
+        self.slipped = true;
+    }
+}
+
 impl World {
     /// 회피로 적의 공격이 빗나가는 동안인가.
     pub(super) fn evading(&self) -> bool {
+        self.dodging() || self.jet_guards()
+    }
+
+    /// 회피 동작이나 그 무적으로 흘리는 동안인가.
+    fn dodging(&self) -> bool {
         self.player.dodge > 0.0 || self.time < self.agility.evade_until
     }
 
@@ -107,6 +120,10 @@ impl World {
 
     /// 맞을 공격을 회피로 흘렸다 — 회피 한 번에 한 번만 친다.
     pub(super) fn slipped(&mut self) {
+        if !self.dodging() {
+            self.jet_slip();
+            return;
+        }
         if std::mem::replace(&mut self.agility.slipped, true) {
             return;
         }

@@ -148,7 +148,7 @@ impl World {
     }
 
     pub(super) fn hands_in_use(&self) -> bool {
-        self.time < self.aid.busy_until
+        self.time < self.aid.busy_until || self.boost().hold
     }
 
     /// 상자 곁이라 탄이 줄지 않는가.

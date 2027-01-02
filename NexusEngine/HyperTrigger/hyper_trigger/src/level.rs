@@ -181,6 +181,7 @@ impl WorldSet {
                     },
                     about: given("about").unwrap_or("").to_owned(),
                     art: given("art").map_or_else(|| format!("region_{}", m.id), str::to_owned),
+                    dungeons: Vec::new(),
                     free_when: names(m, "free_when"),
                     needs: names(m, "needs"),
                     readable: to.is_ok(),

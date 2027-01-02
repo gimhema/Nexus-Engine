@@ -598,6 +598,75 @@ fn draw_standing(
 }
 
 /// 지역 이벤트의 자리 — 멀리서 보이는 빛기둥과 표식, 열 상자.
+/// 던전의 입구와 나가는 문, 닫힌 길 — 전용 모델(`OWN_GATE`)이 없으면 빛나는 문틀로.
+fn draw_dungeon(
+    f: &Frame<'_>,
+    meshes: Meshes,
+    out: &mut Vec<RenderCommand>,
+    joints: &mut Vec<Mat4>,
+) {
+    const OPEN: [f32; 3] = [0.6, 0.3, 1.0];
+    const SHUT: [f32; 3] = [0.4, 0.12, 0.1];
+    const OUT: [f32; 3] = [0.3, 0.9, 1.0];
+    let w = f.world;
+    let gates = w.gates.iter().map(|g| {
+        let color = if g.shut.is_some() { SHUT } else { OPEN };
+        (w.door_floor(g.at), color)
+    });
+    let ways = w.dungeon.iter().flat_map(|r| &r.exits).map(|e| (*e, OUT));
+    for (at, color) in gates.chain(ways) {
+        if !in_view(f.camera, at + Vec3::Z * 1.5, 2.5, 200.0) {
+            continue;
+        }
+        // 어디서 봐도 문으로 보이게 플레이어를 향한다
+        let to = (f.camera.pos - at)
+            .truncate()
+            .normalize_or(nexus_core::Vec2::X);
+        if let Some(m) = f.models.get(OWN_GATE) {
+            let d = m.clip_duration("idle").unwrap_or(1.0).max(1e-3);
+            let clip = ("idle", w.time.rem_euclid(d));
+            draw_standing(f, m, (at, to.to_angle()), clip, out, joints);
+            continue;
+        }
+        let side = to.perp().extend(0.0);
+        for s in [-1.0, 1.0] {
+            let post = at + side * s + Vec3::Z * 1.4;
+            out.push(draw(
+                meshes.glow,
+                boxed(post, Vec3::new(0.16, 0.16, 2.8)),
+                color,
+            ));
+        }
+        for n in 0..7 {
+            let p = at + side * (n as f32 / 3.0 - 1.0) + Vec3::Z * 2.8;
+            out.push(draw(
+                meshes.glow,
+                boxed(p, Vec3::new(0.34, 0.34, 0.16)),
+                color,
+            ));
+        }
+    }
+    for b in w.dungeon.iter().flat_map(crate::sim::dungeon::Run::doors) {
+        let (mid, size) = ((b.min + b.max) * 0.5, b.max - b.min);
+        if !in_view(f.camera, mid, size.length() * 0.5, 200.0) {
+            continue;
+        }
+        // 창살 — 긴 쪽을 따라
+        let long = if size.x > size.y { Vec3::X } else { Vec3::Y };
+        let length = size.dot(long);
+        let bars = (length / 0.6).ceil().clamp(2.0, 24.0) as u32;
+        for n in 0..bars {
+            let t = (n as f32 + 0.5) / bars as f32 - 0.5;
+            let bar = Vec3::new(0.12, 0.12, size.z);
+            out.push(draw(
+                meshes.glow,
+                boxed(mid + long * (t * length), bar),
+                SHUT,
+            ));
+        }
+    }
+}
+
 fn draw_incident(
     f: &Frame<'_>,
     meshes: Meshes,
@@ -775,7 +844,7 @@ fn lying(w: &World, at: Vec3, radius: f32) -> (Vec3, Vec3) {
     (flat + normal * (0.06 + sunk), normal)
 }
 
-/// 「화력 지원 요청」 — 바닥의 예고와 하늘에서 떨어지는 포탄 (RESOURCE_REQUIREMENTS E-04).
+/// 「화력 지원 요청」 과 네이팜 — 바닥의 예고와 하늘에서 떨어지는 포탄 (RESOURCE_REQUIREMENTS E-04).
 fn draw_support(
     f: &Frame<'_>,
     meshes: Meshes,
@@ -784,52 +853,97 @@ fn draw_support(
     fx: &mut Stage<'_>,
 ) {
     let w = f.world;
-    let Some(s) = w.incoming() else { return };
-    // 우리 편의 것 — 보스의 붉은 예고와 헷갈리지 않는 색. 차오르는 안쪽이 둘레에 닿으면 떨어진다
-    let color = [0.25, 0.85, 1.0];
-    for r in [s.radius, s.radius * s.ready] {
-        let now = Play::Loop(w.time);
-        if !fx.floor("fx_support", now, lying(w, s.at, r), r * 2.0, color) {
-            out.extend(ring(f, meshes, s.at, r, color));
+    for s in w.incoming() {
+        // 우리 편의 것 — 보스의 붉은 예고와 헷갈리지 않는 색. 차오르는 안쪽이 둘레에 닿으면 떨어진다
+        let color = [0.25, 0.85, 1.0];
+        for r in [s.radius, s.radius * s.ready] {
+            let now = Play::Loop(w.time);
+            if !fx.floor("fx_support", now, lying(w, s.at, r), r * 2.0, color) {
+                out.extend(ring(f, meshes, s.at, r, color));
+            }
+        }
+        // tick 사이를 잇는다
+        let Some(shell) = s.shell else { continue };
+        let head = shell + Vec3::Z * (s.speed * (1.0 - f.alpha) / 60.0);
+        let flame = [1.0, 0.55, 0.15];
+        let tail = head + Vec3::Z * 7.0;
+        if !fx.line(
+            "fx_shell",
+            Play::Loop(w.time),
+            (tail, head),
+            (1.6, false),
+            flame,
+        ) {
+            let long = 6.0 + (w.time * 90.0).sin();
+            let mid = head + Vec3::Z * (long * 0.5);
+            out.push(draw(
+                meshes.ball_glow,
+                streak(mid, -Vec3::Z, long, 0.35),
+                flame,
+            ));
+        }
+        let own = f.models.get(OWN_SHELL).map(|m| (m, 1.0));
+        match own.or_else(|| f.models.get(SHELL).map(|m| (m, SHELL_SCALE))) {
+            Some((model, scale)) => out.push(RenderCommand::DrawMesh {
+                mesh: model.mesh,
+                transform: Mat4::from_scale_rotation_translation(
+                    Vec3::splat(scale),
+                    Quat::from_rotation_arc(Vec3::X, -Vec3::Z),
+                    head,
+                ),
+                tint: tint(lit_color([1.0; 3], probe_factor(f.probes, head, character))),
+                joints: None,
+                dye: tint(flame),
+            }),
+            None => out.push(draw(
+                meshes.ball,
+                boxed(head, Vec3::splat(0.6)),
+                [0.3, 0.3, 0.33],
+            )),
         }
     }
-    // tick 사이를 잇는다
-    let head = s.shell + Vec3::Z * (s.speed * (1.0 - f.alpha) / 60.0);
-    let flame = [1.0, 0.55, 0.15];
-    let tail = head + Vec3::Z * 7.0;
-    if !fx.line(
-        "fx_shell",
-        Play::Loop(w.time),
-        (tail, head),
-        (1.6, false),
-        flame,
-    ) {
-        let long = 6.0 + (w.time * 90.0).sin();
-        let mid = head + Vec3::Z * (long * 0.5);
-        out.push(draw(
-            meshes.ball_glow,
-            streak(mid, -Vec3::Z, long, 0.35),
-            flame,
-        ));
-    }
-    let own = f.models.get(OWN_SHELL).map(|m| (m, 1.0));
-    match own.or_else(|| f.models.get(SHELL).map(|m| (m, SHELL_SCALE))) {
-        Some((model, scale)) => out.push(RenderCommand::DrawMesh {
-            mesh: model.mesh,
-            transform: Mat4::from_scale_rotation_translation(
-                Vec3::splat(scale),
-                Quat::from_rotation_arc(Vec3::X, -Vec3::Z),
-                head,
-            ),
-            tint: tint(lit_color([1.0; 3], probe_factor(f.probes, head, character))),
-            joints: None,
-            dye: tint(flame),
-        }),
-        None => out.push(draw(
-            meshes.ball,
-            boxed(head, Vec3::splat(0.6)),
-            [0.3, 0.3, 0.33],
-        )),
+}
+
+/// 네이팜이 남긴 불바다 — 바닥에서 일렁이는 불길.
+fn draw_pools(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, fx: &mut Stage<'_>) {
+    const FIRE: [f32; 3] = [1.0, 0.42, 0.1];
+    let w = f.world;
+    let drawn = f.fx.has("fx_napalm");
+    let flames = match (drawn, f.high) {
+        (true, true) => 7,
+        (true, false) => 4,
+        (false, true) => 14,
+        (false, false) => 7,
+    };
+    for (i, p) in w.pools().iter().enumerate() {
+        // 0.3초 번지고 마지막 1초에 사그라든다
+        let k = ((w.time - p.from) / 0.3)
+            .min(p.until - w.time)
+            .clamp(0.0, 1.0);
+        for n in 0..flames {
+            // 해바라기 씨처럼 고르게 흩는다
+            let turn = n as f32 * 2.4 + i as f32;
+            let away = p.radius * ((n as f32 + 0.5) / flames as f32).sqrt();
+            let at = p.at + Vec3::new(turn.cos(), turn.sin(), 0.0) * away;
+            let Some(z) = w.ground_below(at + Vec3::Z * 1.5, 4.0) else {
+                continue;
+            };
+            let own = n as f32 * 0.37 + i as f32 * 0.21;
+            let beat = 0.8 + 0.2 * (w.time * 9.0 + own * 20.0).sin();
+            if drawn {
+                let size = 1.7 * beat * k;
+                let at = at.with_z(z + size * 0.45);
+                fx.face("fx_napalm", Play::Loop(w.time + own), at, (size, 0.0), FIRE);
+                continue;
+            }
+            // 피어올랐다가 가늘어지는 불꽃
+            let life = (w.time * 1.4 + own).fract();
+            let wide = 0.45 * (1.0 - life) * k;
+            let size = Vec3::new(wide, wide, wide * 1.8);
+            let color = if n % 3 == 0 { [1.0, 0.8, 0.3] } else { FIRE };
+            let at = at.with_z(z + 0.1 + life * 1.1);
+            out.push(draw(meshes.ball_glow, boxed(at, size), color));
+        }
     }
 }
 
@@ -1014,6 +1128,87 @@ fn draw_tools(
                 out.push(draw(meshes.ball_glow, boxed(at, Vec3::splat(size)), color));
             }
         }
+    }
+}
+
+/// 「용의 지팡이」 — 총구에서 모이는 불과 불줄기. 지팡이 모델은 아직 없다 (RESOURCE_REQUIREMENTS M-10).
+fn draw_staff(
+    f: &Frame<'_>,
+    meshes: Meshes,
+    tip: Option<Vec3>,
+    out: &mut Vec<RenderCommand>,
+    fx: &mut Stage<'_>,
+) {
+    const FIRE: [f32; 3] = [1.0, 0.42, 0.1];
+    const CORE: [f32; 3] = [1.0, 0.85, 0.45];
+    let w = f.world;
+    let Some((charge, end)) = w.staff() else {
+        return;
+    };
+    let from = tip.unwrap_or_else(|| f.camera.pos + w.player.forward() * 0.8);
+    let flicker = 0.85 + 0.15 * (w.time * 40.0).sin();
+    let Some(end) = end else {
+        let size = Vec3::splat(0.05 + 0.13 * charge * flicker);
+        out.push(draw(meshes.ball_glow, boxed(from, size), CORE));
+        return;
+    };
+    // 눈앞이 가려지지 않게 멀어질수록 굵어진다
+    const PARTS: usize = 6;
+    let at = |i: usize| from.lerp(end, (i as f32 / PARTS as f32).powi(2));
+    for i in 0..PARTS {
+        let wide = (0.05 + 0.06 * i as f32) * flicker;
+        out.extend(beam(at(i), at(i + 1), wide).map(|m| draw(meshes.glow, m, FIRE)));
+        // 속줄기는 겉보다 조금 앞에 비치도록 위아래로 삐져나온다
+        let lift = Vec3::Z * (wide * 0.5);
+        let core = beam(at(i) + lift, at(i + 1) + lift, wide * 0.4);
+        out.extend(core.map(|m| draw(meshes.glow, m, CORE)));
+    }
+    // 닿은 곳의 불꽃 — 줄기는 거의 정면으로 보여 그림을 늘이면 찌그러진다
+    let size = crate::fx::seen_from(1.6, f.camera.pos.distance(end));
+    if !fx.face("fx_staff", Play::Loop(w.time), end, (size, 0.3), FIRE) {
+        out.push(draw(
+            meshes.ball_glow,
+            boxed(end, Vec3::splat(0.7 * flicker)),
+            CORE,
+        ));
+    }
+}
+
+/// 「연막」 — 둘레에서 피어오르는 뭉치. 안에서 보이도록 가운데는 비운다.
+fn draw_smoke(f: &Frame<'_>, meshes: Meshes, out: &mut Vec<RenderCommand>, fx: &mut Stage<'_>) {
+    const GRAY: [f32; 3] = [0.62, 0.66, 0.72];
+    let w = f.world;
+    let Some(s) = w.smoke() else { return };
+    // 피어나고 걷히는 0.5초
+    let k = ((w.time - s.from).min(s.until - w.time) / 0.5).clamp(0.0, 1.0);
+    let drawn = f.fx.has("fx_smoke");
+    // 안에 서면 조준점 아래로 낮게 깔아 앞이 보이게 한다
+    let away = f.camera.pos.truncate().distance(s.pos.truncate());
+    let low = 1.0 - ((away - s.radius) / 2.0).clamp(0.0, 1.0);
+    let puffs = match (drawn, f.high) {
+        (true, true) => 14,
+        (true, false) => 9,
+        (false, true) => 48,
+        (false, false) => 24,
+    };
+    for n in 0..puffs {
+        let turn = (n as f32 / puffs as f32) * std::f32::consts::TAU + w.time * 0.12;
+        let sway = (w.time * 0.9 + n as f32 * 2.1).sin();
+        let p = s.pos + Vec3::new(turn.cos(), turn.sin(), 0.0) * (s.radius * (0.93 + 0.06 * sway));
+        let z = w.ground_below(p + Vec3::Z * 1.5, 4.0).unwrap_or(s.pos.z);
+        if drawn {
+            let play = Play::Loop(w.time + n as f32 * 0.17);
+            let at = p.with_z(z + (0.9 - 0.3 * low) * k);
+            let size = (2.7 + 0.6 * sway) * (1.0 - 0.4 * low) * k;
+            fx.face("fx_smoke", play, at, (size, 0.0), GRAY);
+            continue;
+        }
+        // 작은 뭉치가 피어오르며 부풀었다가 사그라든다
+        let life = (w.time * 0.45 + n as f32 * 0.618).fract();
+        let size = (0.25 + 0.75 * (life * std::f32::consts::PI).sin()) * k;
+        let at = p.with_z(z + 0.1 + life * 1.5);
+        let shade = GRAY.map(|c| c + 0.25 * life);
+        out.push(draw(meshes.ball, boxed(at, Vec3::splat(size)), shade));
     }
 }
 
@@ -1393,6 +1588,8 @@ pub const OWN_GADGETS: [&str; 12] = [
 const OWN_GRENADE: &str = "gadget_grenade";
 pub const OWN_SHELL: &str = "support_shell";
 pub const OWN_CHEST: &str = "event_capsule";
+/// 던전의 입구와 나가는 문.
+pub const OWN_GATE: &str = "dungeon_portal";
 
 /// 설치물의 전용 모델 — 변형의 것이 없으면 기본 포탑.
 fn own_gadget(device: Device) -> &'static [&'static str] {
@@ -1920,6 +2117,7 @@ fn cue_fx(cue: Cue) -> &'static str {
         Cue::Rewind => "fx_rewind",
         Cue::Taunt => "fx_taunt",
         Cue::Rage => "fx_rage",
+        Cue::Jet => "fx_jet",
     }
 }
 
@@ -1939,7 +2137,12 @@ fn build_screen(f: &Frame<'_>, out: &mut Vec<RenderCommand>) {
             When::Once(k) => Play::Once(k),
             When::Held => Play::Loop(w.time),
         };
-        if left > 0 && fx.screen(cue_fx(cue), play, f.camera, color) {
+        // 제트모드의 그림이 올 때까지 (RESOURCE_REQUIREMENTS E-16)
+        let name = match cue {
+            Cue::Jet if !f.fx.has("fx_jet") => "fx_rage",
+            _ => cue_fx(cue),
+        };
+        if left > 0 && fx.screen(name, play, f.camera, color) {
             fx.finish(&mut plates);
             left -= 1;
         }
@@ -2246,6 +2449,7 @@ fn build_scene(
         }
     }
 
+    draw_dungeon(f, meshes, out, joints);
     draw_incident(f, meshes, out, joints);
     for d in &w.drops {
         if !in_view(f.camera, d.pos + Vec3::Z, 2.5, limit.min(120.0)) {
@@ -2901,6 +3105,9 @@ fn build_scene(
         }
     }
 
+    draw_staff(f, meshes, gun_view.map(|g| g.2), out, &mut fx);
+    draw_smoke(f, meshes, out, &mut fx);
+    draw_pools(f, meshes, out, &mut fx);
     build_shots(f, meshes, character, out, &mut fx);
     // 이펙트 그림은 깊이를 쓰지 않는다 — 월드의 불투명한 것을 다 낸 뒤에
     // 상태가 옮아가는 줄

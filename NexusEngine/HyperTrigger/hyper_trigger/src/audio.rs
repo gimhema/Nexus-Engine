@@ -273,6 +273,8 @@ impl SoundBank {
 /// 전용 파일을 기다리는 소리 — `(이름, 그때까지 대신 내는 것들)`. 빈 목록이면 올 때까지 조용하다.
 /// 파일이 오면 저절로 바뀐다 (RESOURCE_REQUIREMENTS 4장). 이어지는 소리(`_loop`)는 `app.rs` 의 `sync_loops`.
 const WAITING: &[(&str, &[&str])] = &[
+    ("dungeon_door", &["node_found"]),
+    ("dungeon_clear", &[]),
     ("gadget_throw", &["wpn_grenade_launcher_fire"]),
     ("gadget_place", &["module_deploy"]),
     ("gadget_recall", &["module_deploy"]),
@@ -286,6 +288,9 @@ const WAITING: &[(&str, &[&str])] = &[
     ("skill_rewind", &["move_dodge"]),
     ("skill_hack", &["companion_buff"]),
     ("skill_taunt", &[]),
+    ("skill_staff", &["wpn_rocket_launcher_fire"]),
+    ("skill_napalm", &["support_incoming"]),
+    ("skill_smoke", &["move_dodge"]),
     (
         "skill_cutting_wind",
         &["move_dodge", "enemy_attack_assassin"],

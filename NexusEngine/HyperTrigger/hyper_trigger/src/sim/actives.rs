@@ -9,7 +9,7 @@
 //!
 //! ## 액티브 더하기
 //!
-//! 1. [`SKILLS`] 에 하나 — 이름, 값의 이름, 시작 · 이어지는 동안 · 끝에 하는 일. 적지 않은 것은 아무 일도 없다.
+//! 1. [`SKILLS`] 에 하나 — 이름, 값의 이름, 시작 · 이어지는 동안(`event` · `tick`) · 끝에 하는 일. 규칙이 큰 것은 `heavy.rs` 처럼 따로 둔다. 적지 않은 것은 아무 일도 없다.
 //! 2. `traits.json` 의 그 특전에 `effect` 와 `values`. `wait` 는 늘, `seconds` 는 켜 두는 것만 적는다.
 //!
 //! 새로운 강화가 필요하면 [`Boost`] 에 값을 더하고 쓰는 자리에서 읽는다.
@@ -73,6 +73,8 @@ pub struct Skill {
     /// 켜 둔 동안의 강화.
     boost: fn(&Values, &mut Boost),
     event: fn(&mut World, &Values, Event),
+    /// 켜 둔 동안의 매 tick — 지난 시간, 전체 길이, tick 의 길이 (초).
+    tick: fn(&mut World, &Values, [f32; 3]),
     /// 끝났다 — 켜 둔 동안 센 것을 받는다.
     end: fn(&mut World, &Values, f32),
 }
@@ -86,6 +88,7 @@ const PLAIN: Skill = Skill {
     start: |_, _| Ok(()),
     boost: |_, _| {},
     event: |_, _, _| {},
+    tick: |_, _, _| {},
     end: |_, _, _| {},
 };
 
@@ -160,6 +163,24 @@ pub static SKILLS: &[Skill] = &[
         hand: "rapid_fire",
         values: &["share"],
         start: |w, v| w.dump_magazine(v[0]),
+        ..PLAIN
+    },
+    Skill {
+        id: "napalm",
+        values: &["damage", "radius", "burn"],
+        start: |w, v| w.call_napalm(*v),
+        ..PLAIN
+    },
+    Skill {
+        id: "dragon_staff",
+        look: FIERCE,
+        values: &["charge", "damage", "range", "slow"],
+        lasts: true,
+        boost: |v, b| {
+            b.pace -= v[3];
+            b.hold = true;
+        },
+        tick: |w, v, [gone, seconds, dt]| w.burn_line(*v, gone, seconds, dt),
         ..PLAIN
     },
     // ── 기동전 ──
@@ -251,11 +272,38 @@ pub static SKILLS: &[Skill] = &[
         ..PLAIN
     },
     Skill {
+        id: "jet_mode",
+        look: Some((Cue::Jet, [0.35, 0.85, 1.0])),
+        hand: "dash",
+        values: &["pace", "slips", "height"],
+        lasts: true,
+        start: |w, _| {
+            w.take_off();
+            Ok(())
+        },
+        boost: |v, b| {
+            b.pace += v[0];
+            b.slips = v[1];
+            b.ceiling = v[2];
+        },
+        ..PLAIN
+    },
+    Skill {
         id: "rewind",
         start: |w, _| w.rewind(),
         ..PLAIN
     },
     // ── 특수전 ──
+    Skill {
+        id: "smoke",
+        hand: "place",
+        values: &["radius", "time"],
+        start: |w, v| {
+            w.lay_smoke(v[0], v[1]);
+            Ok(())
+        },
+        ..PLAIN
+    },
     Skill {
         id: "copy_status",
         values: &["radius"],
@@ -328,6 +376,11 @@ pub(super) struct Boost {
     pub focus: f32,
     /// 다른 속성의 덤이 주는 피해의 비율 (0 = 없음).
     pub second: f32,
+    /// 두 손을 쓰고 있어 총을 쏘지 못한다.
+    pub hold: bool,
+    /// 날고 있으면 땅에서 오를 수 있는 높이 (m)와 공격을 흘려 주는 횟수.
+    pub ceiling: f32,
+    pub slips: f32,
 }
 
 impl Boost {
@@ -344,6 +397,9 @@ impl Boost {
         self.eye = self.eye.max(o.eye);
         self.focus += o.focus;
         self.second += o.second;
+        self.hold |= o.hold;
+        self.ceiling = self.ceiling.max(o.ceiling);
+        self.slips += o.slips;
     }
 }
 
@@ -444,6 +500,23 @@ impl World {
         self.actives.on.and_then(|r| r.skill.look)
     }
 
+    /// `id` 액티브를 담았는가.
+    #[must_use]
+    pub fn has_skill(&self, id: &str) -> bool {
+        self.actives.slots.iter().any(|l| l.skill.id == id)
+    }
+
+    /// 켜 둔 액티브가 `id` 면 그 값과 지난 시간, 전체 길이.
+    pub(super) fn running(&self, id: &str) -> Option<(Values, f32, f32)> {
+        let r = self.actives.on.filter(|r| r.skill.id == id)?;
+        Some((r.values, r.seconds - (r.until - self.time), r.seconds))
+    }
+
+    /// 켜 둔 동안 센 것.
+    pub(super) fn skill_count(&self) -> f32 {
+        self.actives.on.map_or(0.0, |r| r.count)
+    }
+
     fn skill_wait(&self, id: &str) -> f32 {
         let ready = self.actives.ready.iter().find(|r| r.0 == id);
         ready.map_or(0.0, |r| (r.1 - self.time).max(0.0))
@@ -477,6 +550,10 @@ impl World {
         if a.on.is_some_and(|r| now >= r.until) {
             self.end_skill();
             self.sound(SoundEvent::Nest("skill_end"));
+        }
+        if let Some(r) = self.actives.on {
+            let gone = r.seconds - (r.until - now);
+            (r.skill.tick)(self, &r.values, [gone, r.seconds, dt]);
         }
         let a = &mut self.actives;
         // 대기가 막 끝난 것 — 장착한 것만 알린다
@@ -566,7 +643,7 @@ impl World {
     }
 
     /// 켜 둔 동안의 것을 센다 (`most` 까지).
-    fn tally(&mut self, n: f32, most: f32) {
+    pub(super) fn tally(&mut self, n: f32, most: f32) {
         if let Some(r) = &mut self.actives.on {
             r.count = (r.count + n).min(most);
         }
@@ -917,7 +994,7 @@ impl Enemy {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::element::Status;
     use super::super::firepower::tests::{hit, run, world};
     use super::super::perks::Perks;
@@ -929,7 +1006,7 @@ mod tests {
     const NEAR: [f32; 3] = [12.0, 0.0, 0.0];
 
     /// 표의 값으로 담은 액티브. 지난 3초도 채워 둔다.
-    fn load(w: &mut World, ids: &[&str]) {
+    pub(in crate::sim) fn load(w: &mut World, ids: &[&str]) {
         let loot = crate::loot::tests::table();
         let mut a = crate::loot::Arsenal::new(&loot);
         for id in ids {
@@ -949,11 +1026,11 @@ mod tests {
         w
     }
 
-    fn wait(w: &mut World, seconds: f32) {
+    pub(in crate::sim) fn wait(w: &mut World, seconds: f32) {
         run(w, (seconds * 60.0).round() as u32, Controls::default());
     }
 
-    fn press(w: &mut World) {
+    pub(in crate::sim) fn press(w: &mut World) {
         let c = Controls {
             skill: true,
             ..Controls::default()
@@ -970,7 +1047,7 @@ mod tests {
         run(w, 1, Controls::default());
     }
 
-    fn fire(w: &mut World, seconds: f32) -> u32 {
+    pub(in crate::sim) fn fire(w: &mut World, seconds: f32) -> u32 {
         let before = w.player.ammo[0];
         let c = Controls {
             fire: true,

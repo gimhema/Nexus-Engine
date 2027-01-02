@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nexus_assets::GlyphSheet;
 use nexus_core::Vec2;
 use nexus_render::{
-    DEPTH_LAYER, DrawLayer, QuadBlend, RenderCommand, Renderer, Space, TextureId, UvRect,
+    DrawLayer, QuadBlend, RenderCommand, Renderer, SCREEN_DEPTH, Space, TextureId, UvRect,
 };
 
 use crate::catalog::{Value, ValueSource};
@@ -21,6 +21,13 @@ use crate::layout::{
     lookup_string,
 };
 use crate::skin::{Skin, SkinImage};
+
+/// UI 의 깊이 한 칸. 큰 창은 전투 화면 위에 위젯 수백 개를 쌓으므로 `DEPTH_LAYER` 보다 촘촘하다 —
+/// 넘치면 뒤쪽 위젯이 화면에서 사라진다. 그래도 깊이 버퍼의 해상도보다는 두 자릿수 크다.
+const UI_LAYER: f32 = 2e-5;
+/// 겹친 화면을 모두 합쳐 2000 개까지 들어간다.
+const _: () =
+    assert!(SCREEN_DEPTH / (UI_LAYER * BIAS_SLOTS) >= 1.9 * crate::layout::MAX_LAID_WIDGETS as f32);
 
 /// 위젯 하나가 쓰는 깊이 칸 수.
 const BIAS_SLOTS: f32 = 6.0;
@@ -517,7 +524,7 @@ impl Ui {
                 push_solid(
                     full,
                     base_style.backdrop,
-                    (base_bias + BIAS_BACK) * DEPTH_LAYER,
+                    (base_bias + BIAS_BACK) * UI_LAYER,
                     &mut self.quad_buf,
                 );
                 base_bias += BIAS_SLOTS;
@@ -635,7 +642,7 @@ impl Ui {
         let s = self.theme.scale.max(1) as f32;
         let st = item.style.apply(base_style);
         let r = item.rect;
-        let bias = |slot: f32| (base_bias + slot) * DEPTH_LAYER;
+        let bias = |slot: f32| (base_bias + slot) * UI_LAYER;
         let bw = (st.border_width * s).max(1.0);
         let is_hover = self
             .hover
@@ -1008,7 +1015,7 @@ impl Ui {
                     push_solid(
                         r.grow(-(self.theme.scale.max(1) as f32)),
                         glow,
-                        bias + DEPTH_LAYER * 0.25,
+                        bias + UI_LAYER * 0.25,
                         &mut self.quad_buf,
                     );
                 }
@@ -1313,7 +1320,7 @@ impl Ui {
                     texture,
                     g.uv,
                     shadow,
-                    bias - DEPTH_LAYER * 0.1,
+                    bias - UI_LAYER * 0.1,
                     &mut self.quad_buf,
                 );
             }

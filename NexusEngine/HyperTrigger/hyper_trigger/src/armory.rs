@@ -12,7 +12,8 @@ use crate::traits::SLOTS_MAX;
 use nexus_ui::{Row, UiEvent, Value, ValueMap};
 
 /// 이 화면들이 열려 있을 때만 값을 채운다.
-pub const SCREENS: [&str; 13] = [
+pub const SCREENS: [&str; 14] = [
+    "saves",
     "tools",
     "new_game",
     "map",
@@ -175,6 +176,8 @@ pub struct Armory {
     pub difficulty: usize,
     /// 이어 할 수 있는 저장이 있다.
     pub saved: bool,
+    /// 불러오기 화면의 목록과 고른 것.
+    pub saves: crate::saves::View,
 }
 
 fn step(at: usize, by: i64, len: usize) -> usize {
@@ -395,6 +398,7 @@ impl Armory {
         self.fill_stash(m, a, table, held);
         self.fill_starters(m, table);
         self.difficulties.fill(m, self.difficulty, &a.difficulty);
+        self.saves.fill(m, &self.difficulties);
         Self::fill_tools(m, a, table);
         // 비서의 속성 — 쓰는 특전을 찍었을 때만 고른다
         let perks = a.perks(&table.traits);

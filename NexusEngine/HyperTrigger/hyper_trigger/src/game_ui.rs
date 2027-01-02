@@ -39,7 +39,13 @@ const LOG_CHARS: &str =
     "처치 에게 쓰러졌다 자기 폭발에 추락했다 승리! 저장된 진행이 없어 새로 시작 초 m";
 
 /// 게임이 더한 기본 화면 — `(이름, 내용, 부품인가)`. 전투 화면과 카드는 `ui_samples/weapon_system` 에서 왔다.
-const GAME_SCREENS: [(&str, &str, bool); 44] = [
+const GAME_SCREENS: [(&str, &str, bool); 46] = [
+    ("saves", include_str!("../ui/saves.ui.ron"), false),
+    (
+        "save_row",
+        include_str!("../ui/parts/save_row.ui.ron"),
+        true,
+    ),
     ("tools", include_str!("../ui/tools.ui.ron"), false),
     (
         "tool_row",
@@ -503,6 +509,10 @@ pub enum Command {
     /// 난이도 고르기 (0 부터).
     PickDifficulty(usize),
     BeginGame,
+    /// 불러오기 화면 — 저장 고르기 (보이는 줄, 0 부터) · 쪽 넘기기 · 이어 하기.
+    PickSave(usize),
+    SavesPage(i64),
+    ResumeSave,
     QuitGame,
     Resume,
     Restart,
@@ -545,6 +555,9 @@ impl Command {
             "pick_starter" => Self::PickStarter(usize::try_from(int()? - 1).ok()?),
             "pick_difficulty" => Self::PickDifficulty(usize::try_from(int()? - 1).ok()?),
             "begin_game" => Self::BeginGame,
+            "pick_save" => Self::PickSave(usize::try_from(int()? - 1).ok()?),
+            "saves_page_step" => Self::SavesPage(int()?),
+            "resume_save" => Self::ResumeSave,
             "quit_game" => Self::QuitGame,
             "resume" => Self::Resume,
             "restart" => Self::Restart,
@@ -725,6 +738,7 @@ impl GameUi {
     /// 전리품에 나올 수 있는 글자를 미리 넣는다.
     pub fn note_loot(&mut self, table: &LootTable) {
         self.ui.note_text("고른 무기 피해 초당 발 탄창 번 칸 / m");
+        self.ui.note_text(crate::saves::LETTERS);
         for w in table.bodies() {
             self.ui.note_text(&w.name);
         }
@@ -766,12 +780,20 @@ impl GameUi {
         self.pending.contains_key(&path) || self.textures.contains_key(&path)
     }
 
+    /// 던전의 이름들을 미리 글자판에 넣는다.
+    pub fn note_dungeons(&mut self, table: &crate::dungeons::Dungeons) {
+        for name in table.names() {
+            self.ui.note_text(name);
+        }
+    }
+
     /// 맵에 적힌 글자를 미리 글자판에 넣는다.
     pub fn note_place(&mut self, place: &crate::sim::Place) {
         self.ui
             .note_text("0123456789/ × m · 거점 진입 제압 출격 콘솔에서 지역을 고른다 준비 중");
         self.ui.note_text(crate::field::LETTERS);
         self.ui.note_text(crate::progress::LETTERS);
+        self.ui.note_text(crate::dungeons::LETTERS);
         for e in place.incidents.iter().flat_map(|p| &p.events) {
             self.ui.note_text(&e.name);
             self.ui.note_text(&e.text);
@@ -1620,6 +1642,7 @@ mod tests {
             }],
             art: String::from("region_wasteland"),
             free_when: vec![String::from("폐공장")],
+            dungeons: Vec::new(),
             needs: Vec::new(),
             readable: true,
             freed: false,
@@ -1652,6 +1675,7 @@ mod tests {
         view.nest.recipe = Some(0);
         view.nest.upgrade = Some(0);
         view.mission = Some(0);
+        view.saves = crate::saves::View::for_test();
         arsenal.nest.shop.order("injector", true);
         view.open(&arsenal, 0);
         world.loot = Some(std::sync::Arc::new(table));
@@ -1756,6 +1780,44 @@ mod tests {
             ui.open(screen);
             assert!(ui.wants_pause() && ui.wants_cursor());
             assert_eq!(click(&mut ui, &m, widget), [want], "{widget}");
+        }
+    }
+
+    /// 위젯이 많은 화면을 전투 화면 위에 띄워도 뒤쪽 위젯이 깊이 밖으로 밀려나지 않는다.
+    #[test]
+    fn the_biggest_screens_fit_in_the_depth_range() {
+        let dir = sample().with_file_name("frontier");
+        let (spec, settings) = (GameSpec::starter(), Settings::default());
+        let (mut ui, problems) = GameUi::load(&dir, &spec, &settings);
+        assert!(problems.is_empty(), "{problems:#?}");
+        let mut world = World::from_spec(&spec, 1);
+        let table = crate::loot::tests::table();
+        let arsenal = Arsenal::new(&table);
+        let lines = table.traits.lines.len();
+        world.loot = Some(std::sync::Arc::new(table));
+        for line in 0..lines {
+            ui.show_only("hud");
+            ui.open("traits");
+            let mut view = Armory::default();
+            view.trait_line = line;
+            let mut from = source(&world, &settings, ui.hud_rows());
+            from.armory = Some((&arsenal, &view));
+            from.browsing = true;
+            let m = values(&from);
+            let (size, mut out) = ((1920.0, 1080.0), Vec::new());
+            let top = ui.ui.top().unwrap().1.clone();
+            let laid = ui.ui.layout_screen(&top, &m, size, None);
+            assert!(laid.iter().any(|l| l.widget_id == "tr_act_4"), "{line}");
+            ui.frame(size, &m, UiInput::default(), 0.016, &mut out);
+            let front = out.iter().filter_map(|c| match c {
+                RenderCommand::DrawRect { depth_bias, .. } => Some(*depth_bias),
+                _ => None,
+            });
+            let front = front.fold(0.0, f32::max);
+            assert!(
+                front > 0.0 && front < nexus_render::SCREEN_DEPTH,
+                "{line}: {front}"
+            );
         }
     }
 

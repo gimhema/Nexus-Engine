@@ -94,6 +94,9 @@ const EFFECTS: &[Effect] = &[
         &["chance", "wait", "damage", "radius"],
         |p, v| p.support = (v[0], v[1], v[2], v[3]),
     ),
+    effect("guide", &["count", "seconds"], |p, v| {
+        p.guide = (v[0], v[1])
+    }),
     effect("dive", &["share", "cap"], |p, v| p.dive = (v[0], v[1])),
     effect("weakness", &["seconds", "share", "crit"], |p, v| {
         p.weakness = (v[0], v[1], v[2])

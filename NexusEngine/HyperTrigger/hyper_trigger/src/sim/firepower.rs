@@ -4,7 +4,6 @@
 //! |---|---|---|
 //! | 내 폭발이 터짐 | [`World::blasted`] | 요격 |
 //! | 내 폭발이 적에게 닿음 | [`World::blast_hit`] | 장갑 파쇄, 밀어내기 |
-//! | 내 탄이 맞음 | [`World::call_support`] | 화력 지원 요청 |
 //! | 상태가 다시 쌓임 | [`World::stacks`] | 중첩 폭발 (「중첩 감염」 과 같은 자리) |
 //! | 폭발 반응이 적에게 닿음 | [`World::spread_burn`] | 연쇄 폭발 |
 //! | 실드가 받음 | [`World::brace`] | 반응형 장갑 |
@@ -12,7 +11,7 @@
 //! | 처치 | [`World::rally`] | 불굴의 의지, 흡수형 장갑 |
 //! | 매 tick | [`World::step_firepower`] | 수복형 장갑, 불굴의 의지의 끝 |
 //!
-//! 내 폭발은 터지는 탄, 폭발 반응, 폭발 옵션, 폭발 반응 장갑이다.
+//! 내 폭발은 터지는 탄, 폭발 반응, 폭발 옵션, 폭발 반응 장갑이다. 하늘에서 떨어지는 것은 `barrage.rs`.
 
 use super::element::{Hit, Source, Status};
 use super::shots::{ImpactKind, Projectile};
@@ -34,23 +33,6 @@ const REVIVE: f32 = 0.3;
 /// 「밀어내기」 — 밀려나는 속도가 줄어드는 빠르기 (1/초)와, 이보다 깊은 낭떠러지로는 밀지 않는 높이 (m).
 const SHOVE_DRAG: f32 = 6.0;
 const SHOVE_DROP: f32 = 5.0;
-/// 「화력 지원 요청」 — 부른 뒤 떨어지기까지 (초)와 하늘이 열려 있어야 하는 높이 (m).
-const SUPPORT_DELAY: f32 = 0.7;
-const SKY: f32 = 60.0;
-
-/// 떨어지는 중인 지원 사격 — 그리기용.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Incoming {
-    /// 떨어질 자리 (바닥)와 반경.
-    pub at: Vec3,
-    pub radius: f32,
-    /// 포탄의 자리와 빠르기 (m/s, 곧게 아래로).
-    pub shell: Vec3,
-    pub speed: f32,
-    /// 부른 때 0, 떨어질 때 1.
-    pub ready: f32,
-}
-
 /// 싸우는 동안 변하는 것 — 시각은 월드 시간.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Forge {
@@ -63,9 +45,6 @@ pub(super) struct Forge {
     stand: Option<f32>,
     /// 아직 1 이 안 된 회복.
     mend: f32,
-    /// 지원 사격 — 노린 적, 마지막 자리, 떨어지는 시각. 그리고 다시 부를 수 있는 시각.
-    support: Option<(usize, Vec3, f32)>,
-    support_ready: f32,
     /// 적의 투사체를 지울 자리와 반경.
     sweeps: Vec<(Vec3, f32)>,
 }
@@ -155,57 +134,6 @@ impl World {
         let more = f32::from(status.stacks - 1);
         let wide = if blast { self.perks.burn_stack.1 } else { 0.0 };
         (more * self.perks.stack.1, more * wide)
-    }
-
-    /// 내 탄이 `i` 번 적을 맞혔다 — 가끔 용의 둥지가 지원 사격한다. 하늘이 막힌 곳에는 오지 않는다.
-    pub(super) fn call_support(&mut self, i: usize) {
-        let (chance, wait, ..) = self.perks.support;
-        let now = self.time;
-        if chance <= 0.0 || now < self.forge.support_ready {
-            return;
-        }
-        let at = self.enemies[i].pos;
-        let top = at + Vec3::Z * (self.enemies[i].height + 0.1);
-        if !self.clear_line(top, top + Vec3::Z * SKY) || next_f32(&mut self.rng) >= chance {
-            return;
-        }
-        self.forge.support_ready = now + wait;
-        self.forge.support = Some((i, at, now + SUPPORT_DELAY));
-        self.say(String::from("용의 둥지 — 지원 사격"));
-        self.sound_at(SoundEvent::Nest("support_incoming"), at);
-    }
-
-    /// 부른 지원 사격이 떨어진다 — 노린 적을 따라가고, 쓰러졌으면 그 자리에.
-    pub(super) fn step_support(&mut self) {
-        let Some((i, at, when)) = self.forge.support else {
-            return;
-        };
-        let foe = self.enemies.get(i).filter(|e| e.alive());
-        let at = foe.map_or(at, |e| e.pos);
-        self.forge.support = Some((i, at, when));
-        if self.time < when {
-            return;
-        }
-        self.forge.support = None;
-        let (_, _, damage, radius) = self.perks.support;
-        let at = at + Vec3::Z * 0.3;
-        self.sound_at(SoundEvent::ExplosionHeavy, at);
-        // 둥지가 쏜 것 — 포탑처럼 내 처치로 치지 않는다
-        self.detonate(at, Vec3::Z, damage, radius, Source::Turret);
-    }
-
-    /// 떨어지는 중인 지원 사격. 포탄은 터지는 순간 바닥에 닿는다.
-    #[must_use]
-    pub fn incoming(&self) -> Option<Incoming> {
-        let (_, at, when) = self.forge.support?;
-        let left = ((when - self.time) / SUPPORT_DELAY).clamp(0.0, 1.0);
-        Some(Incoming {
-            at,
-            radius: self.perks.support.3,
-            shell: at + Vec3::Z * (SKY * left),
-            speed: SKY / SUPPORT_DELAY,
-            ready: 1.0 - left,
-        })
     }
 
     /// 요격 — 내 폭발에 닿은 적의 투사체를 지운다. 지워진 것은 터지지 않는다.
@@ -862,29 +790,33 @@ pub(super) mod tests {
     /// 예고는 적을 따라가고, 포탄이 바닥에 닿을 때 터진다.
     #[test]
     fn the_support_shell_is_seen_falling_and_lands_when_it_bursts() {
+        use crate::sim::barrage::{Incoming, SKY};
+        let z = |i: &Incoming| i.shell.unwrap().z;
         let perks = Perks {
             support: (1.0, 8.0, 150.0, 4.0),
             ..Perks::default()
         };
         let mut w = world(perks, &[[20.0, 0.0, 0.0]]);
-        assert_eq!(w.incoming(), None);
+        assert_eq!(w.incoming().next(), None);
         hit(&mut w, 0, 1, 1.0);
-        let first = w.incoming().unwrap();
+        let first = w.incoming().next().unwrap();
         assert!(first.ready < 0.01 && first.radius == 4.0);
-        assert!((first.shell.z - first.at.z - SKY).abs() < 0.1);
+        assert!((z(&first) - first.at.z - SKY).abs() < 0.1);
         let before = w.enemies[0].health;
         w.enemies[0].pos.y += 2.0;
         let mut last = first;
         for _ in 0..60 {
             run(&mut w, 1, Controls::default());
-            let Some(now) = w.incoming() else { break };
-            assert!(now.shell.z < last.shell.z && now.ready > last.ready);
+            let Some(now) = w.incoming().next() else {
+                break;
+            };
+            assert!(z(&now) < z(&last) && now.ready > last.ready);
             assert_eq!(now.at, w.enemies[0].pos, "노린 적을 따라간다");
             assert_eq!(w.enemies[0].health, before, "닿기 전에는 다치지 않는다");
             last = now;
         }
-        assert_eq!(w.incoming(), None);
-        assert!(last.shell.z - last.at.z < 3.0, "바닥 가까이까지 보인다");
+        assert_eq!(w.incoming().next(), None);
+        assert!(z(&last) - last.at.z < 3.0, "바닥 가까이까지 보인다");
         assert!(w.enemies[0].health < before);
     }
 

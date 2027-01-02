@@ -83,6 +83,8 @@ pub struct Mission {
     pub art: String,
     /// 이 거점들을 한 번씩 제압하면 해방된다. 비었으면 해방이 없는 곳.
     pub free_when: Vec<String>,
+    /// 해방하려면 클리어해야 하는 던전의 id 와 이름 — `dungeons.rs` 가 채운다.
+    pub dungeons: Vec<(String, String)>,
     /// 먼저 해방해야 하는 맵들.
     pub needs: Vec<String>,
     /// 맵 파일을 읽을 수 있다.
@@ -474,6 +476,9 @@ impl World {
     fn update_objective(&mut self) {
         if !self.place.open {
             return;
+        }
+        if self.dungeon.is_some() {
+            return self.tell_goal();
         }
         let total = self.place.camps.len();
         self.goal.text = if total == 0 {

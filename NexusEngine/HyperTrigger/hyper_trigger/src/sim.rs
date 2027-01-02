@@ -16,15 +16,18 @@
 
 pub mod actives;
 mod agility;
+pub mod barrage;
 pub mod bleed;
 pub mod body;
 pub mod bosses;
 pub mod cues;
+pub mod dungeon;
 pub mod element;
 mod firepower;
 pub mod gadgets;
 pub mod gear;
 pub mod hang;
+pub mod heavy;
 pub mod helper;
 pub mod incidents;
 pub mod items;
@@ -779,6 +782,8 @@ pub struct World {
     kit: tools::Kit,
     links: gadgets::Links,
     rush: bleed::Rush,
+    smoke: Option<heavy::Smoke>,
+    barrage: barrage::Barrage,
     cues: cues::Cues,
     /// 보스의 단계와 공격 — [`World::set_bosses`].
     bosses: Arc<bosses::BossTable>,
@@ -811,6 +816,11 @@ pub struct World {
     /// 일어나고 있는 지역 이벤트와 다음 것까지.
     pub incident: Option<incidents::Live>,
     pub emptied: Option<incidents::Emptied>,
+    /// 이 땅의 던전 입구와, 던전 안이면 그 진행 (`sim/dungeon.rs`).
+    pub gates: Vec<dungeon::Gate>,
+    pub dungeon: Option<dungeon::Run>,
+    /// 막 클리어한 던전의 id — 앱이 꺼내 저장한다.
+    pub conquered: Option<String>,
     calendar: incidents::Calendar,
     /// 만들어 입은 장비와 실드 (`sim/rig.rs`).
     rig: rig::Rig,
@@ -948,6 +958,9 @@ impl World {
             cores: 0,
             spoils: Vec::new(),
             incident: None,
+            gates: Vec::new(),
+            dungeon: None,
+            conquered: None,
             emptied: None,
             calendar: incidents::Calendar::default(),
             rig: rig::Rig::default(),
@@ -964,6 +977,8 @@ impl World {
             kit: tools::Kit::default(),
             links: gadgets::Links::default(),
             rush: bleed::Rush::default(),
+            smoke: None,
+            barrage: barrage::Barrage::default(),
             cues: cues::Cues::default(),
             bosses: Arc::default(),
             aid: items::Aid::default(),
@@ -1033,6 +1048,9 @@ impl World {
         self.blocks.truncate(self.block_colors.len());
         self.blocks
             .extend(self.props.iter().filter(|p| p.solid).filter_map(|p| p.body));
+        if let Some(run) = &self.dungeon {
+            self.blocks.extend(run.doors());
+        }
         self.grid = Grid::build(&self.blocks);
     }
 
@@ -1106,12 +1124,13 @@ impl World {
             self.step_rush(dt);
         }
         self.step_place();
+        self.step_dungeon();
         self.step_body(dt);
         self.step_afflictions(dt);
         self.step_items(dt);
         self.step_shield(dt);
         self.step_firepower(dt);
-        self.step_support();
+        self.step_barrage();
         self.step_shoves(dt);
         if self.state != State::Playing {
             return;
@@ -1175,7 +1194,9 @@ impl World {
         }
 
         self.step_hook(dt);
-        if !self.step_mantle(dt, c) && !self.step_hang(dt, c) {
+        // 나는 동안은 난간이나 벽을 잡지 않는다
+        let flies = self.lift(c).is_some();
+        if flies || (!self.step_mantle(dt, c) && !self.step_hang(dt, c)) {
             self.step_movement(dt, c);
         }
         self.step_lean(dt);
@@ -1190,7 +1211,13 @@ impl World {
         let now = self.time;
         // 벽 차기 — 그 점프는 공중 점프로 이어지지 않는다
         let mut c = *c;
-        if self.step_wall_kick(&c) {
+        let lift = self.lift(&c);
+        if lift.is_some() {
+            // 점프와 앉기는 오르내리는 데 쓴다
+            c.jump = false;
+            c.jump_pressed = false;
+            c.crouch = false;
+        } else if self.step_wall_kick(&c) {
             c.jump = false;
             c.jump_pressed = false;
         }
@@ -1330,6 +1357,10 @@ impl World {
         if p.hovering {
             p.hover_fuel = (p.hover_fuel - dt).max(0.0);
         }
+        if let Some(v) = lift {
+            p.on_ground &= v <= 0.0;
+            p.hovering = !p.on_ground;
+        }
 
         // 그래플 — 갈고리 쪽으로 끌어당긴다. 가까워지거나 오래되면 놓는다
         // 갈고리가 날아가는 동안은 당기지 않는다 (박혀야 당긴다)
@@ -1352,7 +1383,9 @@ impl World {
                 p.vel = p.vel.clamp_length_max(GRAPPLE_SPEED * pull.sqrt());
             }
         }
-        if p.hovering {
+        if let Some(v) = lift {
+            p.vel.z += (v - p.vel.z) * (dt * 8.0).min(1.0);
+        } else if p.hovering {
             // 거의 멈춰 떠 있게 — 아주 천천히 내려온다
             p.vel.z += (-0.3 - p.vel.z) * (dt * 8.0).min(1.0);
         } else if !pulling {
@@ -1373,7 +1406,9 @@ impl World {
             self.sound(ev);
         }
 
-        self.step_hold(dt, &c);
+        if lift.is_none() {
+            self.step_hold(dt, &c);
+        }
         let p = &mut self.player;
         let delta = p.vel * dt;
         let was_grounded = p.on_ground;
@@ -1809,6 +1844,15 @@ impl World {
                 Some(k) => self.posts[k].pos,
                 None => fooled.unwrap_or(self.player.pos),
             };
+            // 연막에 숨은 플레이어는 잊는다. 습격대는 잊지 않고 멈춰 선다
+            let lost = post.is_none() && fooled.is_none() && self.unseen(self.enemies[i].pos);
+            if lost {
+                let e = &mut self.enemies[i];
+                e.sees_player = false;
+                e.alert &= e.raider;
+                e.strafe = 0.0;
+            }
+            let e = &self.enemies[i];
             // 모듈은 겉면을 겨눈다 — 한가운데는 제 상자가 가린다
             let target = match shell {
                 Some(b) => {
@@ -1835,7 +1879,7 @@ impl World {
                 } else {
                     sight * (1.0 - self.perks.quiet)
                 };
-                let sees = dist <= near && self.clear_line(eye, target);
+                let sees = !lost && dist <= near && self.clear_line(eye, target);
                 let now = self.time;
                 let e = &mut self.enemies[i];
                 e.sees_player = sees;
@@ -1884,7 +1928,7 @@ impl World {
             } else {
                 1.5
             };
-            let chase = e.alert && speed > 0.0 && dist > near;
+            let chase = e.alert && !lost && speed > 0.0 && dist > near;
             let blind = !e.sees_player || now < e.detour;
             let arrived = e.alert && !chase;
             let home = self.fresh.get(i).map(|f| (f.pos - e.pos).truncate());

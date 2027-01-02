@@ -377,24 +377,29 @@ impl Arsenal {
         self.label();
     }
 
+    /// 저장 파일을 들여다보기만 한다 — 파일도 내용도 고치지 않는다.
+    ///
+    /// # Errors
+    /// 읽을 수 없으면.
+    pub fn peek(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let a: Self = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        if a.version == VERSION {
+            Ok(a)
+        } else {
+            Err(format!("모르는 형식 {}", a.version))
+        }
+    }
+
     /// 저장 파일을 읽는다. 없으면 `None`.
     ///
     /// # Errors
     /// 파일이 망가졌으면 — 그 파일은 `.bad` 로 치워 둔다.
     pub fn load(path: &Path, table: &LootTable) -> Result<Option<Self>, String> {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        if !path.is_file() {
             return Ok(None);
-        };
-        let read = serde_json::from_str::<Self>(&text)
-            .map_err(|e| e.to_string())
-            .and_then(|a| {
-                if a.version == VERSION {
-                    Ok(a)
-                } else {
-                    Err(format!("모르는 형식 {}", a.version))
-                }
-            });
-        match read {
+        }
+        match Self::peek(path) {
             Ok(mut a) => {
                 a.repair(table);
                 Ok(Some(a))
@@ -436,6 +441,38 @@ pub fn set_aside(path: &Path) -> Result<Option<PathBuf>, String> {
         .ok_or("빈 이름이 없음")?;
     std::fs::rename(path, &to).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(Some(to))
+}
+
+/// [`set_aside`] 로 치워 둔 저장들.
+#[must_use]
+pub fn shelved(path: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else {
+        return Vec::new();
+    };
+    let head = format!("{}.old", stem.to_string_lossy());
+    let mine = |p: &PathBuf| {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let number = name
+            .as_deref()
+            .and_then(|n| n.strip_prefix(&head)?.strip_suffix(".json"));
+        number.is_some_and(|n| n.parse::<u32>().is_ok())
+    };
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files.map(|f| f.path()).filter(mine).collect()
+}
+
+/// 치워 둔 저장 `old` 를 지금 저장 자리로 — 지금 것은 대신 치워 둔다.
+///
+/// # Errors
+/// 이름을 바꾸지 못하면 (모두 원래대로 둔다).
+pub fn bring_back(path: &Path, old: &Path) -> Result<(), String> {
+    let aside = set_aside(path)?;
+    std::fs::rename(old, path).map_err(|e| {
+        if let Some(aside) = aside {
+            let _ = std::fs::rename(aside, path);
+        }
+        format!("{}: {e}", old.display())
+    })
 }
 
 /// 프로젝트의 저장 파일 자리 — 같은 이름의 프로젝트가 섞이지 않게 길의 해시를 붙인다.

@@ -542,18 +542,32 @@ impl World {
         radius: f32,
         source: Source,
     ) {
+        self.detonate_past(at, normal, (damage, radius), source, &[]);
+    }
+
+    /// `skip` 은 다치지 않는다. 다친 적을 돌려준다.
+    pub(super) fn detonate_past(
+        &mut self,
+        at: Vec3,
+        normal: Vec3,
+        (damage, radius): (f32, f32),
+        source: Source,
+        skip: &[usize],
+    ) -> Vec<usize> {
+        let mut hit = Vec::new();
         self.add_impact(at, normal, ImpactKind::Blast(radius));
         if source.mine() {
             self.blasted(at, radius);
         }
         for k in 0..self.enemies.len() {
-            if self.state != State::Playing || !self.enemies[k].alive() {
+            if self.state != State::Playing || !self.enemies[k].alive() || skip.contains(&k) {
                 continue;
             }
             let body = self.enemies[k].bounds();
             let near = at.clamp(body.min, body.max);
             let d = near.distance(at);
             if d <= radius && (self.clear_line(at, body.center()) || self.clear_line(at, near)) {
+                hit.push(k);
                 self.strike(
                     k,
                     Hit {
@@ -568,6 +582,7 @@ impl World {
                 }
             }
         }
+        hit
     }
 
     /// 「한 꼬치」 — 한 발에 꿰인 적들을 잇는다.

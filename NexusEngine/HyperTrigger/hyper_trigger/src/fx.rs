@@ -25,7 +25,7 @@ use nexus_render::{
 use serde::Deserialize;
 
 /// 그림을 넣을 수 있는 이펙트.
-pub const NAMES: [&str; 23] = [
+pub const NAMES: [&str; 27] = [
     "fx_crit",
     "fx_fence",
     "fx_field",
@@ -43,6 +43,9 @@ pub const NAMES: [&str; 23] = [
     "fx_shell",
     "fx_spread",
     "fx_coat",
+    "fx_staff",
+    "fx_smoke",
+    "fx_napalm",
     // 화면에 붙는 것
     "fx_dash",
     "fx_shield_up",
@@ -50,6 +53,7 @@ pub const NAMES: [&str; 23] = [
     "fx_rewind",
     "fx_taunt",
     "fx_rage",
+    "fx_jet",
 ];
 
 const DIR: &str = "assets/fx";

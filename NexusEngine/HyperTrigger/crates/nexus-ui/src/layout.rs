@@ -15,7 +15,7 @@ use crate::format::{
 use crate::template;
 
 /// 한 화면에서 최대 펼칠 수 있는 위젯 수 (깊이 구간 보호).
-pub const MAX_LAID_WIDGETS: usize = 512;
+pub const MAX_LAID_WIDGETS: usize = 1024;
 
 /// 기본 문단·목록 폭 (UI 픽셀).
 const DEFAULT_FLOW_WIDTH: f32 = 220.0;

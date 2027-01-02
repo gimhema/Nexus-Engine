@@ -24,6 +24,8 @@ const FOCUS: f32 = 7.0 * PI / 180.0;
 /// 지역 이벤트와 길잡이의 표시 이름 — 그림이 없으면 `app.rs` 가 도형으로 그린다.
 pub const EVENT: &str = "cmp_event";
 pub const WAY: &str = "cmp_way";
+/// 던전 입구와 나가는 문.
+pub const DUNGEON: &str = "cmp_dungeon";
 
 /// 나침반의 표시.
 #[derive(Clone, Debug, PartialEq)]
@@ -105,6 +107,21 @@ pub fn marks(w: &World, own: Option<(&Arsenal, &Armory)>) -> Vec<Mark> {
                 ..at(picture, p.name.clone(), Vec3::new(x, y, z))
             });
         }
+    }
+    for g in &w.gates {
+        let name = match (&g.shut, g.beaten) {
+            (Some(_), _) => format!("{} · 잠겨 있다", g.name),
+            (None, true) => format!("{} · 클리어", g.name),
+            (None, false) => g.name.clone(),
+        };
+        let at = at(DUNGEON, name, w.door_floor(g.at));
+        out.push(Mark {
+            faded: g.shut.is_some(),
+            ..at
+        });
+    }
+    for e in w.dungeon.iter().flat_map(|r| &r.exits) {
+        out.push(at(DUNGEON, String::from("나가는 문"), *e));
     }
     if let Some(l) = &w.incident {
         out.push(at(EVENT, l.what.name.clone(), l.at));
@@ -259,9 +276,19 @@ pub fn fill_missions(m: &mut ValueMap, w: &World, a: &Arsenal, view: &Armory) {
     let to = view.mission.and_then(|i| list.get(i));
     m.set("mission_picked", Value::Bool(to.is_some()));
     m.set("mission_name", text(to.map_or("", |t| &t.name)));
-    let about = to.map_or_else(String::new, |t| match (t.freed, &t.free_when[..]) {
-        (false, camps @ [_, ..]) => format!("{} 해방 조건 · {} 제압", t.about, camps.join(", ")),
-        _ => t.about.clone(),
+    let about = to.map_or_else(String::new, |t| {
+        let mut todo = Vec::new();
+        if !t.free_when.is_empty() {
+            todo.push(format!("{} 제압", t.free_when.join(", ")));
+        }
+        if !t.dungeons.is_empty() {
+            let names: Vec<&str> = t.dungeons.iter().map(|d| d.1.as_str()).collect();
+            todo.push(format!("{} 클리어", names.join(", ")));
+        }
+        if t.freed || todo.is_empty() {
+            return t.about.clone();
+        }
+        format!("{} 해방 조건 · {}", t.about, todo.join(" · "))
     });
     m.set("mission_text", Value::Text(about));
     // 그림이 없는 지역은 월드를 세울 때 이름을 비워 둔다
